@@ -40,8 +40,9 @@ impl List {
         let kept = self.kept.as_ref().filter(|(_, made)| now - made < OLD);
         if let Some((tokens, made)) = kept {
             let (age, asking) = (now - made, now - self.asked < FRESH);
-            let just_failed = self.failed.is_some_and(|failed| now - failed < FRESH);
-            if age < FRESH || just_failed || (asking && (age < WHILE_ASKED || self.failed.is_some())) {
+            // A failure from before a quiet time says nothing about the server now.
+            let failed = self.failed.map_or(f64::INFINITY, |failed| now - failed);
+            if age < FRESH || failed < FRESH || (asking && (age < WHILE_ASKED || failed < WHILE_ASKED)) {
                 return Next::Use(Rc::clone(tokens));
             }
         }
@@ -115,6 +116,54 @@ mod tests {
         }
         assert!(list.keep(Rc::default(), 7_200_001.0, 7_200_002.0));
         assert_eq!(next(&mut list, 7_200_003.0), "use");
+    }
+
+    #[test]
+    fn a_failure_before_a_quiet_time_makes_no_old_list_good() {
+        let mut list = List::new();
+        assert!(list.keep(Rc::default(), 0.0, 0.0));
+        assert_eq!(next(&mut list, 20_000.0), "ask, or use");
+        list.failed(23_000.0);
+        assert_eq!([next(&mut list, 60_000.0), next(&mut list, 60_001.0)], ["ask, or use", "ask, or use"]);
+    }
+
+    /// Every order of four requests, each some time after the one before, with every way its asking may end.
+    #[test]
+    fn an_old_list_is_used_only_within_10_seconds_of_a_failure() {
+        const WAITS: [f64; 5] = [1.0, 3_000.0, 5_000.0, 11_000.0, 40_000.0];
+        /// The request's asking has this end before the next request comes.
+        const ENDS: [&str; 4] = ["never", "fails", "a new list", "a list from an hour ago"];
+        let ways = WAITS.len() * ENDS.len();
+        for mut order in 0..ways.pow(4) {
+            let (mut list, mut now, mut made, mut failed) = (List::new(), 0.0, 0.0, f64::NEG_INFINITY);
+            assert!(list.keep(Rc::default(), made, now));
+            let mut story = Vec::new();
+            for _ in 0..4 {
+                let (wait, end) = (WAITS[order % WAITS.len()], ENDS[order / WAITS.len() % ENDS.len()]);
+                order /= ways;
+                now += wait;
+                let asks = next(&mut list, now) != "use";
+                story.push((wait, end, asks));
+                assert!(asks || now - made < 10_000.0 || now - failed < 10_000.0, "{story:?}");
+                // Not for longer than it is good, or new lists wouldn't be seen.
+                assert!(!asks || now - made >= 5_000.0, "{story:?}");
+                match end {
+                    "fails" if asks => {
+                        failed = now;
+                        list.failed(now);
+                    }
+                    "a new list" if asks => {
+                        made = now;
+                        assert!(list.keep(Rc::default(), made, now));
+                    }
+                    "a list from an hour ago" if asks => {
+                        (made, failed) = (now - 3_600_000.0, now);
+                        assert!(!list.keep(Rc::default(), made, now));
+                    }
+                    _ => {}
+                }
+            }
+        }
     }
 
     #[test]

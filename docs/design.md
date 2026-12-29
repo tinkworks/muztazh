@@ -103,9 +103,10 @@ nothing is deployed.
   The Worker keeps it 5 seconds, and so does Cloudflare's cache, so that a flood of made-up tokens is one request in 5
   seconds from each of Cloudflare's places. With the 5 seconds between two looks at the file, a withdrawal takes 15 at
   most: the server says when it made the list, and the Worker counts from then, wherever the list lay in between. One
-  that is 10 seconds old is used only if a newer one isn't to be had within 3 seconds, and then for 5 more. So a single
-  slow answer can add those to the 15. The server's clock has to be right, which costs up to 5 more if it is ahead. The
-  other choice was Workers KV: one more store, a Cloudflare credential on the server, and up to a minute.
+  that is 10 seconds old is used only if the server doesn't give a newer one within 3 seconds, and then for up to 10
+  more before it has to answer again. A single slow answer is enough for that, and after a quiet time that list may be
+  as old as an hour. If the server's clock is ahead, a withdrawal takes up to 5 seconds longer. The other choice was
+  Workers KV: one more store, a Cloudflare credential on the server, and up to a minute.
 - Without the server the Worker uses its last list until that is an hour old, so that what is in the cache is still
   served. After that, or without a list, it answers 503, never 401 or 404. Indexes are in the cache for 5 minutes, so a
   build that starts from nothing soon needs the public registries.

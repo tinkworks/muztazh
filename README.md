@@ -99,9 +99,9 @@ packs it into `target/edge-worker/`, where `edge/wrangler.toml` looks. What it n
 - "Always Use HTTPS" on, or a client with an `http://` address sends its token unencrypted.
 - The server behind that address through a tunnel, without a public address of its own.
 
-A token that is withdrawn, or new, counts everywhere after 15 seconds at most, and on the server after 5. If the Worker
-can't reach the server, it goes on with the tokens it had until they are an hour old, for what is in the cache: package
-files for as long as the cache has them, and indexes for 5 minutes.
+A token that is withdrawn, or new, counts everywhere after 15 seconds at most, and on the server after 5. While the
+server gives the Worker no answer within 3 seconds, the Worker goes on with the tokens it had until they are an hour
+old, for what is in the cache: package files for as long as the cache has them, and indexes for 5 minutes.
 
 ## What it promises
 
