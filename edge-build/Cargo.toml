@@ -1,0 +1,16 @@
+[package]
+name = "muztazh-edge-build"
+description = "Packs the Worker in `edge/` into the files that Cloudflare takes."
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+# The version of `wasm-bindgen` in `edge/`.
+wasm-bindgen-cli-support = "=0.2.131"
+
+[lints]
+workspace = true

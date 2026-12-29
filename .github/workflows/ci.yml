@@ -90,6 +90,14 @@ jobs:
       - uses: taiki-e/install-action@4fead11d320dd82fe0017341561c0da863a5896b # v2.91.7
         with:
           tool: cargo-nextest@0.9.152
+      # Cloudflare's runtime, for the tests of the Worker.
+      - name: Install workerd
+        run: |
+          curl -fsSL --retry 3 -o "$RUNNER_TEMP/workerd.gz" \
+            https://github.com/cloudflare/workerd/releases/download/v1.20261225.1/workerd-linux-64.gz
+          echo "2cec0b021d1fb9735e804b10c3e84a88d027c58c1670ca3864f5c63aee223b93  $RUNNER_TEMP/workerd.gz" | sha256sum --check --quiet
+          gunzip -c "$RUNNER_TEMP/workerd.gz" >"$HOME/.cargo/bin/workerd"
+          chmod +x "$HOME/.cargo/bin/workerd"
       - if: ${{ !inputs.test }}
         run: cargo fmt --check
       - if: ${{ !inputs.test }}

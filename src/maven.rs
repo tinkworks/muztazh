@@ -7,6 +7,7 @@
 use std::sync::Arc;
 use std::time::Duration;
 
+use muztazh_tokens::{hex, is_sha256};
 use serde::{Deserialize, Serialize};
 use sha1::Sha1;
 use sha2::{Digest as _, Sha256, Sha512};
@@ -16,7 +17,7 @@ use crate::arrival::{Arriving, Tell};
 use crate::fail::Fail;
 use crate::flight::{Flights, Landing};
 use crate::rest::{Rest, WAIT_FILE, WAIT_INDEX, now};
-use crate::store::{Incoming, Record, Store, digest, hex, is_sha256};
+use crate::store::{Incoming, Record, Store, digest};
 use crate::upstream::{Got, Known, Upstream, check_base};
 
 /// The largest list of versions, and the largest checksum file. Real ones are far smaller.

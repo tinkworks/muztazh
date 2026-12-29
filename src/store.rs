@@ -6,6 +6,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
+use muztazh_tokens::{hex, is_sha256};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -91,19 +92,6 @@ impl Incoming {
         self.file.flush().await?;
         digest::<D>(File::open(&self.path).await?).await
     }
-}
-
-/// Whether `text` is a SHA-256 as this program writes it. A blob's name always is: it becomes a path.
-pub(crate) fn is_sha256(text: &str) -> bool {
-    text.len() == 64 && text.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
-}
-
-pub(crate) fn hex(bytes: &[u8]) -> String {
-    use std::fmt::Write as _;
-    bytes.iter().fold(String::with_capacity(bytes.len() * 2), |mut text, b| {
-        let _ = write!(text, "{b:02x}");
-        text
-    })
 }
 
 pub(crate) async fn digest<D: Digest + Send + 'static>(mut file: File) -> io::Result<String> {

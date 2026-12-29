@@ -7,6 +7,7 @@
 use std::sync::Arc;
 use std::time::Duration;
 
+use muztazh_tokens::is_sha256;
 use serde::Deserialize;
 use tokio::time::timeout;
 
@@ -15,7 +16,7 @@ use crate::arrival::Tell;
 use crate::fail::Fail;
 use crate::flight::{Flights, Landing};
 use crate::rest::{Rest, WAIT_FILE, WAIT_INDEX, now};
-use crate::store::{Record, Store, is_sha256};
+use crate::store::{Record, Store};
 use crate::upstream::{Got, Known, Upstream, check_base};
 
 /// The largest index file taken. crates.io's largest are a few MB.

@@ -136,8 +136,9 @@ fn head(stream: &TcpStream) -> Option<(String, HashMap<String, String>)> {
     Some((path, headers))
 }
 
+/// The server, or the Worker in front of it.
 pub(crate) struct Muztazh {
-    child: Child,
+    pub(crate) child: Child,
     pub(crate) address: SocketAddr,
 }
 

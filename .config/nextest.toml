@@ -12,3 +12,8 @@ failure-output = "immediate-final"
 [[profile.default.overrides]]
 filter = "test(/^gradle_/)"
 slow-timeout = { period = "30s", terminate-after = 4 }
+
+# Each has the Worker compiled first, and one waits for 15 seconds besides.
+[[profile.default.overrides]]
+filter = "binary(edge)"
+slow-timeout = { period = "30s", terminate-after = 4 }

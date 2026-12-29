@@ -80,6 +80,29 @@ send its token, there. With `--listen 0.0.0.0:…` it is needed.
 
 cargo sends its token from `CARGO_REGISTRIES_MUZTAZH_TOKEN` or `cargo login --registry muztazh`.
 
+## Behind Cloudflare
+
+`edge/` is a Cloudflare Worker, in Rust. It checks the token of each request before Cloudflare's cache is asked, so a
+flood of requests without one ends there. It is tested in Cloudflare's runtime on this machine, and not deployed yet.
+
+```bash
+cargo run -p muztazh-edge-build
+```
+
+packs it into `target/edge-worker/`, where `edge/wrangler.toml` looks. What it needs on Cloudflare:
+
+- A token of its own: `muztazh token add edge --tokens FILE --days 3650`, given to the Worker as the secret
+  `EDGE_TOKEN`, and `muztazh serve --edge edge`. When it ends or is withdrawn, the Worker lets nobody through after an
+  hour.
+- A route for the whole of the address that clients use, `--url`, set to **fail closed**. Failing open, Cloudflare would
+  leave the Worker out on an error, and hand out what is in its cache without a token.
+- "Always Use HTTPS" on, or a client with an `http://` address sends its token unencrypted.
+- The server behind that address through a tunnel, without a public address of its own.
+
+A token that is withdrawn, or new, counts everywhere after 15 seconds at most, and on the server after 5. While the
+server gives the Worker no answer within 3 seconds, the Worker goes on with the tokens it had until they are an hour
+old, for what is in the cache: package files for as long as the cache has them, and indexes for 5 minutes.
+
 ## What it promises
 
 - A package file whose checksum isn't the one its registry publishes is never kept, or sent to its end, nor is one

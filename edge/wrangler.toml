@@ -1,0 +1,15 @@
+# How the Worker is put on Cloudflare: README.md, "Behind Cloudflare". `cargo run -p muztazh-edge-build` makes `main`.
+name = "muztazh"
+main = "../target/edge-worker/worker.js"
+no_bundle = true
+compatibility_date = "2026-12-01"
+# Only at the address that its route names.
+workers_dev = false
+preview_urls = false
+
+[[rules]]
+type = "ESModule"
+globs = ["**/*.js"]
+
+[observability]
+enabled = true

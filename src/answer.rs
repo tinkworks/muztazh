@@ -118,8 +118,9 @@ pub(crate) fn whole(method: &Method, asked: &HeaderMap) -> bool {
 
 pub(crate) async fn file(method: &Method, asked: &HeaderMap, found: Found, shared: bool) -> Result<Response<Body>, Fail> {
     let asked = |name: header::HeaderName| asked.get(name).and_then(|v| v.to_str().ok());
-    // `private` when a token was needed: a cache in between that knows nothing of tokens must not hand it on.
-    let who = if shared { "public" } else { "private" };
+    // `private` when a token was needed: a cache in between that knows nothing of tokens must not hand it on. And when
+    // it isn't checked yet: whether each cache notices that an answer was cut off isn't ours to say.
+    let who = if shared && matches!(found.content, Content::Here(..)) { "public" } else { "private" };
     let keep = match found.max_age {
         Some(seconds) => format!("{who}, max-age={seconds}"),
         None => format!("{who}, max-age=31536000, immutable"),
