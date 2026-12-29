@@ -2,5 +2,5 @@
 channel = "1.100.1"
 profile = "minimal"
 components = ["clippy", "rustfmt"]
-# The Worker in edge/.
+# The Worker in worker/.
 targets = ["wasm32-unknown-unknown"]

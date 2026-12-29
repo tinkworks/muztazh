@@ -61,6 +61,7 @@ impl<T: Clone + Send + Sync + 'static> Flights<T> {
     }
 
     /// The result of `work`, or of the work already under way for `key`.
+    #[cfg(test)]
     pub(crate) async fn run<F>(&self, key: &str, work: F) -> Result<T, Fail>
     where
         F: Future<Output = Result<T, Fail>> + Send + 'static,

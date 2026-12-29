@@ -1,7 +1,7 @@
 [workspace]
-members = ["tokens", "edge", "edge-build"]
+members = ["tokens", "worker", "worker-build"]
 # So that a plain `cargo clippy` or `cargo nextest run` is about all of them.
-default-members = [".", "tokens", "edge", "edge-build"]
+default-members = [".", "tokens", "worker", "worker-build"]
 
 [workspace.package]
 edition = "2024"
@@ -39,7 +39,7 @@ sha2 = { version = "0.10", default-features = false, features = ["std"] }
 tokio = { version = "1", default-features = false, features = ["fs", "io-util", "macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
 
 [dev-dependencies]
-muztazh-edge-build = { path = "edge-build" }
+muztazh-worker-build = { path = "worker-build" }
 
 [lints]
 workspace = true
@@ -82,7 +82,7 @@ lto = "thin"
 strip = true
 
 # The Worker: small, because Cloudflare loads it anew in each of its places.
-[profile.edge]
+[profile.worker]
 inherits = "release"
 opt-level = "s"
 lto = true

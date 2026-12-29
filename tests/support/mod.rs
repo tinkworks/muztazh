@@ -1,5 +1,10 @@
 //! What every format's tests need: a fake registry that counts what it is asked, a running muztazh, and plain requests.
 
+pub(crate) mod r2;
+pub(crate) mod worker;
+#[path = "crates.rs"]
+pub(crate) mod world;
+
 use std::collections::HashMap;
 use std::io::{BufRead as _, BufReader, Read as _, Write as _};
 use std::net::{SocketAddr, TcpListener, TcpStream};
@@ -136,7 +141,7 @@ fn head(stream: &TcpStream) -> Option<(String, HashMap<String, String>)> {
     Some((path, headers))
 }
 
-/// The server, or the Worker in front of it.
+/// The server, or the Worker.
 pub(crate) struct Muztazh {
     pub(crate) child: Child,
     pub(crate) address: SocketAddr,
