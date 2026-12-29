@@ -16,6 +16,8 @@ struct State {
     objects: HashMap<String, (Vec<u8>, Value)>,
     down: bool,
     held: bool,
+    /// How many of the next `head`s get no answer, ever.
+    lost: usize,
 }
 
 #[derive(Clone)]
@@ -65,6 +67,15 @@ impl R2 {
         self.state.1.notify_all();
     }
 
+    /// Never answers the next `head`.
+    pub(crate) fn lose_a_head(&self) {
+        self.state.0.lock().unwrap().lost = 1;
+    }
+
+    pub(crate) fn lost_it(&self) -> bool {
+        self.state.0.lock().unwrap().lost == 0
+    }
+
     fn serve(&self, mut stream: TcpStream) -> Option<()> {
         let mut reader = BufReader::new(stream.try_clone().ok()?);
         let mut headers = HashMap::new();
@@ -84,6 +95,13 @@ impl R2 {
         };
         let mut state = self.state.1.wait_while(self.state.0.lock().unwrap(), |state| state.held).unwrap();
         let (method, key) = (asked["method"].as_str()?, asked["object"].as_str()?);
+        if method == "head" && state.lost > 0 {
+            state.lost -= 1;
+            drop(state);
+            // Until the Worker gives up on it.
+            let _ = stream.read(&mut [0]);
+            return None;
+        }
         let error = |status: u16, code: u16, why: &str| {
             let error = json!({ "version": 1, "v4code": code, "message": why });
             format!("HTTP/1.1 {status} No\r\nconnection: close\r\ncf-r2-error: {error}\r\ncontent-length: 0\r\n\r\n")
