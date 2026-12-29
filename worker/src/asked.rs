@@ -22,6 +22,14 @@ impl Asked {
         }
     }
 
+    /// Which registry it is of, as the metrics call it.
+    pub(crate) fn registry(&self) -> &'static str {
+        match self {
+            Asked::Cargo(_) => "crates",
+            Asked::Maven(asked) => asked.repo.name(),
+        }
+    }
+
     /// Whether what it names never changes.
     pub(crate) fn is_file(&self) -> bool {
         match self {

@@ -16,6 +16,8 @@ packs the Worker into `target/cloudflare/`, where `worker/wrangler.toml` looks. 
 - An R2 bucket named `muztazh`, for the files, the indexes and the list of tokens.
 - A route for the whole of the address that clients use, set to **fail closed**. Failing open, Cloudflare would leave
   the Worker out when one of its limits is reached.
+- A budget alert (Manage Account, Billing, Billable Usage), if you want to hear of its cost: Cloudflare sends an email a
+  day after an amount is reached, for all of the account together, and stops nothing.
 - "Always Use HTTPS" on, or a client with an `http://` address sends its token unencrypted.
 
 ### Tokens
@@ -116,6 +118,31 @@ rewrite plugins.gradle.org/m2/(.*) https://ADDRESS/maven/gradle-plugins/$1
 Each has it in `x-cache`, and the log names it with the client: `edge` (Cloudflare's cache), `hit` (R2), `miss`
 (fetched now), `checked` (it was in R2, and upstream says it is current) or `stale` (it was in R2, and upstream
 doesn't answer).
+
+### Metrics
+
+Each request of a client is a line in Cloudflare's Analytics Engine, in the dataset `muztazh`, for 3 months. Requests
+without a good token are only in Cloudflare's own numbers.
+
+| Column | What |
+| --- | --- |
+| `blob1` | the client's name |
+| `blob2` | `GET` or `HEAD` |
+| `blob3` | the registry: `crates`, `central`, `google`, `gradle-plugins`, or `-` for any other path |
+| `blob4` | the status: 403 is a version that is held, 502 a registry that failed |
+| `blob5` | where the answer came from, as in `x-cache`, or `-` |
+| `double1` | milliseconds until the answer began |
+| `double2` | the bytes of the answer, or 0 if that wasn't known |
+
+What each registry's requests found in the last day, by its
+[SQL API](https://developers.cloudflare.com/analytics/analytics-engine/sql-api/):
+
+```sql
+SELECT blob3 AS registry, blob4 AS status, blob5 AS cache, SUM(_sample_interval) AS requests,
+  SUM(_sample_interval * double2) AS bytes, quantileExactWeighted(0.95)(double1, _sample_interval) AS ms_95
+FROM muztazh WHERE timestamp > NOW() - INTERVAL '1' DAY
+GROUP BY registry, status, cache ORDER BY requests DESC
+```
 
 ### On this machine
 

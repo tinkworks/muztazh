@@ -1,8 +1,7 @@
 # Design
 
 Status: **a Cloudflare Worker and nothing else, decided on 2026-12-29.** It serves crates and
-Maven's repositories. Nothing is deployed, and of what follows, the cost alarm and `muztazh setup` for all but Gradle
-are not built.
+Maven's repositories. Nothing is deployed, and of what follows, `muztazh setup` for all but Gradle isn't built.
 
 ## The design
 
@@ -234,7 +233,16 @@ In R2. Its transfer out is free.
 
 ### Cost
 
-There will be an alarm on the month's expected cost, and no limit that turns clients away.
+The alarm is Cloudflare's budget alert, by email, once a month's use of the whole account has cost a given amount. It is
+set by hand, and there is no limit that turns clients away. It comes a day late, so a sudden flood is seen first in the
+metrics.
+
+### Metrics
+
+Cloudflare's Analytics Engine has a line for each request of a client (README, "Metrics"): it keeps them for 3 months,
+where the log has 7 days, and the log is what names each path. A line is written after the check of the token, so that a
+flood without one costs no lines. Nothing is written about a file that is passed on and then cut off: the client sees
+that, and the log.
 
 ### Language
 
@@ -265,6 +273,7 @@ in it would be shared.
 
 1. Crates. Done.
 2. Maven: Central, Google and the Gradle plugin portal, with slow files sent while they arrive. Done.
-3. What the first deploy needs: the hold on new versions (done), `muztazh setup`, metrics and the cost alarm.
+3. What the first deploy needs: the hold on new versions (done), `muztazh setup`, metrics (done) and
+   the cost alarm (a setting of the account).
 4. Plain downloads from a list of hosts, for Bazel's archives and toolchains.
 5. Python, npm, Go.

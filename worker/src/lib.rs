@@ -87,12 +87,15 @@ async fn check_and_pass_on(request: &Request, env: &Env, context: &Context) -> R
     if let Some(why) = who.refusal() {
         return refuse(&why);
     }
+    let start = now();
+    let asked = Asked::read(&path);
+    let registry = asked.as_ref().map_or("-", Asked::registry);
     let response = if path == "/cargo/index/config.json" {
         let response = text(200, &cargo::config(&url.origin()))?;
         response.headers().set("content-type", "application/json")?;
         response.headers().set("cache-control", "private, max-age=300")?;
         response
-    } else if let Some(asked) = Asked::read(&path) {
+    } else if let Some(asked) = asked {
         // Said here, so that the log has this one too.
         or_say(pass_on(request, context, &asked).await)?
     } else {
@@ -101,8 +104,13 @@ async fn check_and_pass_on(request: &Request, env: &Env, context: &Context) -> R
     if let Who::Client(name) = who {
         let cache = response.headers().get(X_CACHE)?;
         // The path as Debug: a client must not write lines of its own into the log.
-        let line = format!("{} {path:?} {} {} {name}", request.method(), response.status(), cache.as_deref().unwrap_or("-"));
+        let (cache, status) = (cache.as_deref().unwrap_or("-"), response.status());
+        let line = format!("{} {path:?} {status} {cache} {name}", request.method());
         console::log_1(&line.into());
+        // Not known for an answer that is sent on while it comes without one. A HEAD has the length of what it doesn't get.
+        let length = response.headers().get("content-length")?.filter(|_| request.method() != "HEAD");
+        let length = length.and_then(|length| length.parse().ok()).unwrap_or_default();
+        env.count(name, &[&request.method(), registry, &status.to_string(), cache], &[now() - start, length]);
     }
     Ok(response)
 }
