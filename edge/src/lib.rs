@@ -15,8 +15,9 @@ use web_sys::{AbortSignal, Headers, Request, RequestInit, RequestRedirect, Respo
 
 use crate::list::{List, Next};
 
-/// Milliseconds the server has to give its list of tokens.
-const WAIT_LIST: u32 = 5_000;
+/// Milliseconds the server has to give its list of tokens. With the 5 seconds that the cache keeps one, less than the 10
+/// that `list` allows.
+const WAIT_LIST: u32 = 3_000;
 /// The Worker's own token, as a secret of this name.
 const SECRET: &str = "EDGE_TOKEN";
 /// What is passed on of a request. Nothing else, so that no client can say something in the Worker's name.
@@ -93,8 +94,8 @@ async fn tokens(url: &Url, secret: &str) -> Option<Rc<Tokens>> {
     match list(url, secret).await {
         Ok((tokens, made)) => {
             let tokens = Rc::new(tokens);
-            TOKENS.with_borrow_mut(|list| list.keep(Rc::clone(&tokens), made, Date::now()));
-            Some(tokens)
+            let good = TOKENS.with_borrow_mut(|list| list.keep(Rc::clone(&tokens), made, Date::now()));
+            good.then_some(tokens)
         }
         Err(error) => {
             console::error_2(&"no list of tokens:".into(), &error);

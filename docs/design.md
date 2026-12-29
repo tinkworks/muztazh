@@ -102,11 +102,13 @@ nothing is deployed.
 - **The list of tokens** is a page of the server that only the Worker's token opens: hashes and last days, no names.
   The Worker keeps it 5 seconds, and so does Cloudflare's cache, so that a flood of made-up tokens is one request in 5
   seconds from each of Cloudflare's places. With the 5 seconds between two looks at the file, a withdrawal takes 15 at
-  most: the server says when it made the list, and the Worker counts from then, however long the answer took or lay in
-  the cache. One that is 10 seconds old is used only if there is no newer one. The other choice was Workers KV: one more store, a Cloudflare credential on the server, and up to a minute.
-- Without the server the Worker uses its last list for an hour, so that what is in the cache is still served. A new
-  Worker without a list answers 503, never 401 or 404. Indexes are in the cache for 5 minutes, so a build that starts
-  from nothing soon needs the public registries.
+  most: the server says when it made the list, and the Worker counts from then, wherever the list lay in between. One
+  that is 10 seconds old is used only if a newer one isn't to be had within 3 seconds, and then for 5 more. So a single
+  slow answer can add those to the 15. The server's clock has to be right, which costs up to 5 more if it is ahead. The
+  other choice was Workers KV: one more store, a Cloudflare credential on the server, and up to a minute.
+- Without the server the Worker uses its last list until that is an hour old, so that what is in the cache is still
+  served. After that, or without a list, it answers 503, never 401 or 404. Indexes are in the cache for 5 minutes, so a
+  build that starts from nothing soon needs the public registries.
 - A file that is still arriving, and so isn't checked yet, is `private` for the Worker too: the cache gets it the next
   time.
 - On the plans below Enterprise its cache holds files up to 512 MB. Larger ones come from R2 or the server each time.

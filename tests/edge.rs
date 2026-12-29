@@ -6,11 +6,13 @@ mod support;
 #[path = "support/crates.rs"]
 mod world;
 
-use std::io::{BufRead as _, BufReader};
-use std::net::TcpListener;
+use std::io::{BufRead as _, BufReader, Write as _};
+use std::net::{SocketAddr, TcpListener};
 use std::os::fd::OwnedFd;
 use std::path::Path;
 use std::process::{Command, Stdio};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::time::{Duration, UNIX_EPOCH};
 
 use support::{Mood, Muztazh};
@@ -41,11 +43,11 @@ fn edge(name: &str) -> Edge {
     let address = listener.local_addr().expect("its address");
     let url = format!("http://{address}");
     let server = world.muztazh(&["--tokens", tokens.to_str().unwrap(), "--edge", "edge", "--url", &url]);
-    let worker = start(&world.dir.join("edge"), listener, &server, &own);
+    let worker = start(&world.dir.join("edge"), listener, server.address, &own);
     Edge { world, server, worker, own, client }
 }
 
-fn start(dir: &Path, listener: TcpListener, server: &Muztazh, own: &str) -> Muztazh {
+fn start(dir: &Path, listener: TcpListener, server: SocketAddr, own: &str) -> Muztazh {
     let address = listener.local_addr().expect("its address");
     let target = Path::new(env!("CARGO_TARGET_TMPDIR")).join("edge-target");
     muztazh_edge_build::build(&target, dir).expect("the Worker");
@@ -61,7 +63,7 @@ fn start(dir: &Path, listener: TcpListener, server: &Muztazh, own: &str) -> Muzt
          (name = \"server\", external = (address = \"{}\", http = ()))],\n\
          sockets = [(name = \"http\", http = (), service = \"edge\")]);\n",
         modules.join(", "),
-        server.address
+        server
     );
     let path = dir.join("config.capnp");
     std::fs::write(&path, config).unwrap();
@@ -243,7 +245,40 @@ fn without_the_server_nobody_gets_a_wrong_answer() {
     assert_eq!(edge.worker.get(CONFIG, &[("authorization", "mzt_wrong")]).status, 401);
     // A Worker that never had a list.
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let new = start(&edge.world.dir.join("new"), listener, &edge.server, &edge.own);
+    let new = start(&edge.world.dir.join("new"), listener, edge.server.address, &edge.own);
     let answer = new.get(CONFIG, &[("authorization", &edge.client)]);
     assert_eq!((answer.status, answer.header("cache-control")), (503, "no-store"));
+}
+
+/// As Cloudflare's cache may answer when the server is gone: with an old copy of the list, again and again.
+#[test]
+fn a_list_from_the_cache_is_good_for_an_hour_and_no_longer() {
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("edge-old-list");
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let cache = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = cache.local_addr().unwrap();
+    let body = format!("- {} 2999-12-31\n", sha256(b"mzt_client"));
+    let age = Arc::new(AtomicU64::new(0));
+    let its_age = Arc::clone(&age);
+    std::thread::spawn(move || {
+        for stream in cache.incoming() {
+            let mut stream = stream.unwrap();
+            let lines = BufReader::new(stream.try_clone().unwrap()).lines();
+            let _ = lines.map_while(Result::ok).take_while(|line| !line.is_empty()).count();
+            let made = UNIX_EPOCH.elapsed().unwrap().as_secs() - its_age.load(Relaxed);
+            let size = body.len();
+            // The same for a file: only whether it is answered matters.
+            let head = format!("HTTP/1.1 200 OK\r\nx-muztazh-made: {made}\r\ncontent-length: {size}\r\nconnection: close\r\n");
+            let _ = stream.write_all(format!("{head}\r\n{body}").as_bytes());
+        }
+    });
+    for (minutes, want) in [(59, 200), (61, 503)] {
+        age.store(minutes * 60, Relaxed);
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let worker = start(&dir.join(minutes.to_string()), listener, address, "mzt_worker");
+        for _ in 0..3 {
+            assert_eq!(worker.get(ASK_FILE, &[("authorization", "mzt_client")]).status, want, "{minutes} minutes");
+        }
+    }
 }
