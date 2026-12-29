@@ -51,8 +51,8 @@ client ──> answer ──> Cloudflare's cache ──> packages ──> R2
   file into R2, and every client gets it from there.
 - **Files that never change** (a crate, a jar, a wheel) are sent with `immutable`. R2 has a crate under its SHA-256,
   and a Maven file under its path, with its checksum beside it.
-- **Nothing unchecked is kept, or sent to its end.** R2 is told the checksum before the file. It compares while the file arrives,
-  and an object has its name only when all of it is there and fits. Otherwise the answer is a 502.
+- **Nothing unchecked is kept, or sent to its end.** R2 is told the checksum before the file. It compares while the
+  file arrives, and an object has its name only when all of it is there and fits. Otherwise the answer is a 502.
 - **Indexes** (which versions exist) are good for 5 minutes, then checked upstream with `If-None-Match`. The Durable
   Object knows when that was last done, and tells the cache how much of the 5 minutes is left. After that the
   cache has to ask again (`must-revalidate`): it would otherwise answer an error with what it had, for ever and
@@ -211,12 +211,12 @@ in it would be shared.
 - The Worker runs in Cloudflare's runtime (`workerd`) with a small R2 of the tests' own, that can be told to fail, to
   hang and to lose a file. Before a release, once with Cloudflare's own simulator of R2 (`wrangler dev`).
 - By hand, before a release: a real project's lockfile against the real registry. On 2026-12-28, mek's `Cargo.lock`
-  (399 crates) with `cargo fetch --locked`, on the prototype's server: the first run was 782 misses, the second, from
-  an empty cargo home, 782 hits. On 2026-12-29, this repository's own `Cargo.lock` (126 crates) on the Worker with
-  Cloudflare's simulator of R2: all of them came, and again from an empty cargo home without a request to crates.io.
-  The same day, a Gradle 9.9.4 build with a plugin from the portal and libraries from Central and Google: 112 misses, and
-  none from a second, empty Gradle home. Four jars of 55 MB, with the wait cut to 1 second, were passed on whole, and were
-  in R2 about when the client had them.
+  (399 crates) with `cargo fetch --locked`, on the prototype's server: the first run was 782 misses, the second,
+  from an empty cargo home, 782 hits. On 2026-12-29, this repository's own `Cargo.lock` (126 crates) on the Worker
+  with Cloudflare's simulator of R2: all of them came, and again from an empty cargo home without a request to
+  crates.io. The same day, a Gradle 9.9.4 build with a plugin from the portal and libraries from Central and Google:
+  112 misses, and none from a second, empty Gradle home. Four jars of 55 MB, with the wait cut to 1 second, were
+  passed on whole, and were in R2 about when the client had them.
 
 ## Order
 
