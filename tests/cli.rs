@@ -34,7 +34,7 @@ fn an_address_no_client_can_use_needs_a_url() {
     let dir = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join("no-url");
     std::fs::create_dir_all(&dir).unwrap();
     let tokens = dir.join("tokens");
-    std::fs::write(&tokens, format!("laptop {}\n", "0".repeat(64))).unwrap();
+    std::fs::write(&tokens, format!("laptop {} 9999-12-31\n", "0".repeat(64))).unwrap();
     let out = std::process::Command::new(env!("CARGO_BIN_EXE_muztazh"))
         .args(["serve", "--listen", "0.0.0.0:0", "--dir"])
         .arg(dir.join("store"))

@@ -33,7 +33,7 @@ Fetches packages from public registries once, checks them, and serves them to ev
 - `src/flight.rs`: one fetch for all who ask at the same time.
 - `src/upstream.rs`: requests to registries.
 - `src/answer.rs`: a file as an HTTP answer: ranges, conditions, how long it may be kept.
-- `src/auth.rs`: tokens, in the three ways clients send them.
+- `src/auth.rs`: tokens, in the three ways clients send them, and the file they are in. `src/date.rs`: their last days.
 - `src/setup.rs`: `muztazh setup`: makes a client use muztazh. The tests set their clients up with it.
 - `tests/support/`: a fake registry that counts what it is asked, and a running muztazh.
 - `docs/design.md`: the design, what is decided, and what is not built yet.

@@ -62,7 +62,7 @@ pub(crate) fn check_base(url: &str) -> Result<String, String> {
 }
 
 #[expect(deprecated, reason = "ring has no post-quantum key exchange; aws-lc-rs, which has it, isn't used in tinkworks")]
-fn ring() -> rustls::crypto::CryptoProvider {
+pub(crate) fn ring() -> rustls::crypto::CryptoProvider {
     rustls::crypto::ring::default_provider()
 }
 

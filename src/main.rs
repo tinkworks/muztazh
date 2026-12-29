@@ -4,6 +4,7 @@ mod answer;
 mod arrival;
 mod auth;
 mod cargo;
+mod date;
 mod fail;
 mod flight;
 mod maven;
@@ -34,6 +35,56 @@ enum Command {
     /// Make a client on this machine use muztazh
     #[command(subcommand)]
     Setup(Setup),
+    /// Give out and withdraw the tokens of a server's `--tokens` file, which it reads again within seconds
+    #[command(subcommand)]
+    Token(Token),
+}
+
+#[derive(Subcommand)]
+enum Token {
+    /// Make a token and print it, this once: the file has only its SHA-256
+    Add {
+        /// Whose it is: one repository's CI, one builder or one machine
+        name: String,
+        /// The file, made if there is none
+        #[arg(long)]
+        tokens: PathBuf,
+        /// How many days after today it is good
+        #[arg(long, default_value_t = 90, value_parser = clap::value_parser!(u64).range(1..=3650))]
+        days: u64,
+    },
+    /// Withdraw a client's token
+    Remove {
+        name: String,
+        #[arg(long)]
+        tokens: PathBuf,
+    },
+    /// Show each client and its token's last day
+    List {
+        #[arg(long)]
+        tokens: PathBuf,
+    },
+}
+
+fn token(command: Token) -> Result<(), String> {
+    match command {
+        Token::Add { name, tokens, days } => {
+            let (token, until) = auth::add(&tokens, &name, days)?;
+            // Not beside the token, so that only it goes into a pipe.
+            eprintln!("{name}'s token, good until {until}. It is shown only now:");
+            println!("{token}");
+        }
+        Token::Remove { name, tokens } => {
+            auth::remove(&tokens, &name)?;
+            println!("{name}'s token is withdrawn");
+        }
+        Token::List { tokens } => {
+            for (name, until, ended) in auth::list(&tokens)? {
+                println!("{name} {until}{}", if ended { " ended" } else { "" });
+            }
+        }
+    }
+    Ok(())
 }
 
 #[derive(Subcommand)]
@@ -65,7 +116,7 @@ struct Serve {
     /// The address clients use, when it isn't the one listened on
     #[arg(long)]
     url: Option<String>,
-    /// Who may ask: a file with a line `name sha256-of-the-token` for each client
+    /// Who may ask: a file that `muztazh token` writes
     #[arg(long)]
     tokens: Option<PathBuf>,
     /// Seconds an index is served without asking upstream whether it changed
@@ -98,6 +149,7 @@ fn main() -> ExitCode {
     let args = match Cli::parse().command {
         Command::Serve(args) => args,
         Command::Setup(client) => return ended(set_up(client)),
+        Command::Token(command) => return ended(token(command)),
     };
     let (ttl, stale) = (Duration::from_secs(args.index_ttl), Duration::from_secs(args.stale_limit));
     let config = serve::Config {

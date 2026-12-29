@@ -17,8 +17,9 @@ use tokio::net::TcpListener;
 use tokio::signal::unix::{SignalKind, signal};
 
 use crate::answer::{self, Body};
-use crate::auth::Tokens;
+use crate::auth::{Keys, Who};
 use crate::cargo::{self, Cargo};
+use crate::date;
 use crate::fail::Fail;
 use crate::maven::{self, Maven};
 use crate::store::Store;
@@ -38,14 +39,14 @@ pub(crate) struct Config {
 
 struct Server {
     url: String,
-    tokens: Option<Tokens>,
+    keys: Option<Arc<Keys>>,
     cargo: Cargo,
     maven: Maven,
 }
 
 pub(crate) async fn run(config: Config) -> Result<(), String> {
-    let tokens = config.tokens.as_deref().map(Tokens::read).transpose()?;
-    if tokens.is_none() && !config.listen.ip().is_loopback() {
+    let keys = config.tokens.map(Keys::open).transpose()?.map(Arc::new);
+    if keys.is_none() && !config.listen.ip().is_loopback() {
         return Err(format!("{} can be reached from outside: --tokens must say who may ask", config.listen));
     }
     if config.url.is_none() && config.listen.ip().is_unspecified() {
@@ -61,9 +62,12 @@ pub(crate) async fn run(config: Config) -> Result<(), String> {
     let listener = TcpListener::bind(config.listen).await.map_err(|error| format!("{}: {error}", config.listen))?;
     let address = listener.local_addr().map_err(|error| error.to_string())?;
     let url = config.url.map_or_else(|| format!("http://{address}"), |url| url.trim_end_matches('/').to_owned());
+    if let Some(keys) = keys.clone() {
+        tokio::spawn(async move { keys.follow().await });
+    }
     println!("listening on http://{address}");
 
-    let server = Arc::new(Server { url, tokens, cargo, maven });
+    let server = Arc::new(Server { url, keys, cargo, maven });
     let mut http = auto::Builder::new(TokioExecutor::new());
     http.http1().timer(TokioTimer::new()).header_read_timeout(Duration::from_secs(30));
     http.http2().timer(TokioTimer::new());
@@ -104,13 +108,16 @@ impl Server {
         let start = Instant::now();
         let (method, path) = (request.method().clone(), request.uri().path().to_owned());
         let who = request.headers().get(header::AUTHORIZATION).and_then(|v| v.to_str().ok());
-        let client = match &self.tokens {
-            None => Some("anyone"),
-            Some(tokens) => who.and_then(|header| tokens.client(header)),
+        let tokens = self.keys.as_ref().map(|keys| keys.tokens());
+        let who = match (&tokens, who) {
+            (None, _) => Who::Client("anyone"),
+            (Some(tokens), Some(header)) => tokens.who(header, date::today()),
+            (Some(_), None) => Who::Unknown,
         };
+        let client = if let Who::Client(name) = who { Some(name) } else { None };
         let response = match client {
             _ if path == "/healthz" => answer::text(StatusCode::OK, "ok\n".to_owned()),
-            None => refuse(),
+            None => refuse(&who),
             Some(_) if method != Method::GET && method != Method::HEAD => {
                 let mut response = answer::text(StatusCode::METHOD_NOT_ALLOWED, "only GET and HEAD\n".to_owned());
                 response.headers_mut().insert(header::ALLOW, HeaderValue::from_static("GET, HEAD"));
@@ -136,23 +143,27 @@ impl Server {
         let whole = answer::whole(request.method(), request.headers());
         if let Some(path) = path.strip_prefix("/maven/") {
             let found = self.maven.get(path, whole).await?;
-            return answer::file(request.method(), request.headers(), found, self.tokens.is_none()).await;
+            return answer::file(request.method(), request.headers(), found, self.keys.is_none()).await;
         }
         let path = path.strip_prefix("/cargo/").ok_or(Fail::Missing)?;
         if path == "index/config.json" {
-            let config = Cargo::config(&self.url, self.tokens.is_some());
+            let config = Cargo::config(&self.url, self.keys.is_some());
             let mut response = answer::text(StatusCode::OK, config);
             response.headers_mut().insert(header::CONTENT_TYPE, HeaderValue::from_static("application/json"));
             return Ok(response);
         }
         let found = self.cargo.get(path, whole).await?;
-        answer::file(request.method(), request.headers(), found, self.tokens.is_none()).await
+        answer::file(request.method(), request.headers(), found, self.keys.is_none()).await
     }
 }
 
 /// Asks for a token in the way each client understands: cargo reads its own scheme, the rest `Basic`.
-fn refuse() -> Response<Body> {
-    let mut response = answer::text(StatusCode::UNAUTHORIZED, "a token is needed\n".to_owned());
+fn refuse(who: &Who<'_>) -> Response<Body> {
+    let why = match who {
+        Who::Ended(name, until) => format!("the token of {name} was good until {}\n", date::write(*until)),
+        _ => "a token is needed\n".to_owned(),
+    };
+    let mut response = answer::text(StatusCode::UNAUTHORIZED, why);
     response.headers_mut().append(header::WWW_AUTHENTICATE, HeaderValue::from_static("Cargo"));
     response.headers_mut().append(header::WWW_AUTHENTICATE, HeaderValue::from_static("Basic realm=\"muztazh\""));
     response

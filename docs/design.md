@@ -6,8 +6,8 @@ are not built.
 
 ## The design
 
-One Rust program on a Fly machine in `iad`, with its files in Cloudflare R2, and CloudFront in front of it for
-everyone outside Fly. CloudFront is the only AWS service used. mek and grotz reach the program over Fly's private
+One Rust program on a Fly machine in `iad`, with its files in Cloudflare R2, and Cloudflare in front of it for
+everyone outside Fly. No AWS service is used. mek and grotz reach the program over Fly's private
 network, where traffic within a region is free. Every request needs a token. Formats come one at a time: crates,
 Maven, plain downloads for Bazel, Python, npm, Go.
 
@@ -22,7 +22,7 @@ Read from both repositories on 2026-12-28.
 | --- | --- | --- |
 | mek's jobs | A fetch phase with the network on, then the command runs offline. What it fetched is packed and kept in a bucket for each repository, so a changed lockfile downloads everything again | crates, Maven and Bazel's downloads close by. No secret may be on the job's machine |
 | mek's boxes | `--net registries` allows 13 package hosts through mek's own proxy | One host in place of 13, later |
-| GitHub Actions | Each run downloads from the public registries, or restores a cache kept for its repository | One cache for all repositories, through CloudFront |
+| GitHub Actions | Each run downloads from the public registries, or restores a cache kept for its repository | One cache for all repositories, through Cloudflare |
 | Developers' machines | From the public registries | The same, with a token for each machine |
 | grotz | Nothing: its actions have no network. Whoever builds on it (a laptop, CI, mek) fetches first, with Bazel | Bazel's downloads: crates, Maven files, archives, toolchains |
 
@@ -36,7 +36,7 @@ for *packages* and doesn't replace it.
 ## How it works
 
 ```
-laptop, GitHub runner ──> CloudFront ──┐
+laptop, GitHub runner ──> Cloudflare ──┐
                                        ├──> muztazh on Fly (iad) ──> crates.io, Maven Central, ...
 mek's jobs, grotz's builds in iad ─────┘         │
          (private network)                       └──> R2: blobs by SHA-256
@@ -46,7 +46,7 @@ mek's jobs, grotz's builds in iad ─────┘         │
   `immutable`. The blob gets its name only after all of it is written, hashed and synced.
 - **Indexes** (which versions exist) are kept 5 minutes, then checked upstream with `If-None-Match`.
 - **One fetch for many.** Requests for the same file at the same time wait for one download. It goes on if the
-  client that started it leaves. CloudFront does the same at each edge.
+  client that started it leaves.
 - **Nothing unchecked is sent whole.** A file that arrives within 2 seconds is compared before its first byte goes
   out, and a wrong one is a 502. A larger or slower one is sent while it arrives, because clients and the edge give up
   on an answer that doesn't begin. Its last 64 KB wait until the hash is right. If it isn't, the connection ends early:
@@ -76,27 +76,27 @@ after another, so without it one that is down would stop them all.
 
 - **Closed.** Every request needs a token; the server refuses to start on a public address without them. An open
   proxy would pay for strangers' downloads.
-- One token for each kind of client. The server keeps SHA-256s of them, not the tokens.
+- The server keeps SHA-256s of the tokens, not the tokens.
 - Clients send tokens in three ways (cargo: the bare header; npm: `Bearer`; the rest: `Basic`). All three work.
-- **CloudFront removes `Authorization` from a `GET` unless told otherwise, and a cached file never reaches the
-  server.** So the token has to be checked at the edge, by a CloudFront Function with the hashes in its key-value
-  store. Until that exists, answers to a token are marked `private`, which CloudFront doesn't cache as long as the
-  cache policy's minimum TTL is 0. With a higher one it would, and hand them to anyone: the minimum has to be 0.
+- **A cached file never reaches the server**, so the token has to be checked at the edge, by a Cloudflare Worker with
+  the same hashes, before the cache is asked. Until that exists, answers to a token are marked `private`, which a
+  shared cache must not keep.
 - **mek's jobs hold no secret.** `mek job` adds the token from outside the command, as it does for grotz's key.
 - **Pull requests from forks get no token**, because GitHub gives them no secrets. They use the public registries.
 
-Added by the owner on 2026-12-29, and not built:
+- **Everything that uses muztazh has a token of its own**: every repository's CI, every builder and every machine. A
+  token has a name and a last day, is shown once, and is withdrawn alone, without a restart (`muztazh token`). The log
+  names the client of every request.
 
-- **A token for everything that uses muztazh**, each its own: one for every repository's CI, builder and machine, not
-  one for each kind. A token has a name and an end date, can be withdrawn alone without a restart, and is shown once.
-  The log names the client of every request.
-- **Protection from floods of requests by Cloudflare.** A request without a good token ends there and never reaches the
-  server, and the server has no public address to go around it by: it opens a tunnel out to Cloudflare.
-- **Open: whether Cloudflare takes CloudFront's place or stands before it.** Proposed: takes its place. A Worker there
-  can check the token before the cache is asked, which settles the point about `Authorization` above, and the files are
-  in R2 already. With both, each request passes two networks, and CloudFront's own address has to be closed too. The
-  Worker can be Rust. On the plans below Enterprise its cache holds files up to 512 MB; larger ones come from R2 or the
-  server each time.
+### Cloudflare in front
+
+Decided on 2026-12-29, in place of CloudFront, and not built.
+
+- It protects from floods of requests. One without a good token ends there, and never reaches the server.
+- The server has no public address to go around it by: it opens a tunnel out to Cloudflare.
+- A Worker checks the token, takes it off the request, and only then asks the cache. It is to be written in Rust.
+- The Worker needs the list of hashes. How a withdrawal gets there, and how fast, is still to be designed.
+- On the plans below Enterprise its cache holds files up to 512 MB. Larger ones come from R2 or the server each time.
 
 ### When muztazh is down
 
@@ -143,14 +143,14 @@ A private package name must never be looked up on a public registry, where a str
 
 Only cargo's, Bazel's and Gradle's rows have been tried.
 
-`config.json` tells cargo one address for the files. Through `mek job` the address is another than through CloudFront,
+`config.json` tells cargo one address for the files. Through `mek job` the address is another than through Cloudflare,
 so the server will take a list of its own addresses and answer with the one that was asked. Not built.
 
 ## Choices
 
 ### Where files live
 
-In R2. Its transfer out is free, so a file that CloudFront doesn't hold costs only Fly's transfer. Files outlive the
+In R2. Its transfer out is free, so a file that the edge doesn't hold costs only Fly's transfer. Files outlive the
 machine, and a second machine can use the same store. The other choices were a Fly volume (nothing to build, but
 one machine's disk, and several times the price for a GB) and S3 (a second AWS service).
 
