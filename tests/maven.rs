@@ -714,3 +714,15 @@ fn a_plugin_of_today_is_held() {
     world.send_on(path, &format!("{}/{path}", world.central.url));
     assert_eq!(get(&worker, "gradle-plugins", path).status, 403);
 }
+
+/// Cloudflare takes an object out of memory when nobody has asked for it for 10 seconds.
+#[test]
+fn what_was_noted_outlives_an_idle_time() {
+    let world = world("maven-idle");
+    let worker = world.worker(&[]);
+    assert_eq!(get(&worker, "google", LIST).status, 404);
+    world.mood(Mood::Down);
+    #[expect(clippy::disallowed_methods, reason = "the time is what is tested")]
+    std::thread::sleep(Duration::from_secs(13));
+    assert_eq!(get(&worker, "google", LIST).status, 404);
+}
