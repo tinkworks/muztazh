@@ -9,6 +9,7 @@ mod cargo;
 mod cloudflare;
 mod fail;
 mod list;
+mod maven;
 mod one;
 mod upstream;
 

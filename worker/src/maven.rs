@@ -1,0 +1,235 @@
+//! Maven repositories: <https://maven.apache.org/repository/layout.html>. What a path names, which checksums there are,
+//! and where the Gradle plugin portal sends on to.
+
+use muztazh_tokens::is_sha256;
+
+/// The list of an artifact's versions. It changes, and nothing else does.
+const METADATA: &str = "maven-metadata.xml";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Sum {
+    Sha1,
+    Sha256,
+    Sha512,
+    /// Passed on, and never what a file is checked against.
+    Md5,
+}
+
+impl Sum {
+    const ALL: [Sum; 4] = [Sum::Sha1, Sum::Sha256, Sum::Sha512, Sum::Md5];
+
+    pub(crate) fn suffix(self) -> &'static str {
+        match self {
+            Sum::Sha1 => ".sha1",
+            Sum::Sha256 => ".sha256",
+            Sum::Sha512 => ".sha512",
+            Sum::Md5 => ".md5",
+        }
+    }
+
+    fn digits(self) -> usize {
+        match self {
+            Sum::Sha1 => 40,
+            Sum::Sha256 => 64,
+            Sum::Sha512 => 128,
+            Sum::Md5 => 32,
+        }
+    }
+
+    /// The checksum in a checksum file. Some have only that, some a file's name before or after it.
+    pub(crate) fn read(self, text: &[u8]) -> Option<String> {
+        let words = std::str::from_utf8(text).ok()?.split(|c: char| c.is_whitespace() || c == '=');
+        let mut sums = words.filter(|w| w.len() == self.digits() && w.bytes().all(|b| b.is_ascii_hexdigit()));
+        sums.next().map(str::to_ascii_lowercase)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Kind {
+    Metadata,
+    /// The checksum of the metadata: worked out from the copy here, or it could be of another version of it.
+    MetadataSum(Sum),
+    Sum(Sum),
+    File,
+}
+
+/// What a path names, or `None` if it can't be in a repository.
+fn kind(path: &str) -> Option<Kind> {
+    let good = |part: &str| {
+        !part.is_empty() && part != "." && part != ".." && part.bytes().all(|b| b.is_ascii_alphanumeric() || b"._-+~".contains(&b))
+    };
+    if path.len() > 1024 || !path.split('/').all(good) {
+        return None;
+    }
+    let (sum, plain) = match Sum::ALL.into_iter().find_map(|sum| Some((sum, path.strip_suffix(sum.suffix())?))) {
+        Some((sum, plain)) => (Some(sum), plain),
+        None => (None, path),
+    };
+    let (dir, file) = plain.rsplit_once('/')?;
+    if file.is_empty() || Sum::ALL.iter().any(|sum| file.ends_with(sum.suffix())) {
+        return None;
+    }
+    if file == METADATA {
+        return Some(sum.map_or(Kind::Metadata, Kind::MetadataSum));
+    }
+    // GROUP/ARTIFACT/VERSION/FILE. Snapshots change under the same name, and none of these repositories has them.
+    if dir.split('/').count() < 3 || dir.ends_with("-SNAPSHOT") {
+        return None;
+    }
+    Some(sum.map_or(Kind::File, Kind::Sum))
+}
+
+pub(crate) fn content_type(path: &str) -> &'static str {
+    match path.rsplit('.').next().unwrap_or("") {
+        "pom" | "xml" => "application/xml",
+        "jar" => "application/java-archive",
+        "module" => "application/json",
+        "sha1" | "sha256" | "sha512" | "md5" | "asc" => "text/plain",
+        _ => "application/octet-stream",
+    }
+}
+
+/// The repositories here. Each has its own path, and none is asked for what another doesn't have.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Repo {
+    Central,
+    Google,
+    Plugins,
+}
+
+impl Repo {
+    pub(crate) const ALL: [Repo; 3] = [Repo::Central, Repo::Google, Repo::Plugins];
+
+    /// Its part of the path here.
+    pub(crate) fn name(self) -> &'static str {
+        match self {
+            Repo::Central => "central",
+            Repo::Google => "google",
+            Repo::Plugins => "gradle-plugins",
+        }
+    }
+
+    /// Its setting, and its address without one.
+    pub(crate) fn setting(self) -> (&'static str, &'static str) {
+        match self {
+            Repo::Central => ("MAVEN_CENTRAL", "https://repo.maven.apache.org/maven2"),
+            Repo::Google => ("MAVEN_GOOGLE", "https://dl.google.com/dl/android/maven2"),
+            Repo::Plugins => ("MAVEN_PLUGINS", "https://plugins.gradle.org/m2"),
+        }
+    }
+}
+
+/// `/maven/REPOSITORY/PATH`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Asked {
+    pub(crate) repo: Repo,
+    pub(crate) path: String,
+    pub(crate) kind: Kind,
+}
+
+impl Asked {
+    pub(crate) fn read(path: &str) -> Option<Asked> {
+        let (name, path) = path.strip_prefix("/maven/")?.split_once('/')?;
+        let repo = Repo::ALL.into_iter().find(|repo| repo.name() == name)?;
+        // Some clients escape these.
+        let path = path.replace("%2B", "+").replace("%2b", "+").replace("%7E", "~").replace("%7e", "~");
+        Some(Asked { repo, kind: kind(&path)?, path })
+    }
+
+    /// The path that names it, always the same one.
+    pub(crate) fn path(&self) -> String {
+        format!("/maven/{}/{}", self.repo.name(), self.path)
+    }
+}
+
+/// The SHA-256 in an address where the plugin portal keeps `path`, or `None` if it isn't one:
+/// `FILES/org.example/hello/1.0/SHA-256/hello-1.0.jar`.
+pub(crate) fn plugin_file<'a>(files: &str, path: &str, to: &'a str) -> Option<&'a str> {
+    let mut parts = path.rsplitn(4, '/');
+    let (file, version, artifact, group) = (parts.next()?, parts.next()?, parts.next()?, parts.next()?);
+    let escaped = |part: &str| part.replace('+', "%2B");
+    let before = format!("{files}/{}/{}/{}/", escaped(&group.replace('/', ".")), escaped(artifact), escaped(version));
+    let sha256 = to.strip_prefix(&before)?.strip_suffix(&escaped(file))?.strip_suffix('/')?;
+    is_sha256(sha256).then_some(sha256)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn what_a_path_names() {
+        for (path, want) in [
+            ("junit/junit/4.13.2/junit-4.13.2.jar", Kind::File),
+            ("junit/junit/4.13.2/junit-4.13.2.jar.asc", Kind::File),
+            ("junit/junit/4.13.2/junit-4.13.2.jar.sha1", Kind::Sum(Sum::Sha1)),
+            ("junit/junit/4.13.2/junit-4.13.2.jar.asc.sha512", Kind::Sum(Sum::Sha512)),
+            ("a/b/1.0+c~d/b-1.0+c~d.pom.md5", Kind::Sum(Sum::Md5)),
+            ("junit/junit/maven-metadata.xml", Kind::Metadata),
+            ("org/apache/maven/plugins/maven-metadata.xml", Kind::Metadata),
+            ("junit/junit/maven-metadata.xml.sha256", Kind::MetadataSum(Sum::Sha256)),
+        ] {
+            assert_eq!(kind(path), Some(want), "{path}");
+        }
+        let long = format!("a/b/1/{}", "x".repeat(1024));
+        for bad in [
+            "",
+            "/",
+            "a",
+            "a/b/c.jar",
+            "a/b/1/",
+            "a//1/b.jar",
+            "a/../1/b.jar",
+            "a/b/./b.jar",
+            "/a/b/1/b.jar",
+            "a/b/1/b%2f.jar",
+            "a/b/1/b.jar?x",
+            "a/b/1/b.jar.sha1.sha1",
+            "a/b/1/.sha1",
+            "a/b/1-SNAPSHOT/b-1-SNAPSHOT.jar",
+            &long,
+        ] {
+            assert_eq!(kind(bad), None, "{bad}");
+        }
+    }
+
+    #[test]
+    fn every_path_that_is_read_has_one_spelling() {
+        let asked = Asked::read("/maven/gradle-plugins/a/b/1%2B2%7e3/b-1%2b2~3.jar").expect("a file");
+        assert_eq!(asked.path(), "/maven/gradle-plugins/a/b/1+2~3/b-1+2~3.jar");
+        assert_eq!(Asked::read(&asked.path()), Some(asked));
+        for bad in ["/maven/", "/maven/central", "/maven/central/", "/maven/other/a/b/1/b.jar", "/central/a/b/1/b.jar", ""] {
+            assert_eq!(Asked::read(bad), None, "{bad}");
+        }
+    }
+
+    #[test]
+    fn where_the_portal_keeps_a_plugin() {
+        let (sum, path) = ("0a".repeat(32), "org/example/hello/1.0+2/hello-1.0+2.jar");
+        let to = |before: &str, after: &str| format!("{before}/{sum}/{after}");
+        let good = to("https://f/org.example/hello/1.0%2B2", "hello-1.0%2B2.jar");
+        assert_eq!(plugin_file("https://f", path, &good), Some(&sum[..]));
+        for bad in [
+            to("https://g/org.example/hello/1.0%2B2", "hello-1.0%2B2.jar"),
+            to("https://f/org.example/hello/1.1", "hello-1.0%2B2.jar"),
+            to("https://f/org.example/hello/1.0%2B2", "other-1.0%2B2.jar"),
+            good.replace("0a0a", "0a"),
+            good.replace("0a0a", "../a"),
+            "https://f/org.example/hello/1.0%2B2/hello-1.0%2B2.jar".to_owned(),
+        ] {
+            assert_eq!(plugin_file("https://f", path, &bad), None, "{bad}");
+        }
+    }
+
+    #[test]
+    fn checksum_files_as_they_are_found() {
+        let sum = "8ac9e16d933b6fb43bc7f576336b8f4d7eb5ba12";
+        for text in [sum.to_owned(), format!("{sum}\n"), format!("{sum}  junit.jar"), format!("SHA1(junit.jar)= {sum}"), sum.to_uppercase()]
+        {
+            assert_eq!(Sum::Sha1.read(text.as_bytes()).as_deref(), Some(sum), "{text}");
+        }
+        for bad in ["", "<html>", &sum[1..], &format!("{sum}0")] {
+            assert_eq!(Sum::Sha1.read(bad.as_bytes()), None, "{bad}");
+        }
+    }
+}
