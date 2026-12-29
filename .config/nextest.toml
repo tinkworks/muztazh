@@ -7,3 +7,8 @@ fail-fast = false
 # No retries: a retry hides a real bug.
 retries = 0
 failure-output = "immediate-final"
+
+# Gradle starts from nothing in each, as on a new machine: about 25 s on GitHub's runners.
+[[profile.default.overrides]]
+filter = "test(/^gradle_/)"
+slow-timeout = { period = "30s", terminate-after = 4 }
