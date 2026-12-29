@@ -102,7 +102,7 @@ doesn't answer).
 - Requests for the same file at the same time are one request upstream, but for the slow ones below.
 - While upstream is down, what is here is still served: a package file always, an index for at most 7 days after its
   last check. "No such file" from a Maven repository is kept too, for at most a day, because builds ask one repository
-  after another.
+  after another. A registry counts as down when it fails, or hasn't begun its answer after 5 seconds.
 - A package file that is here is served by its hash even after its registry has removed it. By its version alone it is
   a 404 once the index no longer has it.
 - A file that isn't in R2 after 8 seconds is sent while it arrives, all but its last 64 KB, which wait for the checksum.

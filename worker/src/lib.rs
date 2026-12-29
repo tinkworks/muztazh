@@ -1,8 +1,8 @@
 //! muztazh as a Cloudflare Worker, with its files in R2.
 //!
 //! `answer` checks the token, and passes on to `packages`, which has Cloudflare's cache in front of it: who has no token
-//! gets nothing from the cache either. `packages` (in `packages.rs`) answers from R2, and asks a Durable Object (`one`) to fetch what isn't
-//! there. `cargo run -p muztazh-worker-build` packs it.
+//! gets nothing from the cache either. `packages`, in `packages.rs`, answers from R2, and asks a Durable Object (`one`)
+//! to fetch what isn't there. `cargo run -p muztazh-worker-build` packs it.
 
 mod answer;
 mod asked;

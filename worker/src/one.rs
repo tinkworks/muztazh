@@ -1,6 +1,6 @@
-//! One Durable Object for each file that is fetched, and for each index or list of versions. Cloudflare runs one instance of it in the world,
-//! so that all who ask at the same time wait for one fetch. It puts the file into R2 and says so; the file itself never
-//! goes through here to a client.
+//! One Durable Object for each file that is fetched, and for each index or list of versions. Cloudflare runs one instance
+//! of it in the world, so that all who ask at the same time wait for one fetch. It puts the file into R2 and says so; the
+//! file itself never goes through here to a client.
 
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
@@ -34,8 +34,9 @@ const WAIT_R2: u32 = 3_000;
 const WAIT_WITH_COPY: u32 = 5_000;
 /// Milliseconds without asking an upstream that just failed about what is already here.
 const REST: f64 = 30_000.0;
-/// How old "no such file" and "sent on" may get while upstream is down: the file may have been published since.
-const DAY: f64 = 24.0 * 3600.0 * 1000.0;
+/// How many seconds old "no such file" and "sent on" may get while upstream is down: the file may have been published
+/// since.
+const DAY: f64 = 24.0 * 3600.0;
 /// Under this name an object keeps its note.
 const NOTE: &str = "note";
 
@@ -92,6 +93,8 @@ struct Inner {
     running: RefCell<Option<Flight>>,
     /// Until when upstream isn't asked about what is already known.
     rest: Cell<f64>,
+    /// Whether the fetch that is under way has a file coming: then it isn't missing any more, however long it takes.
+    coming: Cell<bool>,
 }
 
 #[wasm_bindgen]
@@ -99,16 +102,17 @@ impl One {
     #[wasm_bindgen(constructor)]
     pub fn new(state: JsValue, env: JsValue) -> One {
         let (state, env) = (state.unchecked_into(), env.unchecked_into());
-        One(Rc::new(Inner { state, env, running: RefCell::new(None), rest: Cell::new(0.0) }))
+        One(Rc::new(Inner { state, env, running: RefCell::new(None), rest: Cell::new(0.0), coming: Cell::new(false) }))
     }
 
     /// For a path that names something: sees to it that it is in R2, or says where else it is. With `?now` an index is
-    /// checked although it isn't due.
+    /// checked although it isn't due. With `?known` upstream isn't asked: it is a 404 if nothing was noted.
     pub fn fetch(&self, request: Request) -> Promise {
         let inner = Rc::clone(&self.0);
         future_to_promise(async move {
             let url = Url::new(&request.url())?;
             let got = match Asked::read(&url.pathname()) {
+                Some(_) if url.search() == "?known" => inner.known().await,
                 Some(asked) => inner.see_to(asked, url.search() == "?now").await,
                 None => Err(Fail::Missing),
             };
@@ -142,6 +146,7 @@ impl Inner {
                 console::error_1(&fail.to_string().into());
             }
             inner.running.take();
+            inner.coming.set(false);
             got
         };
         let flight = flight.boxed_local().shared();
@@ -159,7 +164,8 @@ impl Inner {
     /// is good.
     async fn see_to(self: &Rc<Self>, asked: Asked, now_please: bool) -> Result<(Is, Source, f64), Fail> {
         let (ttl, stale) = (self.env.seconds("INDEX_SECONDS", 300.0)?, self.env.seconds("STALE_SECONDS", 7.0 * 24.0 * 3600.0)?);
-        let note = self.state.storage().get(NOTE).await?.as_string().as_deref().and_then(Note::read);
+        let gone = self.env.seconds("MISSING_SECONDS", DAY)?;
+        let note = self.note().await?;
         // Whether a file is here, only R2 says: nobody asks while it is.
         let note = note.filter(|note| !(asked.is_file() && note.is == Is::Here));
         let age = note.map_or(f64::INFINITY, |note| now() - note.checked);
@@ -175,19 +181,21 @@ impl Inner {
                 return Ok((note.is, Source::Hit, ttl));
             }
         }
-        let copy = note.filter(|note| age < if note.is == Is::Here { stale } else { stale.min(DAY) });
+        let copy = note.filter(|note| age < if note.is == Is::Here { stale } else { stale.min(gone) });
         // Not for long: upstream may be back soon.
         let old = copy.map(|note| (note.is, Source::Stale, REST.min(ttl)));
-        if let Some(old) = old.filter(|_| now() < self.rest.get()) {
+        if let Some(old) = old.filter(|_| now() < self.rest.get() && !self.coming.get()) {
             return Ok(old);
         }
         let path = asked.path();
         let flight = self.fly(Rc::clone(self).fetch_now(asked));
         let good = |got: Result<(Is, Source), Fail>| got.map(|(is, source)| (is, source, ttl));
         let Some(old) = old else { return good(flight.await) };
-        match within(WAIT_WITH_COPY, flight).await? {
+        match within(WAIT_WITH_COPY, flight.clone()).await? {
             Some(Err(Fail::Upstream(_) | Fail::Internal(_))) => Ok(old),
             Some(got) => good(got),
+            // Who asked passes it on when that takes too long.
+            None if self.coming.get() => good(flight.await),
             None => {
                 let why = format!("{path}: no answer in {} s, so what is known is used", WAIT_WITH_COPY / 1000);
                 console::error_1(&why.into());
@@ -195,6 +203,15 @@ impl Inner {
                 Ok(old)
             }
         }
+    }
+
+    async fn note(&self) -> Result<Option<Note>, Fail> {
+        Ok(self.state.storage().get(NOTE).await?.as_string().as_deref().and_then(Note::read))
+    }
+
+    async fn known(&self) -> Result<(Is, Source, f64), Fail> {
+        let note = self.note().await?.ok_or(Fail::Missing)?;
+        Ok((note.is, Source::Hit, 0.0))
     }
 
     async fn fetch_now(self: Rc<Self>, asked: Asked) -> Result<(Is, Source), Fail> {
@@ -300,7 +317,7 @@ impl Inner {
             let how = object(&[(sum.name(), hex.into()), ("customMetadata", notes.into())]);
             files.put(key, &content, &how).await.map_err(|error| not_kept(&url, &error))
         };
-        Ok(match open(&self.env, asked, put).await? {
+        Ok(match open(&self.env, asked, || self.coming.set(true), put).await? {
             Opened::Here(_) => (Is::Here, Source::Miss),
             Opened::Moved(repo) => (Is::In(repo), Source::Miss),
         })

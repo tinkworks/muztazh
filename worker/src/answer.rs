@@ -59,7 +59,7 @@ pub(crate) fn short(status: u16, content: &str, keep: &str, source: &str) -> Res
 }
 
 /// A file that is passed on. No cache has it: whether it is right is known only at its end.
-pub(crate) fn passing(content: &ReadableStream, length: Option<f64>, kind: &str) -> Result<Response, JsValue> {
+pub(crate) fn passing(content: Option<&ReadableStream>, length: Option<f64>, kind: &str) -> Result<Response, JsValue> {
     let (how, headers) = (ResponseInit::new(), Headers::new()?);
     headers.set("cache-control", "no-store")?;
     headers.set(X_CACHE, "miss")?;
@@ -68,7 +68,7 @@ pub(crate) fn passing(content: &ReadableStream, length: Option<f64>, kind: &str)
         headers.set("content-length", &format!("{length:.0}"))?;
     }
     how.set_headers(&headers);
-    Response::new_with_opt_readable_stream_and_init(Some(content), &how)
+    Response::new_with_opt_readable_stream_and_init(content, &how)
 }
 
 /// What is in R2, whole: with a `Range`, Cloudflare's cache cuts the part out itself, and elsewhere a whole file is a good

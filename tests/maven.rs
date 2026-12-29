@@ -245,7 +245,8 @@ fn not_there_is_kept_for_a_while_and_an_upstream_that_is_down_is_never_not_there
         let answer = get(&worker, "google", JAR);
         assert_eq!((answer.status, answer.header("x-cache")), (404, source));
         let keep = answer.header("cache-control");
-        assert!(keep.starts_with("private, max-age=") && keep.ends_with(", must-revalidate"), "{keep}");
+        let seconds = keep.strip_prefix("private, max-age=").and_then(|keep| keep.strip_suffix(", must-revalidate"));
+        assert!((290..=300).contains(&seconds.expect(keep).parse().unwrap()), "{keep}");
     }
     assert_eq!(world.google.asked(&format!("/{JAR}")), 1);
     drop(worker);
@@ -264,7 +265,7 @@ fn not_there_is_kept_for_a_while_and_an_upstream_that_is_down_is_never_not_there
     assert_eq!((never.status, never.header("cache-control")), (502, "no-store"), "it was never asked about this one");
     drop(worker);
 
-    let strict = world.worker(&[("INDEX_SECONDS", "0"), ("STALE_SECONDS", "0")]);
+    let strict = world.worker(&[("INDEX_SECONDS", "0"), ("MISSING_SECONDS", "0")]);
     world.mood(Mood::Well);
     assert_eq!((get(&strict, "google", POM).status, get(&strict, "google", JAR).status), (404, 200));
     world.mood(Mood::Down);
@@ -368,6 +369,8 @@ fn a_plugins_files_come_from_where_the_portal_keeps_them_and_only_with_the_hash_
     };
     assert_eq!(other("x", "y", "org.example.hello/hello/1.0"), 502, "not the content that the hash is of");
     assert_eq!(other("x", "x", "org.example.other/hello/1.0"), 502, "another package's");
+    world.send_on(&format!("{jar}.asc"), &format!("{}/org.example.hello/hello/1.0/{:064}/hello-1.0.jar.asc", world.plugin_files.url, 0));
+    assert_eq!(get(&worker, "gradle-plugins", &format!("{jar}.asc")).status, 502, "gone, though the portal says it is there");
     assert_eq!(other("x", "x", "org.example.hello/hello/1.0"), 200);
     world.plugin_files.mood(Mood::Down);
     assert_eq!(get(&worker, "gradle-plugins", MARKER).status, 200, "the portal is asked while its file host is down");
@@ -384,8 +387,10 @@ fn a_checksum_fits_the_file_here() {
     put(&world.central, JAR, JAR_TEXT);
     assert_eq!(get(&worker, "central", JAR).status, 200);
     assert_eq!(sum(), sha1(JAR_TEXT).as_bytes());
-    // R2 has none of these, so its repository is asked.
-    assert_eq!(get(&worker, "central", &format!("{JAR}.sha256")).status, 404);
+    // Its repository has none of these.
+    let sum = get(&worker, "central", &format!("{JAR}.sha256"));
+    assert_eq!(sum.body, format!("{:x}", Sha256::digest(JAR_TEXT)).as_bytes());
+    assert_eq!(get(&worker, "central", &format!("{POM}.sha256")).status, 404);
     world.central.put(&format!("/{POM}.md5"), "<html>Back soon</html>");
     assert_eq!(get(&worker, "central", &format!("{POM}.md5")).status, 502);
 }
@@ -438,13 +443,84 @@ fn a_plugins_large_file_is_sent_while_it_arrives_and_one_cut_off_has_no_end() {
     assert!(get(&worker, "gradle-plugins", &format!("{PLUGIN}/hello-1.0.jar")).body == large);
 }
 
+/// Once, one that took over 5 seconds was still not there.
+#[test]
+fn a_file_that_comes_slowly_after_it_wasnt_there_is_there() {
+    let world = world("maven-late");
+    // As it is set by default, but that the first answer is soon old.
+    let worker = world.worker(&[("INDEX_SECONDS", "0")]);
+    assert_eq!(get(&worker, "central", LARGE).status, 404);
+    let large = "a large jar ".repeat(100_000);
+    put(&world.central, LARGE, &large);
+    world.central.mood(Mood::Pauses);
+    let start = Instant::now();
+    let mut begun = worker.begin("GET", &format!("/maven/central/{LARGE}"), &[]);
+    begun.wait_for(200_000);
+    let after = start.elapsed();
+    assert!((7..12).contains(&after.as_secs()), "{after:?}");
+    let head = worker.ask("HEAD", &format!("/maven/central/{LARGE}"), &[]);
+    assert_eq!((head.status, head.header("content-length")), (200, large.len().to_string().as_str()));
+    world.central.mood(Mood::Well);
+    assert!(begun.end().body == large.as_bytes());
+}
+
+#[test]
+fn a_file_of_unknown_length_is_checked_and_one_too_large_is_refused() {
+    let world = world("maven-no-length");
+    let worker = world.worker(&[("SLOW_SECONDS", "1")]);
+    let put = |path: &str, content: &str, sum: &str, length: &str| {
+        world.central.put_with(&format!("/{path}"), content, &format!("{length}\r\nx-checksum-sha1: {sum}\r\n"));
+    };
+    put(JAR, JAR_TEXT, &sha1(JAR_TEXT), "no-length: x");
+    assert_eq!(get(&worker, "central", JAR).body, JAR_TEXT.as_bytes());
+    put(POM, JAR_TEXT, &sha1("another"), "no-length: x");
+    assert_eq!(get(&worker, "central", POM).status, 502);
+    put(POM, JAR_TEXT, &sha1(JAR_TEXT), "content-length: 2147483649");
+    assert_eq!(get(&worker, "central", POM).status, 502);
+
+    let large = "a large jar ".repeat(100_000);
+    put(LARGE, &large, &sha1("another"), "no-length: x");
+    world.central.mood(Mood::Pauses);
+    let mut begun = worker.begin("GET", &format!("/maven/central/{LARGE}"), &[]);
+    begun.wait_for(200_000);
+    world.central.mood(Mood::Well);
+    let wrong = begun.end();
+    assert_eq!((wrong.status, wrong.header("transfer-encoding")), (200, "chunked"));
+    assert!(!wrong.body.ends_with(b"0\r\n\r\n"), "it must not look whole");
+    assert_eq!(worker.r2.keys("maven/"), [format!("maven/central/{JAR}")]);
+}
+
+#[test]
+fn while_the_portal_is_down_what_it_sent_on_has_its_checksums() {
+    let world = world("maven-portal-down");
+    let worker = world.worker(&[("INDEX_SECONDS", "0")]);
+    let plugin = format!("{PLUGIN}/hello-1.0.jar");
+    for path in [JAR, LIST] {
+        world.send_on(path, &format!("{}/{path}", world.central.url));
+    }
+    for path in [JAR, LIST, &plugin] {
+        assert_eq!(get(&worker, "gradle-plugins", path).status, 200, "{path}");
+    }
+    world.plugins.mood(Mood::Down);
+    for (path, content) in [(JAR, JAR_TEXT.as_bytes()), (&plugin, EMPTY_ZIP)] {
+        let sum = |suffix: &str| get(&worker, "gradle-plugins", &format!("{path}.{suffix}")).body;
+        assert_eq!(sum("sha1"), format!("{:x}", Sha1::digest(content)).as_bytes());
+        assert_eq!(sum("sha256"), format!("{:x}", Sha256::digest(content)).as_bytes());
+    }
+    let list = get(&worker, "gradle-plugins", LIST);
+    assert_eq!((list.status, list.header("x-cache")), (200, "stale"), "the portal may have its own by now");
+}
+
 #[test]
 fn a_registry_that_never_begins_its_answer_is_given_up() {
     let world = world("maven-no-answer");
-    let worker = world.worker(&[("SLOW_SECONDS", "1")]);
+    let worker = world.worker(&[]);
     world.central.hold(true);
     let start = Instant::now();
-    assert_eq!(get(&worker, "central", JAR).status, 502);
-    assert!(start.elapsed() < Duration::from_secs(29), "Gradle gives up after 30 s: {:?}", start.elapsed());
+    let asked = [("GET", JAR), ("HEAD", POM), ("GET", LIST)];
+    for begun in asked.map(|(method, path)| worker.begin(method, &format!("/maven/central/{path}"), &[])) {
+        assert_eq!(begun.end().status, 502);
+        assert!(start.elapsed() < Duration::from_millis(29_500), "Gradle gives up after 30 s: {:?}", start.elapsed());
+    }
     world.central.hold(false);
 }

@@ -44,28 +44,36 @@ pub(crate) enum Opened<T> {
     Moved(Repo),
 }
 
-/// Asks for a file, and returns what `with` makes of it.
+/// Asks for a file, and returns what `with` makes of it. Calls `coming` as soon as a registry sends one, which is before
+/// its checksum is known.
 pub(crate) async fn open<T, F: Future<Output = Result<T, Fail>>>(
     env: &Env,
     asked: &Asked,
+    coming: impl Fn(),
     with: impl Fn(Begun) -> F,
 ) -> Result<Opened<T>, Fail> {
     match asked {
         Asked::Cargo(cargo::Asked::File { name, version, sha256 }) => {
             let base = env.base("CARGO_FILES", "https://static.crates.io/crates")?;
             let url = format!("{base}/{name}/{name}-{}.crate", version.replace('+', "%2B"));
-            known(&url, sha256, with).await.map(Opened::Here)
+            known(&url, sha256, coming, with).await.map(Opened::Here)
         }
-        Asked::Maven(asked) if asked.kind == maven::Kind::File => in_repository(env, asked, with).await,
+        Asked::Maven(asked) if asked.kind == maven::Kind::File => in_repository(env, asked, coming, with).await,
         _ => Err(Fail::Missing),
     }
 }
 
 /// A file whose SHA-256 is known before.
-async fn known<T, F: Future<Output = Result<T, Fail>>>(url: &str, sha256: &str, with: impl Fn(Begun) -> F) -> Result<T, Fail> {
-    let with = &with;
+async fn known<T, F: Future<Output = Result<T, Fail>>>(
+    url: &str,
+    sha256: &str,
+    coming: impl Fn(),
+    with: impl Fn(Begun) -> F,
+) -> Result<T, Fail> {
+    let (coming, with) = (&coming, &with);
     upstream::get(url, &Known::default(), WAIT_FILE, |got| async move {
         let response = got.file(url)?;
+        coming();
         fits(url, &response)?;
         with(Begun { url: url.to_owned(), response, sum: Sum::Sha256, hex: sha256.to_owned() }).await
     })
@@ -75,16 +83,18 @@ async fn known<T, F: Future<Output = Result<T, Fail>>>(url: &str, sha256: &str, 
 async fn in_repository<T, F: Future<Output = Result<T, Fail>>>(
     env: &Env,
     asked: &maven::Asked,
+    coming: impl Fn(),
     with: impl Fn(Begun) -> F,
 ) -> Result<Opened<T>, Fail> {
     let url = &asked.url(env)?;
     let got = {
-        let with = &with;
+        let (coming, with) = (&coming, &with);
         upstream::get(url, &Known::default(), WAIT_FILE, |got| async move {
             let response = match got {
                 Got::Moved(to) => return Ok(Err(to)),
                 got => got.file(url)?,
             };
+            coming();
             fits(url, &response)?;
             let (sum, hex) = published(url, &response).await?;
             with(Begun { url: url.clone(), response, sum, hex }).await.map(Ok)
@@ -98,7 +108,7 @@ async fn in_repository<T, F: Future<Output = Result<T, Fail>>>(
     if asked.repo == Repo::Plugins {
         let files = env.base("MAVEN_PLUGIN_FILES", "https://plugins-artifacts.gradle.org")?;
         if let Some(sha256) = plugin_file(&files, &asked.path, &to) {
-            let got = known(&to, sha256, with).await.map_err(|fail| match fail {
+            let got = known(&to, sha256, coming, with).await.map_err(|fail| match fail {
                 // The portal has just said that it is there.
                 Fail::Missing => Fail::Upstream(format!("{to}: not there, though the portal says so")),
                 fail => fail,
@@ -182,7 +192,7 @@ async fn pump(begun: &Begun, from: &ReadableStream, to: &WritableStream) -> Resu
 
 async fn move_all(begun: &Begun, reader: &ReadableStreamDefaultReader, writer: &WritableStreamDefaultWriter) -> Result<(), Fail> {
     let failed = |why: String| Fail::Upstream(format!("{}: {why}", begun.url));
-    let (hash, held) = (DigestStream::new(begun.sum.algorithm()), Cell::new(0));
+    let (hash, held, mut all) = (DigestStream::new(begun.sum.algorithm()), Cell::new(0), 0.0);
     let hasher = hash.unchecked_ref::<WritableStream>().get_writer()?;
     let mut back = VecDeque::new();
     loop {
@@ -190,6 +200,10 @@ async fn move_all(begun: &Begun, reader: &ReadableStreamDefaultReader, writer: &
         let next = next.ok_or_else(|| failed(format!("nothing came for {} s", WAIT_MORE / 1000)))?;
         let next = next.map_err(|error| failed(format!("cut off: {}", said(&error))))?;
         let Ok(chunk) = Reflect::get(&next, &"value".into())?.dyn_into::<Uint8Array>() else { break };
+        all += f64::from(chunk.length());
+        if all > MAX_FILE {
+            return Err(failed("too many bytes".to_owned()));
+        }
         JsFuture::from(hasher.write_with_chunk(&chunk)).await?;
         held.set(held.get() + chunk.length());
         back.push_back(chunk);

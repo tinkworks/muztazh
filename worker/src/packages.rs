@@ -1,7 +1,5 @@
 //! What is behind Cloudflare's cache: answers from R2, and has a Durable Object fetch what isn't there.
 
-use js_sys::Uint8Array;
-use muztazh_tokens::hex;
 use wasm_bindgen::JsValue;
 use wasm_bindgen_futures::JsFuture;
 use web_sys::{Request, Response, Url};
@@ -9,18 +7,20 @@ use web_sys::{Request, Response, Url};
 use crate::answer::{FOR_EVER, IS, SECONDS, X_CACHE, for_now, kept, passing, short};
 use crate::asked::{Asked, Is};
 use crate::cargo;
-use crate::cloudflare::{Env, Kept, hash, within};
+use crate::cloudflare::{Env, Kept, hash_of, within};
 use crate::fail::Fail;
 use crate::file::{Opened, open, pass_on};
-use crate::maven::{self, Kind, Repo};
+use crate::maven::{self, Kind, Repo, Sum};
 use crate::one::{file_key, index_key};
+use crate::upstream::length;
 
 /// What came of looking for something.
 enum Found<T> {
     Here(T),
     /// Its registry has no such file. This is good for so many seconds, and was come by like that.
     Missing(String, String),
-    In(Repo),
+    /// Another repository has it. So many seconds that is good, and it was come by like that.
+    In(Repo, String, String),
 }
 
 /// What changes, as it is in R2.
@@ -30,14 +30,22 @@ struct Current {
     source: String,
 }
 
+/// Milliseconds until an answer has to begin. Clients give up after about 30 seconds.
+const WAIT: u32 = 28_000;
+
 pub(crate) async fn package(request: &Request, env: &Env) -> Result<Response, Fail> {
+    let late = || Fail::Upstream(format!("nothing came in {} s", WAIT / 1000));
+    within(WAIT, look_for(request, env)).await?.ok_or_else(late)?
+}
+
+async fn look_for(request: &Request, env: &Env) -> Result<Response, Fail> {
     let asked = Asked::read(&Url::new(&request.url())?.pathname()).ok_or(Fail::Missing)?;
     let head = request.method() == "HEAD";
     match &asked {
         Asked::Cargo(cargo) => match crate_file(env, head, &asked, cargo).await? {
             Found::Here(response) => Ok(response),
             Found::Missing(..) => Err(Fail::Missing),
-            Found::In(repo) => Err(Fail::Internal(format!("{} is in {}", asked.path(), repo.name()))),
+            Found::In(repo, ..) => Err(Fail::Internal(format!("{} is in {}", asked.path(), repo.name()))),
         },
         Asked::Maven(maven) => in_repositories(env, head, maven.clone()).await,
     }
@@ -74,12 +82,25 @@ async fn crate_file(env: &Env, head: bool, asked: &Asked, cargo: &cargo::Asked) 
 const GZIP: &str = "application/gzip";
 
 async fn in_repositories(env: &Env, head: bool, mut asked: maven::Asked) -> Result<Response, Fail> {
+    let (mut old, mut good_for) = (false, u32::MAX);
     for _ in 0..2 {
         match in_one(env, head, &asked).await? {
-            Found::Here(response) => return Ok(response),
-            // Kept in the cache too, unlike an error: a build asks one repository after another for each package.
-            Found::Missing(seconds, source) => return Ok(short(404, "not found\n", &for_now(&seconds), &source)?),
-            Found::In(repo) => asked.repo = repo,
+            Found::Here(response) => {
+                if old {
+                    response.headers().set(X_CACHE, "stale")?;
+                }
+                return Ok(response);
+            }
+            // Kept in the cache too, unlike an error: a build asks one repository after another for each package. No longer
+            // than the first is sure to send on: it may have the file itself by then.
+            Found::Missing(seconds, source) => {
+                let seconds = seconds.parse().unwrap_or(0).min(good_for).to_string();
+                return Ok(short(404, "not found\n", &for_now(&seconds), if old { "stale" } else { &source })?);
+            }
+            Found::In(repo, seconds, source) => {
+                (old, good_for) = (source == "stale", seconds.parse().unwrap_or(0));
+                asked.repo = repo;
+            }
         }
     }
     Err(Fail::Upstream(format!("{}: sent on more than once", asked.path())))
@@ -92,25 +113,49 @@ async fn in_one(env: &Env, head: bool, maven: &maven::Asked) -> Result<Found<Res
         Kind::Metadata => index(env, head, asked, &maven.key(), kind).await,
         Kind::Sum(sum) => {
             // Of the file here, so that the two fit. Without it, the checksum its repository has is passed on.
-            let here = env.files().head(&maven.of().key()).await?;
-            if let Some(hex) = here.and_then(|kept| kept.note(sum.name())) {
-                return Ok(Found::Here(short(200, &hex, FOR_EVER, "hit")?));
+            match sum_here(env, maven.of(), sum).await? {
+                Some(hex) => Ok(Found::Here(short(200, &hex, FOR_EVER, "hit")?)),
+                None => index(env, head, asked, &maven.key(), kind).await,
             }
-            index(env, head, asked, &maven.key(), kind).await
         }
         Kind::MetadataSum(sum) => {
             let of = maven.of();
             Ok(match current(env, false, &Asked::Maven(of.clone()), &of.key()).await? {
                 Found::Here(Current { kept, seconds, source }) => {
-                    let hash = hash(sum.algorithm(), &kept.bytes().await?).await?;
-                    let hex = hex(&Uint8Array::new(&hash).to_vec());
+                    let hex = hash(&kept, sum).await?;
                     Found::Here(short(200, &hex, &for_now(&seconds), &source)?)
                 }
                 Found::Missing(seconds, source) => Found::Missing(seconds, source),
-                Found::In(repo) => Found::In(repo),
+                Found::In(repo, seconds, source) => Found::In(repo, seconds, source),
             })
         }
     }
+}
+
+/// A checksum of a file that is here, from the repository asked or the one it is known to send on to.
+async fn sum_here(env: &Env, mut of: maven::Asked, sum: Sum) -> Result<Option<String>, Fail> {
+    let mut found = env.files().head(&of.key()).await?;
+    if found.is_none() && of.repo == Repo::Plugins {
+        match see_to(env, &Asked::Maven(of.clone()), "?known").await {
+            Ok(Said { is: Is::In(repo), .. }) => of.repo = repo,
+            Ok(_) | Err(Fail::Missing) => return Ok(None),
+            Err(fail) => return Err(fail),
+        }
+        found = env.files().head(&of.key()).await?;
+    }
+    let Some(found) = found else { return Ok(None) };
+    if let Some(hex) = found.note(sum.name()) {
+        return Ok(Some(hex));
+    }
+    match env.files().get(&of.key()).await? {
+        Some(kept) => hash(&kept, sum).await.map(Some),
+        None => Ok(None),
+    }
+}
+
+async fn hash(kept: &Kept, sum: Sum) -> Result<String, Fail> {
+    let content = kept.body().ok_or_else(|| Fail::Internal("R2 gave no content".to_owned()))?;
+    Ok(hash_of(sum.algorithm(), &content).await?)
 }
 
 /// Where a Durable Object says that something is, how that was come by, and for how many seconds it is good.
@@ -146,7 +191,7 @@ async fn current(env: &Env, head: bool, asked: &Asked, key: &str) -> Result<Foun
         match is {
             Is::Here => {}
             Is::Missing => return Ok(Found::Missing(seconds, source)),
-            Is::In(repo) => return Ok(Found::In(repo)),
+            Is::In(repo) => return Ok(Found::In(repo, seconds, source)),
         }
         if let Some(kept) = find(env, head, key).await? {
             return Ok(Found::Here(Current { kept, seconds, source }));
@@ -159,7 +204,7 @@ async fn index(env: &Env, head: bool, asked: &Asked, key: &str, kind: &str) -> R
     Ok(match current(env, head, asked, key).await? {
         Found::Here(found) => Found::Here(kept(&found.kept, kind, &for_now(&found.seconds), &found.source)?),
         Found::Missing(seconds, source) => Found::Missing(seconds, source),
-        Found::In(repo) => Found::In(repo),
+        Found::In(repo, seconds, source) => Found::In(repo, seconds, source),
     })
 }
 
@@ -171,32 +216,31 @@ async fn file(env: &Env, head: bool, asked: &Asked, key: &str, kind: &str, keep:
             return Ok(Found::Here(kept(&found, kind, keep, &source)?));
         }
         let said = see_to(env, asked, "");
-        let said = if head {
-            said.await?
-        } else {
-            match within(env.milliseconds("SLOW_SECONDS", 8)?, said).await? {
-                Some(said) => said?,
-                // The Durable Object goes on, for who asks next.
-                None => return arriving(env, asked, kind).await,
-            }
+        let Some(said) = within(env.milliseconds("SLOW_SECONDS", 8)?, said).await? else {
+            // The Durable Object goes on, for who asks next.
+            return arriving(env, head, asked, kind).await;
         };
+        let said = said?;
         match said.is {
             Is::Here => source = said.source,
             Is::Missing => return Ok(Found::Missing(said.seconds, said.source)),
-            Is::In(repo) => return Ok(Found::In(repo)),
+            Is::In(repo) => return Ok(Found::In(repo, said.seconds, said.source)),
         }
     }
     Err(Fail::Internal(format!("{key} is gone from R2")))
 }
 
 /// A file that takes long, straight from its registry: clients give up when nothing comes, and R2 has it only at its end.
-async fn arriving(env: &Env, asked: &Asked, kind: &str) -> Result<Found<Response>, Fail> {
-    match open(env, asked, |begun| async { Ok(begun) }).await {
+async fn arriving(env: &Env, head: bool, asked: &Asked, kind: &str) -> Result<Found<Response>, Fail> {
+    match open(env, asked, || (), |begun| async { Ok(begun) }).await {
         Ok(Opened::Here(begun)) => {
+            if head {
+                return Ok(Found::Here(passing(None, length(&begun.response)?, kind)?));
+            }
             let (content, length) = pass_on(begun)?;
-            Ok(Found::Here(passing(&content, length, kind)?))
+            Ok(Found::Here(passing(Some(&content), length, kind)?))
         }
-        Ok(Opened::Moved(repo)) => Ok(Found::In(repo)),
+        Ok(Opened::Moved(repo)) => Ok(Found::In(repo, "0".to_owned(), "miss".to_owned())),
         Err(fail) => Err(fail),
     }
 }

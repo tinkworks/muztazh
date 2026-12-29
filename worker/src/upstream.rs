@@ -3,15 +3,15 @@
 
 use std::future::Future;
 
-use js_sys::{Promise, Uint8Array};
+use js_sys::{Promise, Reflect, Uint8Array};
 use wasm_bindgen::prelude::*;
 use wasm_bindgen_futures::JsFuture;
-use web_sys::{AbortController, Headers, RequestCache, RequestInit, RequestRedirect, Response};
+use web_sys::{AbortController, Headers, ReadableStreamDefaultReader, RequestCache, RequestInit, RequestRedirect, Response};
 
 use crate::cloudflare::{now, within};
 use crate::fail::{Fail, said};
 
-/// Milliseconds an upstream has to begin its answer. Two tries have to fit in the 30 s that clients wait.
+/// Milliseconds an upstream has to begin its answer. Two tries fit in the 30 s that clients wait.
 const HEAD: u32 = 12_000;
 /// And after a failure this soon, there is time for a second try.
 const SOON: f64 = 15_000.0;
@@ -72,14 +72,23 @@ pub(crate) async fn body(url: &str, response: &Response, max: u32) -> Result<Vec
     if length(response)?.is_some_and(|length| length > f64::from(max)) {
         return Err(many());
     }
-    let bytes = Uint8Array::new(&JsFuture::from(response.array_buffer()?).await.map_err(cut_off)?);
-    if bytes.length() > max {
-        return Err(many());
+    let mut all = Vec::new();
+    let Some(body) = response.body() else { return Ok(all) };
+    let reader: ReadableStreamDefaultReader = body.get_reader().unchecked_into();
+    loop {
+        let next = JsFuture::from(reader.read()).await.map_err(cut_off)?;
+        let Ok(chunk) = Reflect::get(&next, &"value".into())?.dyn_into::<Uint8Array>() else { return Ok(all) };
+        all.extend(chunk.to_vec());
+        if all.len() > max as usize {
+            // It may have ended by itself.
+            let _ = JsFuture::from(reader.cancel()).await;
+            return Err(many());
+        }
     }
-    Ok(bytes.to_vec())
 }
 
-/// What `with` makes of upstream's answer. All of it has `limit` milliseconds, and a large file more. Tried twice: a kept connection that the other side just closed is no answer about the file.
+/// What `with` makes of upstream's answer. All of it has `limit` milliseconds, and a large file more. Tried twice: a
+/// kept connection that the other side just closed is no answer about the file.
 pub(crate) async fn get<T, F: Future<Output = Result<T, Fail>>>(
     url: &str,
     known: &Known,

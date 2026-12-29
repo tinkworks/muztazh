@@ -74,6 +74,8 @@ it once more and passes that on, while the Durable Object goes on filling R2. It
 holds back the last 64 KB until it is right. If it isn't, the connection ends early: the client has less than the
 `Content-Length` it was told, which is an error to it. No cache keeps such an answer.
 
+An answer that hasn't begun after 28 seconds is a 502, whatever it is waiting for.
+
 The price is that each client that asks for a slow file in the time until R2 has it is a request to the registry. Pieces
 that can be read while the rest arrives would avoid that, and need a store of their own beside R2's files, with its
 own rules for what is right and what is left over. Not worth it for files that are fetched once.

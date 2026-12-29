@@ -5,8 +5,10 @@ use std::future::Future;
 use std::pin::pin;
 
 use futures_util::future::{Either, select};
-use js_sys::{Date, Object, Promise, Reflect};
+use js_sys::{Date, Object, Promise, Reflect, Uint8Array};
+use muztazh_tokens::hex;
 use wasm_bindgen::prelude::*;
+use wasm_bindgen_futures::JsFuture;
 use web_sys::{AbortController, ReadableStream, RequestInit, Response, Url, WritableStream};
 
 use crate::fail::Fail;
@@ -42,8 +44,6 @@ extern "C" {
     pub(crate) fn body(this: &Kept) -> Option<ReadableStream>;
     #[wasm_bindgen(method, getter, js_name = customMetadata)]
     fn notes(this: &Kept) -> JsValue;
-    #[wasm_bindgen(method, catch, js_name = arrayBuffer)]
-    pub(crate) async fn bytes(this: &Kept) -> Result<JsValue, JsValue>;
     #[wasm_bindgen(method, catch)]
     pub(crate) async fn text(this: &Kept) -> Result<JsValue, JsValue>;
 
@@ -83,9 +83,6 @@ extern "C" {
     pub(crate) fn new(algorithm: &str) -> DigestStream;
     #[wasm_bindgen(method, getter)]
     pub(crate) fn digest(this: &DigestStream) -> Promise;
-    #[wasm_bindgen(js_namespace = ["crypto", "subtle"], js_name = digest, catch)]
-    pub(crate) async fn hash(algorithm: &str, bytes: &JsValue) -> Result<JsValue, JsValue>;
-
     pub(crate) type FixedLengthStream;
     #[wasm_bindgen(constructor)]
     pub(crate) fn new(length: f64) -> FixedLengthStream;
@@ -142,6 +139,13 @@ impl Kept {
     pub(crate) fn note(&self, name: &str) -> Option<String> {
         Reflect::get(&self.notes(), &name.into()).ok()?.as_string()
     }
+}
+
+/// The hash of a stream, in hex.
+pub(crate) async fn hash_of(algorithm: &str, content: &ReadableStream) -> Result<String, JsValue> {
+    let stream = DigestStream::new(algorithm);
+    JsFuture::from(content.pipe_to(stream.unchecked_ref())).await?;
+    Ok(hex(&Uint8Array::new(&JsFuture::from(stream.digest()).await?).to_vec()))
 }
 
 /// Milliseconds since 1970.

@@ -68,7 +68,8 @@ impl Registry {
         self.put_with(path, bytes, "");
     }
 
-    /// `headers` are whole lines, each with its line end. With a `location` the answer is a redirect.
+    /// `headers` are whole lines, each with its line end. With a `location` the answer is a redirect. With `no-length` it
+    /// doesn't say how long it is, and a `content-length` is said in place of the true one.
     pub(crate) fn put_with(&self, path: &str, bytes: impl Into<Vec<u8>>, headers: &str) {
         self.state.0.lock().unwrap().files.insert(path.to_owned(), (bytes.into(), headers.to_owned()));
     }
@@ -115,7 +116,9 @@ impl Registry {
                     write!(stream, "HTTP/1.1 304 Same\r\n{close}etag: {etag}\r\n\r\n")
                 } else {
                     let half = bytes.len() / 2;
-                    write!(stream, "HTTP/1.1 200 OK\r\n{close}{own}etag: {etag}\r\ncontent-length: {}\r\n\r\n", bytes.len())
+                    let said = own.starts_with("no-length:") || own.starts_with("content-length:");
+                    let length = if said { String::new() } else { format!("content-length: {}\r\n", bytes.len()) };
+                    write!(stream, "HTTP/1.1 200 OK\r\n{close}{own}etag: {etag}\r\n{length}\r\n")
                         .and_then(|()| stream.write_all(&bytes[..half]))
                         .and_then(|()| {
                             let state = self.state.1.wait_while(self.state.0.lock().unwrap(), |s| s.mood == Mood::Pauses).unwrap();
