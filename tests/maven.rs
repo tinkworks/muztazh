@@ -4,7 +4,7 @@
 
 mod support;
 
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::process::{Command, Output};
 
 use sha1::Sha1;
@@ -14,6 +14,10 @@ use support::{Answer, Mood, Muztazh, Registry, files_in, scratch};
 const POM: &str = "org/example/tiny/1.0/tiny-1.0.pom";
 const JAR: &str = "org/example/tiny/1.0/tiny-1.0.jar";
 const LIST: &str = "org/example/tiny/maven-metadata.xml";
+const MARKER: &str = "org/example/hello/org.example.hello.gradle.plugin/1.0/org.example.hello.gradle.plugin-1.0.pom";
+/// The directory of the plugin's own files.
+const PLUGIN: &str = "org/example/hello/hello/1.0";
+const EMPTY_ZIP: &[u8] = b"PK\x05\x06\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0";
 const JAR_TEXT: &str = "no real jar, and Gradle doesn't look";
 
 fn sha1(bytes: &str) -> String {
@@ -28,16 +32,24 @@ fn list(versions: &[&str]) -> String {
     )
 }
 
-/// Maven Central with one package, and Google's repository and the plugin portal with nothing.
+/// Maven Central with one package, Google's repository with nothing, and the plugin portal with one plugin.
 struct World {
     dir: PathBuf,
     central: Registry,
     google: Registry,
     plugins: Registry,
+    /// Where the portal keeps the plugin's own files.
+    plugin_files: Registry,
 }
 
 fn world(name: &str) -> World {
-    let world = World { dir: scratch(name), central: Registry::start(), google: Registry::start(), plugins: Registry::start() };
+    let world = World {
+        dir: scratch(name),
+        central: Registry::start(),
+        google: Registry::start(),
+        plugins: Registry::start(),
+        plugin_files: Registry::start(),
+    };
     let pom = "<project><modelVersion>4.0.0</modelVersion><groupId>org.example</groupId><artifactId>tiny</artifactId>\
                <version>1.0</version></project>";
     for (path, text) in [(POM, pom), (JAR, JAR_TEXT)] {
@@ -45,34 +57,56 @@ fn world(name: &str) -> World {
         world.central.put(&format!("/{path}.sha1"), sha1(text));
     }
     world.central.put(&format!("/{LIST}"), list(&["1.0"]));
+    let pom = |artifact: &str, more: &str| {
+        format!(
+            "<project><modelVersion>4.0.0</modelVersion><groupId>org.example.hello</groupId>\
+             <artifactId>{artifact}</artifactId><version>1.0</version>{more}</project>"
+        )
+    };
+    // The portal itself answers with the plugin's marker, and sends on for the files it names.
+    let marker = pom(
+        "org.example.hello.gradle.plugin",
+        "<packaging>pom</packaging><dependencies><dependency><groupId>org.example.hello</groupId>\
+         <artifactId>hello</artifactId><version>1.0</version></dependency></dependencies>",
+    );
+    world.plugins.put(&format!("/{MARKER}.sha1"), sha1(&marker));
+    world.plugins.put(&format!("/{MARKER}"), marker);
+    world.put_plugin("hello-1.0.pom", pom("hello", "").as_bytes());
+    world.put_plugin("hello-1.0.jar", EMPTY_ZIP);
     world
 }
 
 impl World {
+    fn put_plugin(&self, file: &str, content: &[u8]) {
+        let kept = format!("/org.example.hello/hello/1.0/{:x}/{file}", Sha256::digest(content));
+        self.plugins.put_with(&format!("/{PLUGIN}/{file}"), "", &format!("location: {}{kept}\r\n", self.plugin_files.url));
+        self.plugin_files.put(&kept, content);
+    }
+
     fn muztazh(&self, args: &[&str]) -> Muztazh {
         let mut all = vec!["--maven-central", &self.central.url, "--maven-google", &self.google.url, "--maven-plugins", &self.plugins.url];
+        all.extend(["--maven-plugin-files", &self.plugin_files.url]);
         all.extend(args);
         Muztazh::start(&self.dir.join("store"), &all)
     }
 
     fn mood(&self, mood: Mood) {
-        for registry in [&self.central, &self.google, &self.plugins] {
+        for registry in [&self.central, &self.google, &self.plugins, &self.plugin_files] {
             registry.mood(mood);
         }
     }
 
-    /// Runs Gradle as on a new machine that has only the init script from `clients/`.
+    /// Runs Gradle as on a new machine where only `muztazh setup gradle` was run.
     fn gradle(&self, name: &str, muztazh: &Muztazh, token: Option<&str>) -> (Output, PathBuf) {
         let (home, app) = (self.dir.join(name).join("home"), self.dir.join(name).join("app"));
-        std::fs::create_dir_all(home.join("init.d")).unwrap();
         std::fs::create_dir_all(&app).unwrap();
-        let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("clients/muztazh.init.gradle");
-        std::fs::copy(script, home.join("init.d/muztazh.init.gradle")).unwrap();
+        passed(&Command::new(env!("CARGO_BIN_EXE_muztazh")).args(["setup", "gradle", "--home"]).arg(&home).output().unwrap());
         std::fs::write(app.join("settings.gradle"), "rootProject.name = 'app'\n").unwrap();
         // As Android projects have it: Google's repository is asked first for everything.
         std::fs::write(
             app.join("build.gradle"),
-            "repositories { google(); mavenCentral() }\n\
+            "plugins { id 'org.example.hello' version '1.0' apply false }\n\
+             repositories { google(); mavenCentral() }\n\
              configurations { tiny }\n\
              dependencies { tiny 'org.example:tiny:1.+' }\n\
              tasks.register('get', Copy) { from configurations.tiny; into 'got' }\n",
@@ -112,14 +146,17 @@ fn gradle_builds_through_it_and_the_second_fetch_is_from_the_cache() {
     passed(&out);
     assert_eq!(std::fs::read_to_string(jar).unwrap(), JAR_TEXT);
     assert_eq!(world.central.asked(&format!("/{JAR}")), 1);
-    assert!(world.google.asked(&format!("/{LIST}")) == 1, "the init script swaps google() too");
+    assert_eq!(world.google.asked(&format!("/{LIST}")), 1, "the init script swaps google() too");
+    assert_eq!(world.plugins.asked(&format!("/{PLUGIN}/hello-1.0.jar")), 1, "and the plugin portal");
+    assert_eq!(world.plugin_files.asked_at_all(), 2);
 
     world.mood(Mood::Down);
-    let before = world.central.asked_at_all() + world.google.asked_at_all();
+    let asked = || [&world.central, &world.google, &world.plugins, &world.plugin_files].map(Registry::asked_at_all);
+    let before = asked();
     let (out, jar) = world.gradle("second", &muztazh, None);
     passed(&out);
     assert_eq!(std::fs::read_to_string(jar).unwrap(), JAR_TEXT);
-    assert_eq!(world.central.asked_at_all() + world.google.asked_at_all(), before);
+    assert_eq!(asked(), before);
 }
 
 #[test]
@@ -183,6 +220,9 @@ fn a_list_of_versions_is_checked_when_due_and_its_checksum_fits_it() {
     assert_eq!(get(&muztazh, "central", &format!("{LIST}.sha1")).body, sha1(&newer).as_bytes());
     assert_eq!(get(&muztazh, "central", &format!("{LIST}.md5")).status, 404);
     assert_eq!(world.central.asked(&format!("/{LIST}.sha1")), 0);
+    // Damaged on the way, which the header of the same answer shows.
+    world.central.put_with(&format!("/{LIST}"), list(&["6.6"]), &format!("x-checksum-sha1: {}\r\n", sha1(&newer)));
+    assert_eq!(get(&muztazh, "central", LIST).body, newer.as_bytes());
     world.central.put(&format!("/{LIST}"), "<html>Back soon</html>");
     let stale = get(&muztazh, "central", LIST);
     assert_eq!((stale.status, stale.header("x-cache"), &stale.body[..]), (200, "stale", newer.as_bytes()));
@@ -286,4 +326,34 @@ fn a_file_cut_off_halfway_is_an_error_and_not_kept() {
     assert_eq!((files_in(&store.join("blobs")), files_in(&store.join("incoming"))), (0, 0));
     world.central.mood(Mood::Well);
     assert_eq!(get(&muztazh, "central", JAR).body, JAR_TEXT.as_bytes());
+}
+
+#[test]
+fn a_plugins_files_come_from_where_the_portal_keeps_them_and_only_with_the_hash_it_names() {
+    let world = world("maven-plugin-files");
+    let muztazh = world.muztazh(&[]);
+    let jar = format!("{PLUGIN}/hello-1.0.jar");
+    assert_eq!(get(&muztazh, "gradle-plugins", &jar).body, EMPTY_ZIP);
+    assert_eq!(get(&muztazh, "gradle-plugins", &jar).header("x-cache"), "hit");
+    let other = |content: &str, hash: &str, dir: &str| {
+        let kept = format!("/{dir}/{:x}/hello-1.0.jar.asc", Sha256::digest(hash));
+        world.plugin_files.put(&kept, content);
+        world.plugins.put_with(&format!("/{jar}.asc"), "", &format!("location: {}{kept}\r\n", world.plugin_files.url));
+        get(&muztazh, "gradle-plugins", &format!("{jar}.asc")).status
+    };
+    assert_eq!(other("x", "y", "org.example.hello/hello/1.0"), 502, "not the content that the hash is of");
+    assert_eq!(other("x", "x", "org.example.other/hello/1.0"), 502, "another package's");
+    assert_eq!(other("x", "x", "org.example.hello/hello/1.0"), 200);
+}
+
+#[test]
+fn a_checksum_fits_the_file_here() {
+    let world = world("maven-sums");
+    let muztazh = world.muztazh(&[]);
+    // Upstream's is passed on while the file isn't here, and not for longer.
+    world.central.put(&format!("/{JAR}.sha256"), "0".repeat(64));
+    assert_eq!(get(&muztazh, "central", &format!("{JAR}.sha256")).body, "0".repeat(64).as_bytes());
+    assert_eq!(get(&muztazh, "central", JAR).status, 200);
+    let sum = get(&muztazh, "central", &format!("{JAR}.sha256"));
+    assert_eq!(sum.body, format!("{:x}", Sha256::digest(JAR_TEXT)).as_bytes());
 }

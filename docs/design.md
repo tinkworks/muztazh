@@ -55,7 +55,7 @@ mek's jobs, grotz's builds in iad ─────┘         │
 | Format | What the file is checked against |
 | --- | --- |
 | Crates | `cksum` in the index |
-| Maven | the SHA-1 in the header of Maven Central's answer, or else the first of `.sha1`, `.sha256` and `.sha512` beside the file. SHA-1 is the one that every file has (junit 4.13.2 has no `.sha256`). It finds a damaged file; against a forged one, a build needs hashes of its own, as in Gradle's `verification-metadata.xml` |
+| Maven | for a plugin's files, the SHA-256 in the address that the plugin portal sends on to. For the rest, the SHA-1 in the header of Maven Central's answer, or else the first of `.sha1`, `.sha256` and `.sha512` beside the file. SHA-1 is the one that every file has (junit 4.13.2 has no `.sha256`). It finds a damaged file; against a forged one, a build needs hashes of its own, as in Gradle's `verification-metadata.xml` |
 | npm | `dist.integrity` in the package's document |
 | Python | the hash in the simple API |
 | Go | the sum database. `go` checks it too, and its requests to the database go through here |
@@ -65,7 +65,8 @@ mek's jobs, grotz's builds in iad ─────┘         │
 
 Files that are here keep being served. An index past its 5 minutes is served as it was, for at most 7 days, marked
 `x-cache: stale`. A file or index that isn't here is a 502, never a 404: a client must not conclude that a
-package is gone.
+package is gone. The one exception is a 404 that a Maven repository gave less than a day ago: builds ask one repository
+after another, so without it one that is down would stop them all.
 
 ### Who may ask
 
@@ -117,7 +118,7 @@ A private package name must never be looked up on a public registry, where a str
 | --- | --- |
 | cargo | `~/.cargo/config.toml`: `source.crates-io.replace-with`. Lockfiles don't change (tested) |
 | Bazel | `--downloader_config=FILE` with a `rewrite` line or two for each host (README; tested by hand); the token from `~/.netrc` or `--credential_helper` (not tested) |
-| Gradle | `clients/muztazh.init.gradle` in `~/.gradle/init.d` replaces the repositories' addresses (tested) |
+| Gradle | `muztazh setup gradle` writes an init script into `~/.gradle/init.d` that replaces the repositories' addresses (tested) |
 | uv | `UV_DEFAULT_INDEX`, and `~/.netrc`. Its lockfile records the index's address: to be tested before promising no change |
 | npm | `registry=` in `~/.npmrc` |
 | Go | `GOPROXY`, and `~/.netrc` |

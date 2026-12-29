@@ -15,7 +15,7 @@ use crate::answer::{Found, Source};
 use crate::fail::Fail;
 use crate::flight::Flights;
 use crate::rest::{Rest, WAIT_FILE, WAIT_INDEX, now};
-use crate::store::{Incoming, Record, Store, digest, hex};
+use crate::store::{Incoming, Record, Store, digest, hex, is_sha256};
 use crate::upstream::{Got, Known, Upstream, check_base};
 
 /// The largest list of versions, and the largest checksum file. Real ones are far smaller.
@@ -24,12 +24,18 @@ const MAX_SUM: u64 = 4 << 10;
 /// The largest package file taken.
 const MAX_FILE: u64 = 2 << 30;
 
+const PLUGINS: &str = "gradle-plugins";
 const METADATA: &str = "maven-metadata.xml";
+
+/// How old "no such file" may get while upstream is down, in seconds: the file may have been published since.
+const MISSING_LIMIT: u64 = 24 * 3600;
 
 pub(crate) struct Config {
     pub(crate) central: String,
     pub(crate) google: String,
     pub(crate) plugins: String,
+    /// Where the plugin portal keeps the files of plugins.
+    pub(crate) plugin_files: String,
     pub(crate) ttl: Duration,
     pub(crate) stale: Duration,
 }
@@ -41,6 +47,7 @@ pub(crate) struct Maven {
 
 struct Inner {
     repos: [Repo; 3],
+    plugin_files: String,
     ttl: u64,
     stale: u64,
     store: Arc<Store>,
@@ -161,6 +168,17 @@ fn content_type(path: &str) -> &'static str {
     }
 }
 
+/// The SHA-256 in an address where the plugin portal keeps `path`, or `None` if it isn't one:
+/// `FILES/org.example/hello/1.0/SHA-256/hello-1.0.jar`.
+fn plugin_file<'a>(files: &str, path: &str, to: &'a str) -> Option<&'a str> {
+    let mut parts = path.rsplitn(4, '/');
+    let (file, version, artifact, group) = (parts.next()?, parts.next()?, parts.next()?, parts.next()?);
+    let escaped = |part: &str| part.replace('+', "%2B");
+    let before = format!("{files}/{}/{}/{}/", escaped(&group.replace('/', ".")), escaped(artifact), escaped(version));
+    let sha256 = to.strip_prefix(&before)?.strip_suffix(&escaped(file))?.strip_suffix('/')?;
+    is_sha256(sha256).then_some(sha256)
+}
+
 /// The key of a path's record. A hash, because a path can be longer than a file's name may be, and two that differ only
 /// in case would be one file on some disks.
 fn key(repo: &Repo, path: &str) -> String {
@@ -172,7 +190,8 @@ impl Maven {
     pub(crate) fn new(config: Config, store: Arc<Store>, upstream: Arc<Upstream>) -> Result<Maven, String> {
         let repo = |name, base: &str| Ok::<_, String>(Repo { name, base: check_base(base)?, rest: Rest::default() });
         let inner = Inner {
-            repos: [repo("central", &config.central)?, repo("google", &config.google)?, repo("gradle-plugins", &config.plugins)?],
+            repos: [repo("central", &config.central)?, repo("google", &config.google)?, repo(PLUGINS, &config.plugins)?],
+            plugin_files: check_base(&config.plugin_files)?,
             ttl: config.ttl.as_secs(),
             stale: config.stale.as_secs(),
             store,
@@ -191,19 +210,23 @@ impl Maven {
         let (record, source) = match kind {
             Kind::MetadataSum(sum) => {
                 let (record, source) = self.record(repo, path.trim_end_matches(sum.suffix()), Kind::Metadata).await?;
-                (self.inner.metadata_sum(&record, sum).await?, source)
+                (self.inner.sum_of(&record, sum).await?, source)
             }
+            // Of the file here, so that the two fit. Without it, the checksum its repository has is passed on.
+            Kind::Sum(sum) if sum != Sum::Md5 => match self.inner.file_here(repo, path.trim_end_matches(sum.suffix())).await? {
+                Some(record) => (self.inner.sum_of(&record, sum).await?, Source::Hit),
+                None => self.record(repo, &path, kind).await?,
+            },
             _ => self.record(repo, &path, kind).await?,
         };
         let blob = self.inner.store.blob(&record.sha256).await?;
         let (file, length) = blob.ok_or_else(|| Fail::Internal(format!("{} is gone from the store", record.sha256)))?;
-        let changes = matches!(kind, Kind::Metadata | Kind::MetadataSum(_));
         Ok(Found {
             file,
             length,
             etag: format!("\"{}\"", record.sha256),
             content_type: content_type(&path),
-            max_age: changes.then_some(self.inner.ttl),
+            max_age: (kind != Kind::File).then_some(self.inner.ttl),
             source,
         })
     }
@@ -225,7 +248,7 @@ impl Maven {
         if let Some(note) = self.inner.settled(repo, path, kind).await? {
             return Ok((note, Source::Hit));
         }
-        let copy = self.inner.kept(repo, path).await?.filter(|note| now().saturating_sub(note.checked()) < self.inner.stale);
+        let copy = self.inner.kept(repo, path).await?.filter(|note| self.inner.usable(note));
         let inner = Arc::clone(&self.inner);
         let owned = path.to_owned();
         let key = key(&self.inner.repos[repo], path);
@@ -252,20 +275,30 @@ impl Inner {
         Ok(if here { note } else { None })
     }
 
+    /// Whether a note may answer while upstream doesn't.
+    fn usable(&self, note: &Note) -> bool {
+        let limit = if matches!(note, Note::Missing { .. }) { self.stale.min(MISSING_LIMIT) } else { self.stale };
+        now().saturating_sub(note.checked()) < limit
+    }
+
+    /// The record of a file that is here, from this repository or the one it was sent on to.
+    async fn file_here(&self, repo: usize, path: &str) -> Result<Option<Record>, Fail> {
+        let note = match self.kept(repo, path).await? {
+            Some(Note::Moved { to, .. }) => match self.repo(&to) {
+                Some(to) => self.kept(to, path).await?,
+                None => None,
+            },
+            note => note,
+        };
+        Ok(if let Some(Note::File(record)) = note { Some(record) } else { None })
+    }
+
     /// The note that answers without asking upstream.
     async fn settled(&self, repo: usize, path: &str, kind: Kind) -> Result<Option<Note>, Fail> {
         let Some(note) = self.kept(repo, path).await? else { return Ok(None) };
         let settled = now().saturating_sub(note.checked()) < self.ttl
-            || kind != Kind::Metadata
-                && match &note {
-                    Note::File(_) => true,
-                    Note::Missing { .. } => false,
-                    // It never changes where it was sent on to either.
-                    Note::Moved { to, .. } => match self.repo(to) {
-                        Some(to) => matches!(self.kept(to, path).await?, Some(Note::File(_))),
-                        None => false,
-                    },
-                };
+            // A file never changes, nor does it where it was sent on to.
+            || kind == Kind::File && self.file_here(repo, path).await?.is_some();
         Ok(settled.then_some(note))
     }
 
@@ -275,7 +308,7 @@ impl Inner {
             return Ok((note, Source::Hit));
         }
         let kept = self.kept(repo, path).await?;
-        let limit = if kind == Kind::Metadata { WAIT_INDEX } else { WAIT_FILE };
+        let limit = if kind == Kind::File { WAIT_FILE } else { WAIT_INDEX };
         let late = |_| Fail::Upstream(format!("{}: not all of it came in {} s", self.url(repo, path), limit.as_secs()));
         let got = tokio::time::timeout(limit, self.ask(repo, path, kind, kept)).await.map_err(late).flatten();
         match &got {
@@ -313,6 +346,13 @@ impl Inner {
             Err(Fail::Missing) => return Ok((Note::Missing { checked }, Source::Miss)),
             Err(fail) => return Err(fail),
             Ok(Got::Moved(to)) => {
+                if kind == Kind::File
+                    && self.repos[repo].name == PLUGINS
+                    && let Some(sha256) = plugin_file(&self.plugin_files, path, &to)
+                {
+                    let record = self.plugin(&to, sha256).await?;
+                    return Ok((Note::File(Record { checked, ..record }), Source::Miss));
+                }
                 // Only to the same path of another repository here: an answer doesn't pick the host that is asked.
                 let other = (0..self.repos.len()).find(|other| *other != repo && self.url(*other, path) == to);
                 let other = other.ok_or_else(|| Fail::Upstream(format!("{url}: sent on to {to}")))?;
@@ -331,6 +371,13 @@ impl Inner {
                 if !has(b"<metadata") || !has(b"</metadata>") {
                     return Err(Fail::Upstream(format!("{url}: not a list of versions")));
                 }
+                // Only the header of the same answer: a checksum file may be of another version of the list.
+                if let Some(published) = sha1.and_then(|text| Sum::Sha1.read(text.as_bytes())) {
+                    let ours = file.digest::<Sha1>().await?;
+                    if ours != published {
+                        return Err(Fail::Upstream(format!("{url}: its sha1 is {ours}, and its repository says {published}")));
+                    }
+                }
             }
             Kind::Sum(sum) => {
                 if sum.read(&file.read().await?).is_none() {
@@ -341,6 +388,22 @@ impl Inner {
         }
         let sha256 = self.store.keep(*file, None).await?;
         Ok((Note::File(Record { sha256, etag, last_modified, checked }), Source::Miss))
+    }
+
+    /// Fetches a file from where the plugin portal keeps it, if it has the SHA-256 that the portal named.
+    async fn plugin(&self, url: &str, sha256: &str) -> Result<Record, Fail> {
+        match self.upstream.get(url, &Known::default(), MAX_FILE, &self.store).await {
+            Ok(Got::File { file, .. }) => match self.store.keep(*file, Some(sha256)).await {
+                Ok(sha256) => Ok(Record { sha256, etag: None, last_modified: None, checked: 0 }),
+                Err(Fail::Mismatch(why)) => Err(Fail::Mismatch(format!("{url}: {why}"))),
+                Err(fail) => Err(fail),
+            },
+            // The portal has just said that it is there.
+            Ok(Got::Same | Got::Moved(_)) | Err(Fail::Missing) => {
+                Err(Fail::Upstream(format!("{url}: not there, though the portal says so")))
+            }
+            Err(fail) => Err(fail),
+        }
     }
 
     /// Compares a file with what its repository publishes: the header its answer had, or else the first checksum file
@@ -376,9 +439,9 @@ impl Inner {
         Err(Fail::Mismatch(format!("{url}: its {} is {ours}, and its repository says {published}", &sum.suffix()[1..])))
     }
 
-    async fn metadata_sum(&self, metadata: &Record, sum: Sum) -> Result<Record, Fail> {
-        let Some((file, _)) = self.store.blob(&metadata.sha256).await? else {
-            return Err(Fail::Internal(format!("{} is gone from the store", metadata.sha256)));
+    async fn sum_of(&self, of: &Record, sum: Sum) -> Result<Record, Fail> {
+        let Some((file, _)) = self.store.blob(&of.sha256).await? else {
+            return Err(Fail::Internal(format!("{} is gone from the store", of.sha256)));
         };
         let text = match sum {
             Sum::Sha1 => digest::<Sha1>(file).await?,
@@ -390,7 +453,7 @@ impl Inner {
         let mut incoming = self.store.incoming().await?;
         incoming.write(text.as_bytes()).await?;
         let sha256 = self.store.keep(incoming, None).await?;
-        Ok(Record { sha256, ..metadata.clone() })
+        Ok(Record { sha256, ..of.clone() })
     }
 }
 
@@ -431,6 +494,24 @@ mod tests {
             &long,
         ] {
             assert_eq!(kind(bad), None, "{bad}");
+        }
+    }
+
+    #[test]
+    fn where_the_portal_keeps_a_plugin() {
+        let (sum, path) = ("0a".repeat(32), "org/example/hello/1.0+2/hello-1.0+2.jar");
+        let to = |before: &str, after: &str| format!("{before}/{sum}/{after}");
+        let good = to("https://f/org.example/hello/1.0%2B2", "hello-1.0%2B2.jar");
+        assert_eq!(plugin_file("https://f", path, &good), Some(&sum[..]));
+        for bad in [
+            to("https://g/org.example/hello/1.0%2B2", "hello-1.0%2B2.jar"),
+            to("https://f/org.example/hello/1.1", "hello-1.0%2B2.jar"),
+            to("https://f/org.example/hello/1.0%2B2", "other-1.0%2B2.jar"),
+            good.replace("0a0a", "0a"),
+            good.replace("0a0a", "../a"),
+            "https://f/org.example/hello/1.0%2B2/hello-1.0%2B2.jar".to_owned(),
+        ] {
+            assert_eq!(plugin_file("https://f", path, &bad), None, "{bad}");
         }
     }
 

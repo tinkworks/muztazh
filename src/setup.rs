@@ -1,6 +1,12 @@
-// Sends Gradle's requests for Maven Central, Google's repository and the plugin portal through muztazh.
+//! Making a client use muztazh.
+
+use std::io;
+use std::path::{Path, PathBuf};
+
+/// Gradle takes the addresses of its repositories from nothing but a script of its own, so this is one.
+const GRADLE: &str = r#"// Sends Gradle's requests for Maven Central, Google's repository and the plugin portal through muztazh.
 //
-// Copy it to ~/.gradle/init.d/, and set MUZTAZH_URL, and MUZTAZH_TOKEN if the server asks for one. Without
+// Written by `muztazh setup gradle`. It reads MUZTAZH_URL, and MUZTAZH_TOKEN if the server asks for a token. Without
 // MUZTAZH_URL it does nothing. Builds, their lock files and their verification metadata don't change.
 
 def base = System.getenv('MUZTAZH_URL')?.replaceAll('/+$', '')
@@ -45,4 +51,20 @@ settingsEvaluated { settings ->
 allprojects { project ->
     swap(project.buildscript.repositories)
     swap(project.repositories)
+}
+"#;
+
+/// Writes the script into a Gradle home, where every build on this machine runs it. Returns where it is.
+pub(crate) fn gradle(home: &Path) -> io::Result<PathBuf> {
+    let dir = home.join("init.d");
+    std::fs::create_dir_all(&dir)?;
+    let path = dir.join("muztazh.init.gradle");
+    std::fs::write(&path, GRADLE)?;
+    Ok(path)
+}
+
+/// Where Gradle keeps what is one user's.
+pub(crate) fn gradle_home() -> Option<PathBuf> {
+    let set = |name| std::env::var_os(name).filter(|value| !value.is_empty()).map(PathBuf::from);
+    set("GRADLE_USER_HOME").or_else(|| Some(set("HOME")?.join(".gradle")))
 }

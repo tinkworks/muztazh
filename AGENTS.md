@@ -5,14 +5,17 @@ Fetches packages from public registries once, checks them, and serves them to ev
 ## Rules
 
 - Work on a branch and open a pull request. Never push to `main`.
-- Never send or keep a file that wasn't checked against what its registry publishes.
+- Never send or keep a package file that wasn't checked against what its registry publishes.
 - An upstream that doesn't answer is a 502, never a 404: a client must not conclude that a package is gone. Only a 404
-  that upstream itself gave is repeated, for as long as an index would be.
+  that upstream itself gave is repeated, for a day at most.
 - Nothing a client sends picks the host that is asked. A name becomes a path only after a check of every byte.
 - A format is done when its real client works against it in a test, with the second fetch from the cache.
 - Never print a token, nor the line of a file that may hold one.
 - A new dependency needs a reason: `default-features = false`, only the features used, one version
   of every crate (`deny.toml`).
+- Rust only: no shell, Python or Groovy files. What a client reads only in its own language, like Gradle's init script,
+  is written by `muztazh setup`. Where a script seems needed, build a tool in Rust. `scripts/` is the template's, and is
+  to go the same way.
 - No `unsafe`.
 - Unit tests live in the module. `tests/cli.rs` and a file for each format run the built binary. Tests write only under
   `CARGO_TARGET_TMPDIR`.
@@ -30,7 +33,7 @@ Fetches packages from public registries once, checks them, and serves them to ev
 - `src/upstream.rs`: requests to registries.
 - `src/answer.rs`: a file as an HTTP answer: ranges, conditions, how long it may be kept.
 - `src/auth.rs`: tokens, in the three ways clients send them.
-- `clients/`: what a client is given to use muztazh. The tests use the same files.
+- `src/setup.rs`: `muztazh setup`: makes a client use muztazh. The tests set their clients up with it.
 - `tests/support/`: a fake registry that counts what it is asked, and a running muztazh.
 - `docs/design.md`: the design, what is decided, and what is not built yet.
 
