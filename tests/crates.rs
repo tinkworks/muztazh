@@ -254,13 +254,14 @@ fn a_time_that_is_none_changes_nothing_for_the_other_versions() {
     let world = world("hold-odd");
     let odd = |time: &str| index(&[("1.0.0", &world.file)]).replace("}\n", &format!(",\"pubtime\":\"{time}\"}}\n"));
     let marked = index_of(&[("1.0.1", b"one", 0)]);
-    for (at, time) in ["unknown", "9999-99-99T00:00:00Z", "9998-02-31T00:00:00Z"].into_iter().enumerate() {
+    // The last one is a time, though a far one.
+    let times = [("unknown", 200), ("9999-99-99T00:00:00Z", 200), ("9998-02-31T00:00:00Z", 200), ("9998-02-28T00:00:00Z", 403)];
+    for (time, status) in times {
         world.registry.put(INDEX, format!("{}{marked}", odd(time)));
         let worker = world.worker(&[]);
         let got = String::from_utf8(worker.get(ASK_INDEX).body).unwrap();
         assert!(got.lines().last().unwrap().contains("\"yanked\":true"), "{got}");
-        // The last one is a time, but for its day.
-        assert_eq!(worker.get(&world.ask_file()).status, if at == 2 { 403 } else { 200 }, "{time}");
+        assert_eq!(worker.get(&world.ask_file()).status, status, "{time}");
     }
 }
 
