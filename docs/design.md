@@ -1,7 +1,8 @@
 # Design
 
-Status: **approved on 2026-12-29.** The crates and Maven formats exist as a prototype. Nothing is deployed, and of what
-follows, the object store, the edge token check, `muztazh setup` for all but Gradle and the hold on new versions are not built.
+Status: **approved on 2026-12-29.** The crates and Maven formats exist as a prototype. Nothing is deployed, and of
+what follows, the object store, the edge token check, `muztazh setup` for all but Gradle and the hold on new versions
+are not built.
 
 ## The design
 
@@ -85,8 +86,9 @@ after another, so without it one that is down would stop them all.
 
 Bazel can try the public address after a rewritten one. cargo, Gradle, npm and uv ask only the address in their
 configuration. So `muztazh setup` will ask `/healthz` first, and turn a client's configuration on only if it gets an
-answer (not built: `setup gradle` asks nothing, and `MUZTAZH_URL` turns it on); otherwise the client keeps the public registries. A build that has started when muztazh goes down still fails.
-Lockfiles hold checksums, so it doesn't matter to a locked build which of the two a file came from.
+answer (not built: `setup gradle` asks nothing, and `MUZTAZH_URL` turns it on); otherwise the client keeps the public
+registries. A build that has started when muztazh goes down still fails. Lockfiles hold checksums, so it doesn't
+matter to a locked build which of the two a file came from.
 
 ### New versions are held for 3 days
 
