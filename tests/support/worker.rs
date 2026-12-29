@@ -10,6 +10,21 @@ use std::process::{Command, Stdio};
 use super::Muztazh;
 use super::r2::R2;
 
+/// Around the Worker, to see what the cache between its two entry points would: which address `packages` was asked for,
+/// with which headers, and for how long the answer may be kept.
+const SEEN: &str = r#"
+import main, { One, Packages as real } from "./worker.js";
+export { One };
+export const Packages = { async fetch(request, env, context) {
+  const got = await real.fetch(request, env, context);
+  const headers = new Headers(got.headers);
+  headers.set("x-asked", [request.url, ...[...request.headers.keys()].sort()].join(" "));
+  headers.set("x-keep", `${got.status} ${got.headers.get("cache-control")}`);
+  return new Response(got.body, { status: got.status, headers });
+} };
+export default main;
+"#;
+
 /// `$WORKERD`, or the one on the `PATH`.
 fn workerd() -> Command {
     Command::new(std::env::var_os("WORKERD").unwrap_or_else(|| "workerd".into()))
@@ -29,7 +44,7 @@ pub(crate) fn start(dir: &Path, r2: &R2, settings: &[(&str, &str)]) -> Muztazh {
     let config = format!(
         "using Workerd = import \"/workerd/workerd.capnp\";\n\
          const config :Workerd.Config = (\n\
-         services = [(name = \"muztazh\", worker = (modules = [{}], compatibilityDate = \"2026-12-01\",\n\
+         services = [(name = \"muztazh\", worker = (modules = [(name = \"seen.js\", esModule = embed \"seen.js\"), {}], compatibilityDate = \"2026-12-01\",\n\
          bindings = [(name = \"FILES\", r2Bucket = \"r2\"), (name = \"ONE\", durableObjectNamespace = \"One\"), {}],\n\
          durableObjectNamespaces = [(className = \"One\", uniqueKey = \"one\", enableSql = true)],\n\
          durableObjectStorage = (inMemory = void), globalOutbound = \"registries\")),\n\
@@ -40,6 +55,7 @@ pub(crate) fn start(dir: &Path, r2: &R2, settings: &[(&str, &str)]) -> Muztazh {
         settings.join(", "),
         r2.address
     );
+    std::fs::write(dir.join("seen.js"), SEEN).unwrap();
     let path = dir.join("config.capnp");
     std::fs::write(&path, config).unwrap();
     // It gets the open port as its standard input, so that nobody else can take the port first.

@@ -114,7 +114,8 @@ rewrite plugins.gradle.org/m2/(.*) http://127.0.0.1:8080/maven/gradle-plugins/$1
 - While upstream is down, what is here is still served: a package file always, an index for at most 7 days after its
   last check. "No such file" from a Maven repository is kept too, for at most a day, because builds ask one repository
   after another.
-- A package file that is here is served even after its registry has removed it.
+- A package file that is here is served by its hash even after its registry has removed it. By its version alone it is
+  a 404 once the index no longer has it.
 - The server sends a file that takes over 2 seconds while it arrives, all but its last 64 KB, which wait for the
   checksum. If it doesn't fit, or the file is cut off, the client's download ends early, and that is an error to it:
   it has to start again, not go on from where it was. The Worker sends a file only when all of it is in R2.

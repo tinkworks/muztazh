@@ -20,7 +20,7 @@ use muztazh_tokens::{ASK_FOR_TOKEN, Tokens, Who, asked_with, date};
 use wasm_bindgen::prelude::*;
 use web_sys::{Headers, Request, RequestInit, Response, ResponseInit, Url, console};
 
-use crate::answer::{SECONDS, X_CACHE, kept, text};
+use crate::answer::{SECONDS, X_CACHE, has_it, kept, text};
 use crate::cargo::Asked;
 use crate::cloudflare::{Context, Env, now, within};
 use crate::fail::{Fail, said};
@@ -31,8 +31,17 @@ use crate::one::{file_key, key};
 const LIST: &str = "tokens";
 /// Milliseconds R2 has to give it.
 const WAIT_LIST: u32 = 3_000;
+/// Of what changes. Without the last word Cloudflare's cache would go on with an old answer for as long as `packages` has
+/// none, and nobody would see that it is old.
+fn for_now(seconds: &str) -> String {
+    format!("public, max-age={seconds}, must-revalidate")
+}
+
 /// Of a file that never changes.
 const FOR_EVER: &str = "public, max-age=31536000, immutable";
+
+/// What Cloudflare's cache calls an answer that it had.
+const FROM_CACHE: [&str; 4] = ["HIT", "REVALIDATED", "STALE", "UPDATING"];
 
 thread_local! {
     static TOKENS: RefCell<List> = const { RefCell::new(List::new()) };
@@ -89,7 +98,8 @@ async fn check_and_pass_on(request: &Request, env: &Env, context: &Context) -> R
         response.headers().set("cache-control", "private, max-age=300")?;
         response
     } else if let Some(asked) = Asked::read(&path) {
-        pass_on(request, context, &asked).await?
+        // Said here, so that the log has this one too.
+        or_say(pass_on(request, context, &asked).await)?
     } else {
         text(404, "not found\n")?
     };
@@ -141,10 +151,11 @@ async fn list(env: &Env) -> Result<Tokens, Fail> {
 }
 
 /// Asks the cache, and `packages` for what isn't in it. Without the token, which would keep the answer out of the cache,
-/// and with the one path that names a file, because each other one would be another entry.
+/// and with the one path that names a file, because each other one would be another entry. An `If-None-Match` is answered
+/// here: `packages` always says what there is, and only that is for the cache.
 async fn pass_on(request: &Request, context: &Context, asked: &Asked) -> Result<Response, Fail> {
     let (how, headers) = (RequestInit::new(), Headers::new()?);
-    for name in ["if-none-match", "if-range", "range"] {
+    for name in ["if-range", "range"] {
         if let Some(value) = request.headers().get(name)? {
             headers.set(name, &value)?;
         }
@@ -160,10 +171,18 @@ async fn pass_on(request: &Request, context: &Context, asked: &Asked) -> Result<
         headers.set("cache-control", &keep.replace("public", "private"))?;
     }
     // The word in it is from when the cache got it.
-    if headers.get("cf-cache-status")?.as_deref() == Some("HIT") {
+    if headers.get("cf-cache-status")?.is_some_and(|status| FROM_CACHE.contains(&status.as_str())) {
         headers.set(X_CACHE, "edge")?;
     }
     let new = ResponseInit::new();
+    if has_it(request, &response)? {
+        for name in ["content-length", "content-range", "content-type"] {
+            headers.delete(name)?;
+        }
+        new.set_status(304);
+        new.set_headers(&headers);
+        return Ok(Response::new_with_opt_str_and_init(None, &new)?);
+    }
     new.set_status(response.status());
     new.set_headers(&headers);
     Ok(Response::new_with_opt_readable_stream_and_init(response.body().as_ref(), &new)?)
@@ -174,9 +193,20 @@ async fn package(request: &Request, env: &Env) -> Result<Response, Fail> {
         asked @ Asked::Index(_) => index(request, env, &asked).await,
         asked @ Asked::File { .. } => file(request, env, &asked, FOR_EVER).await,
         Asked::Version { name, version } => {
-            let sha256 = checksum(env, &name, &version).await?;
             // A version can be deleted and published again with another file, so the answer is as good as the index.
-            file(request, env, &Asked::File { name, version, sha256 }, "public, max-age=300").await
+            let keep = for_now("300");
+            let sha256 = checksum(env, &name, &version, "").await?;
+            let asked = Asked::File { name: name.clone(), version: version.clone(), sha256: sha256.clone() };
+            let got = file(request, env, &asked, &keep).await;
+            if !matches!(got, Err(Fail::Upstream(_))) {
+                return got;
+            }
+            // Then the index here is older than the file.
+            let newer = checksum(env, &name, &version, "?now").await?;
+            if newer == sha256 {
+                return got;
+            }
+            file(request, env, &Asked::File { name, version, sha256: newer }, &keep).await
         }
     }
 }
@@ -203,7 +233,7 @@ async fn index(request: &Request, env: &Env, asked: &Asked) -> Result<Response, 
     for query in ["", "?now"] {
         let (source, seconds) = see_to(env, asked, query).await?;
         if let Some(found) = find(request, env, &key(name)).await? {
-            return Ok(kept(request, &found, "text/plain", &format!("public, max-age={seconds}"), &source)?);
+            return Ok(kept(&found, "text/plain", &for_now(&seconds), &source)?);
         }
     }
     Err(Fail::Internal(format!("the index of {name} is gone from R2")))
@@ -214,7 +244,7 @@ async fn file(request: &Request, env: &Env, asked: &Asked, keep: &str) -> Result
     let mut source = "hit".to_owned();
     for _ in 0..2 {
         if let Some(found) = find(request, env, &file_key(sha256)).await? {
-            return Ok(kept(request, &found, "application/gzip", keep, &source)?);
+            return Ok(kept(&found, "application/gzip", keep, &source)?);
         }
         source = see_to(env, asked, "").await?.0;
     }
@@ -225,16 +255,18 @@ async fn find(request: &Request, env: &Env, key: &str) -> Result<Option<cloudfla
     if request.method() == "HEAD" { env.files().head(key).await } else { env.files().get(key).await }
 }
 
-/// The SHA-256 the index has for a version. An index that is in R2 will do however old it is. A version that isn't in
-/// it may be newer, so upstream is asked before the answer is no.
-async fn checksum(env: &Env, name: &str, version: &str) -> Result<String, Fail> {
+/// The SHA-256 the index has for a version. An index that is in R2 will do however old it is, but for `?now`. A version
+/// that isn't in it may be newer, so upstream is asked before the answer is no.
+async fn checksum(env: &Env, name: &str, version: &str, query: &str) -> Result<String, Fail> {
     let lower = name.to_ascii_lowercase();
     let look = async || {
         let Some(kept) = env.files().get(&key(&lower)).await? else { return Ok(None) };
         let text = kept.text().await?.as_string().unwrap_or_default();
         cargo::sha256(text.as_bytes(), name, version).map_err(|why| Fail::Internal(format!("the index of {lower} in R2: {why}")))
     };
-    if let Some(sha256) = look().await? {
+    if query.is_empty()
+        && let Some(sha256) = look().await?
+    {
         return Ok(sha256);
     }
     let (source, _) = see_to(env, &Asked::Index(lower.clone()), "?now").await?;

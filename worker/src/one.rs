@@ -13,17 +13,21 @@ use web_sys::{Request, Response, Url, console};
 
 use crate::answer::{SECONDS, X_CACHE, nothing, text};
 use crate::cargo::{self, Asked, index_path};
-use crate::cloudflare::{Env, State, now, object, within};
+use crate::cloudflare::{Bucket, Env, Kept, State, now, object, within};
 use crate::fail::{Fail, said};
 use crate::upstream::{self, Known};
 
 /// The largest index file taken. crates.io's largest are a few MB, and an instance has 128 MB.
-const MAX_INDEX: usize = 16 << 20;
+const MAX_INDEX: u32 = 16 << 20;
 /// The largest crate file taken. crates.io's own limit is far lower.
 const MAX_CRATE: f64 = 512.0 * 1024.0 * 1024.0;
-/// Milliseconds all of an index may take, and all of a file.
+/// Milliseconds all of an index may take, and all of a file, each time it is tried.
 const WAIT_INDEX: u32 = 30_000;
 const WAIT_FILE: u32 = 120_000;
+/// And whatever else may hang: after this long a fetch has ended, so that the next request starts a new one.
+const WAIT_FLIGHT: u32 = 300_000;
+/// Milliseconds R2 has to say what is there. Without its answer the file is fetched.
+const WAIT_R2: u32 = 3_000;
 /// Milliseconds a fetch is waited for when there is a copy to answer with. The fetch goes on, for who asks next.
 const WAIT_WITH_COPY: u32 = 5_000;
 /// Milliseconds without asking an upstream that just failed about what is already here.
@@ -113,7 +117,8 @@ impl Inner {
         }
         let inner = Rc::clone(self);
         let flight = async move {
-            let got = work.await;
+            let late = || Fail::Internal(format!("a fetch didn't end in {} s", WAIT_FLIGHT / 1000));
+            let got = within(WAIT_FLIGHT, work).await.map_err(Fail::from).and_then(|got| got.ok_or_else(late)?);
             if let Err(fail @ (Fail::Upstream(_) | Fail::Internal(_))) = &got {
                 console::error_1(&fail.to_string().into());
             }
@@ -172,9 +177,8 @@ impl Inner {
         let (files, key) = (&self.env.files(), &key(name));
         let url = &format!("{}/{}", self.env.base("CARGO_INDEX", "https://index.crates.io")?, index_path(name));
         let note = |notes: &JsValue, name: &str| Reflect::get(notes, &name.into()).ok()?.as_string();
-        let known = files
-            .head(key)
-            .await?
+        let known = there(files, key)
+            .await
             .map(|kept| kept.notes())
             .map_or_else(Known::default, |notes| Known { etag: note(&notes, "etag"), last_modified: note(&notes, "last-modified") });
         let checked = now();
@@ -202,14 +206,14 @@ impl Inner {
     async fn fetch_file(self: Rc<Self>, name: String, version: String, sha256: String) -> Result<Source, Fail> {
         let (files, key) = (&self.env.files(), &file_key(&sha256));
         // Another fetch may have ended between the look and this one's start.
-        if files.head(key).await?.is_some() {
+        if there(files, key).await.is_some() {
             return Ok(Source::Hit);
         }
         let base = self.env.base("CARGO_FILES", "https://static.crates.io/crates")?;
         let url = &format!("{base}/{name}/{name}-{}.crate", version.replace('+', "%2B"));
         let how = &object(&[("sha256", sha256.into())]);
         upstream::get(url, &Known::default(), WAIT_FILE, |response| async move {
-            let length = response.headers().get("content-length")?.and_then(|length| length.parse::<f64>().ok());
+            let length = length(&response)?;
             if length.is_none_or(|length| length > MAX_CRATE) {
                 return Err(Fail::Upstream(format!("{url}: {length:?} bytes: none, or too many")));
             }
@@ -232,11 +236,31 @@ pub(crate) fn file_key(sha256: &str) -> String {
     format!("files/{sha256}")
 }
 
-async fn body(url: &str, response: &Response, max: usize) -> Result<Vec<u8>, Fail> {
+/// What R2 has, or `None` if it doesn't say in time.
+async fn there(files: &Bucket, key: &str) -> Option<Kept> {
+    let why = match within(WAIT_R2, files.head(key)).await {
+        Ok(Some(Ok(kept))) => return kept,
+        Ok(Some(Err(error))) | Err(error) => said(&error),
+        Ok(None) => format!("no answer in {} s", WAIT_R2 / 1000),
+    };
+    console::error_1(&format!("R2, about {key}: {why}").into());
+    None
+}
+
+fn length(response: &Response) -> Result<Option<f64>, JsValue> {
+    Ok(response.headers().get("content-length")?.and_then(|length| length.parse().ok()))
+}
+
+async fn body(url: &str, response: &Response, max: u32) -> Result<Vec<u8>, Fail> {
     let cut_off = |error: JsValue| Fail::Upstream(format!("{url}: cut off: {}", said(&error)));
+    let many = || Fail::Upstream(format!("{url}: over {max} bytes"));
+    // Before it is in memory, where the length is said.
+    if length(response)?.is_some_and(|length| length > f64::from(max)) {
+        return Err(many());
+    }
     let bytes = Uint8Array::new(&JsFuture::from(response.array_buffer()?).await.map_err(cut_off)?);
-    if bytes.length() as usize > max {
-        return Err(Fail::Upstream(format!("{url}: over {max} bytes")));
+    if bytes.length() > max {
+        return Err(many());
     }
     Ok(bytes.to_vec())
 }

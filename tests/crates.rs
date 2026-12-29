@@ -62,6 +62,8 @@ fn a_file_cut_off_halfway_is_an_error_and_not_kept() {
     for ask in [world.ask_file().as_str(), ASK_INDEX] {
         assert_eq!(worker.get(ask).status, 502, "{ask}");
     }
+    // A kept connection may have been closed just then, so each is tried twice.
+    assert_eq!((world.registry.asked(FILE), world.registry.asked(INDEX)), (2, 2));
     assert_eq!(worker.r2.keys(""), ["tokens"]);
 }
 
@@ -126,6 +128,8 @@ fn an_index_is_checked_when_due_and_outlives_its_registry() {
     world.registry.mood(Mood::Down);
     let stale = worker.get(ASK_INDEX);
     assert_eq!((stale.status, stale.header("x-cache")), (200, "stale"));
+    // Tried twice, and then left alone for a while.
+    assert_eq!((worker.get(ASK_INDEX).header("x-cache"), world.registry.asked(INDEX)), ("stale", 4));
     // A crate it never had is an error, not "no such crate": cargo must not think it is gone.
     let down = worker.get("/cargo/index/ot/he/other");
     assert_eq!((down.status, down.header("cache-control")), (502, "no-store"));
@@ -134,14 +138,51 @@ fn an_index_is_checked_when_due_and_outlives_its_registry() {
 }
 
 #[test]
+fn an_index_past_its_last_day_is_no_answer() {
+    let world = world("too-old");
+    let worker = world.worker(&[("INDEX_SECONDS", "0"), ("STALE_SECONDS", "0")]);
+    assert_eq!((worker.get(ASK_INDEX).status, worker.get(&world.ask_file()).status), (200, 200));
+    world.registry.mood(Mood::Down);
+    let old = worker.get(ASK_INDEX);
+    // Nor for Cloudflare's cache, which would otherwise go on with the answer before this one.
+    assert_eq!((old.status, old.header("x-keep")), (502, "502 no-store"));
+    // A file isn't as old as its index.
+    let kept = worker.get(&world.ask_file());
+    assert_eq!((kept.status, kept.header("x-cache")), (200, "hit"));
+}
+
+#[test]
+fn what_cloudflares_cache_sees() {
+    let world = world("cache-sees");
+    let worker = world.worker(&[]);
+    let (file, version) = (world.ask_file(), "/cargo/crates/tiny-crate/tiny-crate-1.0.0%2b1.crate");
+    world.registry.put(INDEX, index(&[("1.0.0", &world.file), ("1.0.0+1", &world.file)]));
+    for (ask, path, keep) in [
+        (file.as_str(), file.as_str(), ("200 public, max-age=31536000", ", immutable")),
+        (ASK_INDEX, ASK_INDEX, ("200 public, max-age=", ", must-revalidate")),
+        (version, "/cargo/crates/tiny-crate/tiny-crate-1.0.0+1.crate", ("200 public, max-age=", ", must-revalidate")),
+    ] {
+        // One entry for each file, whatever a client sends, and never with a token or a condition in it. Even for who says
+        // that they have whatever there is.
+        let all = [("if-none-match", "*"), ("cookie", "a=b"), ("x-other", "c"), ("cache-control", "no-cache"), ("range", "bytes=0-1")];
+        let answer = worker.ask("GET", &format!("{ask}?x=1"), &all);
+        assert_eq!((answer.status, answer.header("x-asked")), (304, format!("https://packages{path} range").as_str()));
+        // Of an index's 300 seconds one may be gone.
+        let (seen, (start, end)) = (answer.header("x-keep"), keep);
+        assert!(seen.starts_with(start) && seen.ends_with(end), "{seen}");
+    }
+}
+
+#[test]
 fn an_index_that_isnt_due_asks_nobody() {
     let world = world("not-due");
     let worker = world.worker(&[]);
-    assert_eq!(worker.get(ASK_INDEX).header("cache-control"), "private, max-age=300");
+    assert_eq!(worker.get(ASK_INDEX).header("cache-control"), "private, max-age=300, must-revalidate");
     let second = worker.get(ASK_INDEX);
     assert_eq!((second.header("x-cache"), world.registry.asked(INDEX)), ("hit", 1));
     // For no longer than it is good, or two caches would keep it for twice the time.
-    let left: u32 = second.header("cache-control").strip_prefix("private, max-age=").unwrap().parse().unwrap();
+    let left: u32 =
+        second.header("cache-control").strip_prefix("private, max-age=").unwrap().trim_end_matches(", must-revalidate").parse().unwrap();
     assert!((200..=300).contains(&left), "{left}");
 }
 
@@ -164,13 +205,25 @@ fn a_version_newer_than_the_kept_index_is_found() {
 fn a_version_published_again_is_another_file() {
     let world = world("again");
     let worker = world.worker(&[("INDEX_SECONDS", "0")]);
-    assert_eq!(worker.get(ASK_VERSION).header("cache-control"), "private, max-age=300");
+    assert_eq!(worker.get(ASK_VERSION).header("cache-control"), "private, max-age=300, must-revalidate");
     world.registry.put(INDEX, index(&[("1.0.0", b"again")]));
     world.registry.put(FILE, "again");
     // Who has the old index gets the old file, and who has the new one the new file.
     assert_eq!(worker.get(&world.ask_file()).body, world.file);
     assert_eq!(worker.get(&ask_file("1.0.0", b"again")).body, b"again");
     assert_eq!(worker.get(ASK_INDEX).header("x-cache"), "miss");
+    assert_eq!(worker.get(ASK_VERSION).body, b"again");
+}
+
+#[test]
+fn a_version_published_again_before_it_was_fetched_is_found_by_its_name() {
+    let world = world("again-unfetched");
+    let worker = world.worker(&[]);
+    assert_eq!(worker.get(ASK_INDEX).status, 200);
+    world.registry.put(FILE, "again");
+    // The registry's own index doesn't have it yet.
+    assert_eq!(worker.get(ASK_VERSION).status, 502);
+    world.registry.put(INDEX, index(&[("1.0.0", b"again")]));
     assert_eq!(worker.get(ASK_VERSION).body, b"again");
 }
 
@@ -223,10 +276,12 @@ fn without_r2_the_answer_is_an_error_and_never_not_found() {
     // The list of tokens is known by now.
     assert_eq!(worker.get(ASK_INDEX).status, 200);
     worker.r2.down(true);
-    for ask in [&file, ASK_INDEX, ASK_VERSION, version, "/cargo/index/ot/he/other"] {
+    for ask in [&file, ASK_INDEX, ASK_VERSION, version] {
         let answer = worker.get(ask);
         assert!((500..=502).contains(&answer.status) && answer.header("cache-control") == "no-store", "{ask}: {answer:?}");
     }
+    // Here the registry itself says so.
+    assert_eq!(worker.get("/cargo/index/ot/he/other").status, 404);
     worker.r2.down(false);
     assert_eq!(worker.get(&file).body, world.file);
 }
@@ -270,6 +325,39 @@ fn a_registry_that_hangs_is_not_waited_for_when_there_is_a_copy() {
     let before = Instant::now();
     while worker.get(ASK_INDEX).body != newer.as_bytes() {
         assert!(before.elapsed() < Duration::from_secs(10), "the new index never came");
+    }
+}
+
+#[test]
+fn a_registry_that_doesnt_begin_its_answer_is_asked_again() {
+    let world = world("no-answer");
+    let worker = world.worker(&[]);
+    world.registry.hold(true);
+    let start = Instant::now();
+    let begun = worker.begin("GET", &world.ask_file(), &[]);
+    while world.registry.asked(FILE) < 2 {
+        // cargo gives up after 30 s.
+        assert!(start.elapsed() < Duration::from_secs(20));
+        std::thread::park_timeout(Duration::from_millis(50));
+    }
+    world.registry.hold(false);
+    assert_eq!(begun.end().body, world.file);
+}
+
+/// Once, one that got no answer held up all who asked for the same file after it.
+#[test]
+fn a_question_to_r2_that_gets_no_answer_holds_up_nobody_for_long() {
+    let world = world("r2-lost");
+    let worker = world.worker(&[("INDEX_SECONDS", "0")]);
+    for _ in 0..2 {
+        for ask in [ASK_INDEX, &world.ask_file()] {
+            if worker.r2.keys("files/").is_empty() || ask == ASK_INDEX {
+                worker.r2.lose_a_head();
+                let start = Instant::now();
+                assert_eq!((worker.get(ask).status, worker.r2.lost_it()), (200, true), "{ask}");
+                assert!(start.elapsed() < Duration::from_secs(10), "{ask}: {:?}", start.elapsed());
+            }
+        }
     }
 }
 

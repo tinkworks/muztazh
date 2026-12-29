@@ -27,6 +27,12 @@ pub(crate) fn nothing(status: u16) -> Result<Response, JsValue> {
     Response::new_with_opt_str_and_init(None, &how)
 }
 
+/// Whether a client has this answer already, by the `If-None-Match` it sent.
+pub(crate) fn has_it(request: &Request, response: &Response) -> Result<bool, JsValue> {
+    let (tags, etag) = (request.headers().get("if-none-match")?, response.headers().get("etag")?);
+    Ok(response.ok() && tags.zip(etag).is_some_and(|(tags, etag)| names(&tags, &etag)))
+}
+
 /// Whether an `If-None-Match` names `etag`, weakly compared.
 fn names(header: &str, etag: &str) -> bool {
     let plain = |tag: &str| tag.trim().trim_start_matches("W/").to_owned();
@@ -35,20 +41,15 @@ fn names(header: &str, etag: &str) -> bool {
 
 /// What is in R2, whole: with a `Range`, Cloudflare's cache cuts the part out itself, and elsewhere a whole file is a good
 /// answer too (RFC 9110, 14.2).
-pub(crate) fn kept(request: &Request, kept: &Kept, kind: &str, keep: &str, source: &str) -> Result<Response, JsValue> {
-    let (how, headers, etag) = (ResponseInit::new(), Headers::new()?, kept.etag());
-    headers.set("etag", &etag)?;
+pub(crate) fn kept(kept: &Kept, kind: &str, keep: &str, source: &str) -> Result<Response, JsValue> {
+    let (how, headers) = (ResponseInit::new(), Headers::new()?);
+    headers.set("etag", &kept.etag())?;
     headers.set("cache-control", keep)?;
     headers.set(X_CACHE, source)?;
-    let same = request.headers().get("if-none-match")?.is_some_and(|tags| names(&tags, &etag));
-    if !same {
-        headers.set("content-type", kind)?;
-        headers.set("content-length", &format!("{:.0}", kept.size()))?;
-    }
-    how.set_status(if same { 304 } else { 200 });
-    let body = kept.body().filter(|_| !same);
+    headers.set("content-type", kind)?;
+    headers.set("content-length", &format!("{:.0}", kept.size()))?;
     how.set_headers(&headers);
-    Response::new_with_opt_readable_stream_and_init(body.as_ref(), &how)
+    Response::new_with_opt_readable_stream_and_init(kept.body().as_ref(), &how)
 }
 
 #[cfg(test)]

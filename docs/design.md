@@ -1,8 +1,8 @@
 # Design
 
 Status: **a Cloudflare Worker and nothing else, decided on 2026-12-29.** Crates are served by the Worker. Maven still
-has the server of the prototype, and moves next. Nothing is deployed, and of what follows, `muztazh setup` for all but
-Gradle and the hold on new versions are not built.
+has the server of the prototype, and moves next. Nothing is deployed, and of what follows, the cost alarm,
+`muztazh setup` for all but Gradle and the hold on new versions are not built.
 
 ## The design
 
@@ -53,7 +53,9 @@ client ──> answer ──> Cloudflare's cache ──> packages ──> R2
 - **Nothing unchecked is kept or sent.** R2 is told the checksum before the file. It compares while the file arrives,
   and an object has its name only when all of it is there and fits. Otherwise the answer is a 502.
 - **Indexes** (which versions exist) are good for 5 minutes, then checked upstream with `If-None-Match`. The Durable
-  Object knows when that was last done, and tells the cache how much of the 5 minutes is left.
+  Object knows when that was last done, and tells the cache how much of the 5 minutes is left. After that the
+  cache has to ask again (`must-revalidate`): it would otherwise answer an error with what it had, for ever and
+  unmarked.
 - **A crate's address has its hash**: cargo puts the SHA-256 from its index into it. So the address is good for ever,
   and a version that is deleted and published again is another address. Bazel names only the version. For it the hash
   is looked up in the index here, and the answer is good for 5 minutes.
@@ -179,7 +181,7 @@ In R2. Its transfer out is free.
 
 ### Cost
 
-There is an alarm on the month's expected cost, and no limit that turns clients away.
+There will be an alarm on the month's expected cost, and no limit that turns clients away.
 
 ### Language
 
