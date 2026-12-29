@@ -69,9 +69,10 @@ cargo sends its token from `CARGO_REGISTRIES_MUZTAZH_TOKEN` or `cargo login --re
 - A file whose checksum isn't the one its registry publishes is never sent or kept, nor is one that was cut off or has
   no published checksum: the answer is a 502.
 - Requests for the same file at the same time are one request upstream.
-- While upstream is down, what is here is still served: a package file always, an index for at most 7 days after its last check (`--stale-limit`).
+- While upstream is down, what is here is still served: a package file always, an index for at most 7 days after its
+  last check (`--stale-limit`).
   "No such file" from a Maven repository is kept like an index, because builds ask one repository after another.
-- A crate file that is here is served even after its registry has removed it.
+- A package file that is here is served even after its registry has removed it.
 
 ## Limits
 
