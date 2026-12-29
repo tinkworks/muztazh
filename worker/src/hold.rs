@@ -5,11 +5,12 @@ use std::cell::RefCell;
 use std::rc::Rc;
 
 use js_sys::Date;
-use muztazh_tokens::words;
-use web_sys::console;
+use muztazh_tokens::{date, words};
+use web_sys::{Response, console};
 
 use crate::cloudflare::{Env, now, within};
 use crate::fail::{Fail, said};
+use crate::maven;
 
 /// Where R2 has the list. No path that a client asks for is under this name.
 const LIST: &str = "let-through";
@@ -20,7 +21,7 @@ const WAIT: u32 = 3_000;
 /// Seconds a version is held.
 const HOLD: f64 = 3.0 * 24.0 * 3600.0;
 
-/// Lines `FORMAT NAME VERSION`, as `cargo serde 1.0.230`. A name may end with `*`, and a version may be `*`.
+/// Lines `FORMAT NAME VERSION`, as `cargo serde 1.0.230` and `maven org.slf4j:slf4j-api 2.1.0`. A name may end with `*`, and a version may be `*`.
 #[derive(Default)]
 struct Through(Vec<[String; 3]>);
 
@@ -32,7 +33,9 @@ impl Through {
             match words(line)[..] {
                 [] => {}
                 // `*` alone would be every package there is.
-                [format, name, version] if format == "cargo" && name != "*" && (version == "*" || !version.contains('*')) => {
+                [format, name, version]
+                    if matches!(format, "cargo" | "maven") && name != "*" && (version == "*" || !version.contains('*')) =>
+                {
                     all.push([format, name, version].map(str::to_owned));
                 }
                 _ => bad.push(at + 1),
@@ -71,6 +74,11 @@ impl Hold {
         Ok(Some(Hold { after: time(now() - milliseconds), milliseconds, through }))
     }
 
+    /// The time of `is_new` in seconds since 1970.
+    pub(crate) fn after(&self) -> f64 {
+        (now() - self.milliseconds) / 1000.0
+    }
+
     /// Whether something published then is so new that it may be held.
     pub(crate) fn is_new(&self, published: &str) -> bool {
         is_after(published, &self.after)
@@ -81,6 +89,24 @@ impl Hold {
         published.is_some_and(|published| self.is_new(published)) && !self.through.has(format, name, version)
     }
 
+    /// Whether the list lets a version of Maven's through.
+    pub(crate) fn lets_through(&self, asked: &maven::Asked) -> bool {
+        asked.package().is_some_and(|(name, version)| self.through.has("maven", &name, version))
+    }
+
+    /// Refuses a version of Maven's that was published then.
+    pub(crate) fn check(&self, asked: &maven::Asked, published: Option<&str>) -> Result<(), Fail> {
+        match (asked.package(), published) {
+            (Some((name, version)), Some(at)) if self.has("maven", &name, version, published) => Err(self.refusal(&name, version, at)),
+            _ => Ok(()),
+        }
+    }
+
+    /// Whether something at this time was within the days that versions are held.
+    pub(crate) fn is_recent(&self, milliseconds: f64) -> bool {
+        now() - milliseconds < self.milliseconds
+    }
+
     pub(crate) fn refusal(&self, name: &str, version: &str, published: &str) -> Fail {
         let until = time(Date::parse(published) + self.milliseconds);
         Fail::Held(format!(
@@ -89,19 +115,22 @@ impl Hold {
     }
 }
 
-/// Whether this is a time in UTC, as `2026-12-08T22:29:31Z`: these sort as the times do.
+/// Seconds since 1970, if this is a time in UTC, as `2026-12-08T22:29:31Z`: these sort as the times do.
+#[expect(clippy::cast_precision_loss, reason = "a year has 4 digits")]
+pub(crate) fn seconds(text: &str) -> Option<f64> {
+    let form = text.bytes().zip(*b"0000-00-00T00:00:00").all(|(b, form)| if form == b'0' { b.is_ascii_digit() } else { b == form });
+    let more = text.get(19..)?.strip_suffix('Z')?;
+    let digits = |more: &str| !more.is_empty() && more.bytes().all(|b| b.is_ascii_digit());
+    if !form || !(more.is_empty() || more.strip_prefix('.').is_some_and(digits)) {
+        return None;
+    }
+    let part = |from: usize, max: u64| text[from..from + 2].parse::<u64>().ok().filter(|part| *part < max);
+    let (hours, minutes, seconds) = (part(11, 24)?, part(14, 60)?, part(17, 60)?);
+    Some((((date::read(&text[..10])? * 24 + hours) * 60 + minutes) * 60 + seconds) as f64)
+}
+
 pub(crate) fn is_time(text: &str) -> bool {
-    let form = text.len() >= 20
-        && text.bytes().zip(*b"0000-00-00T00:00:00").all(|(b, form)| if form == b'0' { b.is_ascii_digit() } else { b == form });
-    let part = |from: usize| text.get(from..from + 2).and_then(|part| part.parse::<u8>().ok()).unwrap_or(u8::MAX);
-    let more = text.get(19..).and_then(|end| end.strip_suffix('Z'));
-    let fraction = |more: &str| more.is_empty() || more.strip_prefix('.').is_some_and(|more| more.bytes().all(|b| b.is_ascii_digit()));
-    form && more.is_some_and(fraction)
-        && (1..=12).contains(&part(5))
-        && (1..=31).contains(&part(8))
-        && part(11) < 24
-        && part(14) < 60
-        && part(17) < 60
+    seconds(text).is_some()
 }
 
 /// To the second. What isn't a time is after nothing.
@@ -109,10 +138,16 @@ fn is_after(published: &str, after: &str) -> bool {
     is_time(published) && published.get(..19) > after.get(..19)
 }
 
-fn time(milliseconds: f64) -> String {
+/// When a file was published, by its registry's `Last-Modified`.
+pub(crate) fn published(response: &Response) -> Result<Option<String>, Fail> {
+    let at = response.headers().get("last-modified")?.map(|at| Date::parse(&at));
+    Ok(at.filter(|at| at.is_finite()).map(time))
+}
+
+pub(crate) fn time(milliseconds: f64) -> String {
     let date = Date::new(&milliseconds.into());
     if date.get_time().is_nan() {
-        // As the 31st of February. JavaScript would throw.
+        // What JavaScript reads as no time would make it throw here.
         return "an unknown time".to_owned();
     }
     let text = String::from(date.to_iso_string());
@@ -136,7 +171,7 @@ async fn through(env: &Env) -> Rc<Through> {
         Ok(Some(Ok(text))) => {
             let (through, bad) = Through::read(&text);
             if !bad.is_empty() {
-                console::error_1(&format!("{LIST}: not `cargo NAME VERSION`: lines {bad:?}").into());
+                console::error_1(&format!("{LIST}: not `FORMAT NAME VERSION`: lines {bad:?}").into());
             }
             let through = Rc::new(through);
             THROUGH.set(Some((Rc::clone(&through), at)));
@@ -157,9 +192,11 @@ mod tests {
 
     #[test]
     fn a_list_lets_through_what_it_names_and_nothing_else() {
-        let (list, bad) =
-            Through::read("# ours\ncargo our-* *\n\ncargo serde 1.0.2 # urgent\ncargo x\ncargo * *\nnpm a 1\ncargo x 1.0.*\n");
+        let (list, bad) = Through::read(
+            "# ours\ncargo our-* *\n\ncargo serde 1.0.2 # urgent\ncargo x\ncargo * *\nnpm a 1\ncargo x 1.0.*\nmaven org.ours:* *\n",
+        );
         assert_eq!(bad, [5, 6, 7, 8]);
+        assert!(list.has("maven", "org.ours:x", "1") && !list.has("maven", "org.ours.not:x", "1"));
         for (name, version) in [("our-crate", "9.0.0"), ("our-", "1.0.0"), ("serde", "1.0.2")] {
             assert!(list.has("cargo", name, version), "{name}");
         }
@@ -171,6 +208,7 @@ mod tests {
 
     #[test]
     fn times_are_compared_to_the_second() {
+        assert_eq!((seconds("1970-01-01T00:00:00Z"), seconds("2026-12-29T13:02:03.9Z")), (Some(0.0), Some(1_798_549_323.0)));
         let after = "2026-12-26T10:00:00Z";
         for (published, new) in [
             ("2026-12-26T10:00:01Z", true),
@@ -181,8 +219,10 @@ mod tests {
             ("yesterday", false),
             ("unknown-but-as-long-Z", false),
             ("9999-99-99T00:00:00Z", false),
+            ("2027-02-31T00:00:00Z", false),
             ("2027-01-01T24:00:00Z", false),
             ("2027-01-01T00:00:00+Z", false),
+            ("2027-01-01T00:00:00.Z", false),
             ("2027-01-0éT00:00:00Z", false),
             ("2027-01-01T00:00:00.5Z", true),
             ("9999-12-31 00:00:00Z", false),

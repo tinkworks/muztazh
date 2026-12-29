@@ -254,14 +254,29 @@ fn a_time_that_is_none_changes_nothing_for_the_other_versions() {
     let world = world("hold-odd");
     let odd = |time: &str| index(&[("1.0.0", &world.file)]).replace("}\n", &format!(",\"pubtime\":\"{time}\"}}\n"));
     let marked = index_of(&[("1.0.1", b"one", 0)]);
-    for (at, time) in ["unknown", "9999-99-99T00:00:00Z", "9998-02-31T00:00:00Z"].into_iter().enumerate() {
+    // The last one is a time, though a far one.
+    let times = [("unknown", 200), ("9999-99-99T00:00:00Z", 200), ("9998-02-31T00:00:00Z", 200), ("9998-02-28T00:00:00Z", 403)];
+    for (time, status) in times {
         world.registry.put(INDEX, format!("{}{marked}", odd(time)));
         let worker = world.worker(&[]);
         let got = String::from_utf8(worker.get(ASK_INDEX).body).unwrap();
         assert!(got.lines().last().unwrap().contains("\"yanked\":true"), "{got}");
-        // The last one is a time, but for its day.
-        assert_eq!(worker.get(&world.ask_file()).status, if at == 2 { 403 } else { 200 }, "{time}");
+        assert_eq!(worker.get(&world.ask_file()).status, status, "{time}");
     }
+}
+
+/// Without the note of how new its newest version is, nobody knows that there is nothing to mark.
+#[test]
+fn an_index_without_its_note_is_marked() {
+    let world = world("hold-no-note");
+    let text = index_of(&[("1.0.0", &world.file, -9), ("1.0.1", b"one", 0)]);
+    world.registry.put(INDEX, text.clone());
+    let worker = world.worker(&[]);
+    let first = worker.get(ASK_INDEX);
+    worker.r2.put(KEPT_INDEX, text);
+    let again = worker.get(ASK_INDEX);
+    assert!(again.header("x-cache") == "hit" && again.body == first.body, "{again:?}");
+    assert!(String::from_utf8(again.body).unwrap().contains("\"yanked\":true"));
 }
 
 /// `swc_core`'s has 17 MB.

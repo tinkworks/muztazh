@@ -51,6 +51,15 @@ impl R2 {
         assert!(self.state.0.lock().unwrap().objects.remove(key).is_some(), "there is no {key}");
     }
 
+    /// Keeps an object without one of the notes that were put with it.
+    pub(crate) fn forget(&self, key: &str, note: &str) {
+        let mut state = self.state.0.lock().unwrap();
+        let notes = state.objects.get_mut(key).and_then(|(_, notes)| notes.as_array_mut()).expect("an object with notes");
+        let before = notes.len();
+        notes.retain(|one| one["k"] != note);
+        assert_eq!(notes.len() + 1, before, "it has no {note}: {notes:?}");
+    }
+
     /// What is kept below a prefix.
     pub(crate) fn keys(&self, prefix: &str) -> Vec<String> {
         let mut keys: Vec<_> = self.state.0.lock().unwrap().objects.keys().filter(|key| key.starts_with(prefix)).cloned().collect();

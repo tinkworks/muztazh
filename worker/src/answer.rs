@@ -60,12 +60,12 @@ pub(crate) fn short(status: u16, content: &str, keep: &str, source: &str) -> Res
 }
 
 /// What was made of a file in R2.
-pub(crate) fn changed(content: &[u8], head: bool, etag: &str, keep: &str, source: &str) -> Result<Response, JsValue> {
+pub(crate) fn changed(content: &[u8], head: bool, etag: &str, kind: &str, keep: &str, source: &str) -> Result<Response, JsValue> {
     let (how, headers) = (ResponseInit::new(), Headers::new()?);
     headers.set("etag", etag)?;
     headers.set("cache-control", keep)?;
     headers.set(X_CACHE, source)?;
-    headers.set("content-type", "text/plain")?;
+    headers.set("content-type", kind)?;
     headers.set("content-length", &content.len().to_string())?;
     how.set_headers(&headers);
     let content = Uint8Array::from(content);

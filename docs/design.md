@@ -1,8 +1,8 @@
 # Design
 
 Status: **a Cloudflare Worker and nothing else, decided on 2026-12-29.** It serves crates and
-Maven's repositories. Nothing is deployed, and of what follows, the cost alarm, `muztazh setup` for all but Gradle and
-the hold on new versions of Maven's packages are not built.
+Maven's repositories. Nothing is deployed, and of what follows, the cost alarm and `muztazh setup` for all but Gradle
+are not built.
 
 ## The design
 
@@ -140,8 +140,8 @@ matter to a locked build which of the two a file came from.
 
 ### New versions are held for 3 days
 
-A version is let through 3 days after it was published, because most malicious releases are found within days. Built for
-crates. `HOLD_SECONDS` sets the time, and 0 turns it off.
+A version is let through 3 days after it was published, because most malicious releases are found within days.
+`HOLD_SECONDS` sets the time, and 0 turns it off. For crates:
 
 - **In the index a held version is marked as yanked.** So cargo doesn't pick it, and picks an older one. Each line of
   crates.io's index says when its version was published (`pubtime`). A line without it isn't held.
@@ -149,14 +149,45 @@ crates. `HOLD_SECONDS` sets the time, and 0 turns it off.
   file that already names it fails, and not as if there were no such version: hidden from the index, it would. The file
   isn't fetched either. One that is in R2 was let through once, and stays.
 - **A list lets versions through at once**: urgent fixes, and packages of our own. It is the object `let-through` in R2,
-  with a line `cargo NAME VERSION` for each. It is read again after a minute, and an index may be in the cache for 5.
-  Without the list nothing is let through early.
+  with a line for each, `cargo NAME VERSION` or `maven GROUP:ARTIFACT VERSION`. It is read again after a minute, and an
+  index may be in the cache for 5. Without the list nothing is let through early.
 - The index says when a file's version was published. Where it isn't in R2 yet, it is fetched before the file. A file
   that the index doesn't name isn't given out, even if its registry still has it: it may have been taken back.
 - It guards updates made through muztazh, and isn't a wall: a build that uses the public registries isn't held.
 
-To be built with the other formats: npm, PyPI and Go's proxy have a time for each version too. Maven's metadata has none,
-so the `Last-Modified` of a version's files has to do. Until then new versions of Maven's packages aren't held.
+Maven's lists of versions don't say when each was published, and the date of a file, its `Last-Modified`, isn't enough.
+On Central it is the day of the upload, and many projects, Apache's among them, vote on an uploaded version for days
+before they let it out (looked at on 2026-12-29: up to 9 days). So:
+
+- **A version is new if it wasn't in the copy of its list here**, when that was checked within the last 3 days. It was
+  published when the list says that it changed.
+- **A list that is seen for the first time**, or wasn't checked for 3 days, has only the dates of files, and those
+  only if it has changed in the last 3 days. Asked for are those of the last version of each line of releases (`7.0`,
+  `7.1`) and of the last of each kind in it (`RC`, `Beta`), and of the ones before while they are new. If none of them
+  says why the list changed, more of the same lines are asked for: 40 lines and 120 dates at most. If a list of
+  Central's changed over 6 hours after the newest upload that was found, that version was let out then, and with it
+  those uploaded up to 2 days earlier.
+- **A list is given out without the versions that are held**, and its checksums are of that. Where it names one of
+  them as the latest, it names the highest of the others.
+- **A file is refused** if it was uploaded in the last 3 days, by the date in the answer that would bring it. If it is
+  one of Central's from the last 30 days, its list is looked at too. A version that isn't in its list yet is held.
+
+What this misses:
+
+- On a first look, a version that waited before it was let out, if a newer one has been uploaded since; and one from
+  before a later version of its line and kind, if another says why the list changed. In the lists of 129 packages of
+  Central's, replayed for each upload since 2024 (looked at on 2026-12-29), that was 3 of 7,748 uploads, but 94 of 568
+  for Scala's library, whose list has its nightly builds. Such a version stays in the list, and its files are refused if
+  they were uploaded in the last 3 days.
+- A file that waited for over 30 days, one without a date, and new versions of a list beyond what R2 has room to note
+  (4,000 bytes, about 120 versions).
+
+And what it holds too long: a version that was gone from its list and is there again, for 3 days, as if it were new.
+
+Gradle doesn't show the text of a refusal, only the address and
+`403`; muztazh itself answers 403 for nothing else.
+
+To be built with the other formats: npm, PyPI and Go's proxy have a time for each version.
 
 ### Private and public names
 
@@ -227,12 +258,13 @@ in it would be shared.
   112 misses, and none from a second, empty Gradle home. Four jars of 55 MB, with the wait cut to 1 second, were
   passed on whole, and were in R2 about when the client had them. The same day, the hold: a project with 35
   dependencies that are released often had 633 packages resolved directly, and 631 through muztazh, with older
-  versions of those just released. The direct lock file was refused at the first new one.
+  versions of those just released. The direct lock file was refused at the first new one. A Gradle build that asked
+  for `latest.release` of a library published the day before got the version before it.
 
 ## Order
 
 1. Crates. Done.
 2. Maven: Central, Google and the Gradle plugin portal, with slow files sent while they arrive. Done.
-3. What the first deploy needs: the hold on new versions (done for crates), `muztazh setup`, metrics and the cost alarm.
+3. What the first deploy needs: the hold on new versions (done), `muztazh setup`, metrics and the cost alarm.
 4. Plain downloads from a list of hosts, for Bazel's archives and toolchains.
 5. Python, npm, Go.

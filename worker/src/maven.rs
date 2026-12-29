@@ -167,6 +167,30 @@ impl Asked {
         format!("maven/{}/{}", self.repo.name(), self.path)
     }
 
+    /// The package as `GROUP:ARTIFACT`, and its version if this is a file.
+    pub(crate) fn package(&self) -> Option<(String, &str)> {
+        let of = |path: &str| path.rsplit_once('/').map(|(group, artifact)| format!("{}:{artifact}", group.replace('/', ".")));
+        let (dir, _) = self.path.rsplit_once('/')?;
+        match self.kind {
+            Kind::Metadata | Kind::MetadataSum(_) => Some((of(dir)?, "")),
+            Kind::File | Kind::Sum(_) => dir.rsplit_once('/').and_then(|(dir, version)| Some((of(dir)?, version))),
+        }
+    }
+
+    /// The list that this file's version is in.
+    pub(crate) fn list(&self) -> Option<Asked> {
+        let dir = self.path.rsplitn(3, '/').nth(2)?;
+        Some(Asked { repo: self.repo, path: format!("{dir}/{METADATA}"), kind: Kind::Metadata })
+    }
+
+    /// The file that every version in this list has, or `None` if it can't be in a repository.
+    pub(crate) fn pom(&self, version: &str) -> Option<Asked> {
+        let (dir, _) = self.path.rsplit_once('/')?;
+        let artifact = dir.rsplit('/').next()?;
+        let path = format!("{dir}/{version}/{artifact}-{version}.pom");
+        (!version.contains('/') && kind(&path)? == Kind::File).then_some(Asked { repo: self.repo, path, kind: Kind::File })
+    }
+
     /// What this is the checksum of.
     pub(crate) fn of(&self) -> Asked {
         let (path, kind) = match self.kind {
@@ -194,11 +218,10 @@ impl Asked {
     }
 }
 
-/// Whether this is a list of versions, or why not: an error page must not become one. It doesn't say when each version was
-/// published.
-pub(crate) fn check(text: &[u8]) -> Result<Option<String>, String> {
-    let has = |part: &[u8]| text.windows(part.len()).any(|w| w == part);
-    if has(b"<metadata") && has(b"</metadata>") { Ok(None) } else { Err("not a list of versions".to_owned()) }
+/// A list of versions as text, or why it is none: an error page must not become one.
+pub(crate) fn check(text: &[u8]) -> Result<&str, String> {
+    let text = std::str::from_utf8(text).ok().filter(|text| text.contains("<metadata") && text.contains("</metadata>"));
+    text.ok_or_else(|| "not a list of versions".to_owned())
 }
 
 /// The SHA-256 in an address where the plugin portal keeps `path`, or `None` if it isn't one:
@@ -259,6 +282,19 @@ mod tests {
         assert_eq!(Asked::read(&asked.path()), Some(asked));
         for bad in ["/maven/", "/maven/central", "/maven/central/", "/maven/other/a/b/1/b.jar", "/central/a/b/1/b.jar", ""] {
             assert_eq!(Asked::read(bad), None, "{bad}");
+        }
+    }
+
+    #[test]
+    fn whose_file_it_is() {
+        let list = Asked::read("/maven/central/org/example/tiny/maven-metadata.xml").unwrap();
+        assert_eq!(list.package(), Some(("org.example:tiny".to_owned(), "")));
+        let pom = list.pom("1.0").unwrap();
+        assert_eq!(pom.path(), "/maven/central/org/example/tiny/1.0/tiny-1.0.pom");
+        assert_eq!(pom.package(), Some(("org.example:tiny".to_owned(), "1.0")));
+        assert_eq!(pom.list(), Some(list.clone()));
+        for bad in ["", "../1", "1/2", "a b", "1-SNAPSHOT"] {
+            assert_eq!(list.pom(bad), None, "{bad}");
         }
     }
 

@@ -13,12 +13,13 @@ use web_sys::{ReadableStream, ReadableStreamDefaultReader, Response, WritableStr
 
 use crate::asked::Asked;
 use crate::cargo;
-use crate::cloudflare::{DigestStream, Env, FixedLengthStream, within};
+use crate::cloudflare::{DigestStream, Env, FixedLengthStream, now, within};
 use crate::fail::{Fail, said};
-use crate::hold::Hold;
+use crate::hold::{self, Hold, seconds};
 use crate::maven::{self, Repo, Sum, plugin_file};
-use crate::packages::line_of;
+use crate::packages::{line_of, listed};
 use crate::upstream::{self, Got, Known, body, length};
+use crate::versions::STAGED;
 
 /// The largest file taken.
 const MAX_FILE: f64 = 2.0 * 1024.0 * 1024.0 * 1024.0;
@@ -59,7 +60,7 @@ pub(crate) async fn open<T, F: Future<Output = Result<T, Fail>>>(
             not_held(env, name, version, sha256).await?;
             let base = env.base("CARGO_FILES", "https://static.crates.io/crates")?;
             let url = format!("{base}/{name}/{name}-{}.crate", version.replace('+', "%2B"));
-            known(&url, sha256, coming, with).await.map(Opened::Here)
+            known(&url, sha256, coming, with, async |_| Ok(())).await.map(Opened::Here)
         }
         Asked::Maven(asked) if asked.kind == maven::Kind::File => in_repository(env, asked, coming, with).await,
         _ => Err(Fail::Missing),
@@ -84,17 +85,78 @@ async fn not_held(env: &Env, name: &str, version: &str, sha256: &str) -> Result<
     }
 }
 
+/// Refuses a file of Maven's that is too new. On Central it may have been uploaded long before it was let out, so there its
+/// version's list is asked too.
+async fn old_enough(env: &Env, hold: Option<&Hold>, asked: &maven::Asked, response: &Response) -> Result<(), Fail> {
+    let (Some(hold), Some(uploaded)) = (hold, hold::published(response)?) else { return Ok(()) };
+    let mut done = hold.check(asked, Some(&uploaded));
+    let may_be_staged = seconds(&uploaded).is_some_and(|at| now() / 1000.0 - at < STAGED);
+    if done.is_ok() && asked.repo == Repo::Central && may_be_staged && !hold.lets_through(asked) {
+        done = match listed(env, asked).await {
+            Ok(published) => hold.check(asked, published.as_deref()),
+            Err(fail) => Err(fail),
+        };
+    }
+    if done.is_err() {
+        drop_rest(response).await;
+    }
+    done
+}
+
+/// Has the rest of an answer not sent.
+async fn drop_rest(response: &Response) {
+    if let Some(body) = response.body() {
+        // It may be over already.
+        let _ = JsFuture::from(body.cancel()).await;
+    }
+}
+
+/// When a file was uploaded, or `None` if there is none, or its registry doesn't say.
+pub(crate) async fn uploaded_at(env: &Env, asked: &maven::Asked) -> Result<Option<String>, Fail> {
+    let nothing = Known::default();
+    let look = async |url: &str| {
+        // Once: whoever asks for a list's dates tries all of it again.
+        let got = upstream::once(url, &nothing, WAIT_SUM, |got| async move {
+            let response = match got {
+                Got::Moved(to) => return Ok(Err(to)),
+                got => got.file(url)?,
+            };
+            drop_rest(&response).await;
+            Ok(Ok(hold::published(&response)?))
+        });
+        match got.await {
+            Err(Fail::Missing) => Ok(Ok(None)),
+            got => got,
+        }
+    };
+    let to = match look(&asked.url(env)?).await? {
+        Ok(at) => return Ok(at),
+        Err(to) => to,
+    };
+    let files = plugin_files(env)?;
+    if asked.repo != Repo::Plugins || plugin_file(&files, &asked.path, &to).is_none() {
+        return Ok(None);
+    }
+    Ok(look(&to).await?.unwrap_or(None))
+}
+
+fn plugin_files(env: &Env) -> Result<String, Fail> {
+    env.base("MAVEN_PLUGIN_FILES", "https://plugins-artifacts.gradle.org")
+}
+
 /// A file whose SHA-256 is known before.
 async fn known<T, F: Future<Output = Result<T, Fail>>>(
     url: &str,
     sha256: &str,
     coming: impl Fn(),
     with: impl Fn(Begun) -> F,
+    check: impl AsyncFn(&Response) -> Result<(), Fail>,
 ) -> Result<T, Fail> {
-    let (coming, with) = (&coming, &with);
+    let (coming, with, check) = (&coming, &with, &check);
     upstream::get(url, &Known::default(), WAIT_FILE, |got| async move {
         let response = got.file(url)?;
         coming();
+        check(&response).await?;
         fits(url, &response)?;
         with(Begun { url: url.to_owned(), response, sum: Sum::Sha256, hex: sha256.to_owned() }).await
     })
@@ -108,6 +170,7 @@ async fn in_repository<T, F: Future<Output = Result<T, Fail>>>(
     with: impl Fn(Begun) -> F,
 ) -> Result<Opened<T>, Fail> {
     let url = &asked.url(env)?;
+    let hold = &Hold::now(env).await?;
     let got = {
         let (coming, with) = (&coming, &with);
         upstream::get(url, &Known::default(), WAIT_FILE, |got| async move {
@@ -116,6 +179,7 @@ async fn in_repository<T, F: Future<Output = Result<T, Fail>>>(
                 got => got.file(url)?,
             };
             coming();
+            old_enough(env, hold.as_ref(), asked, &response).await?;
             fits(url, &response)?;
             let (sum, hex) = published(url, &response).await?;
             with(Begun { url: url.clone(), response, sum, hex }).await.map(Ok)
@@ -127,9 +191,10 @@ async fn in_repository<T, F: Future<Output = Result<T, Fail>>>(
         Err(to) => to,
     };
     if asked.repo == Repo::Plugins {
-        let files = env.base("MAVEN_PLUGIN_FILES", "https://plugins-artifacts.gradle.org")?;
+        let files = plugin_files(env)?;
         if let Some(sha256) = plugin_file(&files, &asked.path, &to) {
-            let got = known(&to, sha256, coming, with).await.map_err(|fail| match fail {
+            let got = known(&to, sha256, coming, with, async |response| old_enough(env, hold.as_ref(), asked, response).await);
+            let got = got.await.map_err(|fail| match fail {
                 // The portal has just said that it is there.
                 Fail::Missing => Fail::Upstream(format!("{to}: not there, though the portal says so")),
                 fail => fail,
