@@ -43,8 +43,8 @@ A changed file keeps its owner and mode, but not an access list. A link to the f
 
 ### New versions wait 3 days
 
-A version of a crate or of a Maven package is let through 3 days after it was published. Until then cargo and Gradle don't
-pick it, and a build that names it fails with a 403 that says until when. cargo shows that text. Gradle shows only the
+A version of a crate or of a Maven package is let through 3 days after it was published. Until then cargo and Gradle
+don't pick it, and a build that names it fails with a 403 that says until when. cargo shows that text. Gradle shows only the
 address; ask for it with a token to see the text. To let a version through at once, put it on a list, a line for each:
 
 ```
