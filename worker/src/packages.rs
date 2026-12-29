@@ -1,5 +1,6 @@
 //! What is behind Cloudflare's cache: answers from R2, and has a Durable Object fetch what isn't there.
 
+use muztazh_tokens::sha256;
 use wasm_bindgen::JsValue;
 use wasm_bindgen_futures::JsFuture;
 use web_sys::{Request, Response, Url};
@@ -91,16 +92,49 @@ const GZIP: &str = "application/gzip";
 async fn crate_index(env: &Env, head: bool, name: &str, found: Current) -> Result<Response, Fail> {
     let Current { kept: found, seconds, source } = found;
     let hold = Hold::now(env).await?.filter(|hold| found.note(NEWEST).is_some_and(|newest| hold.is_new(&newest)));
+    let etag = found.etag().trim_end_matches('"').to_owned();
     let Some(hold) = hold else { return Ok(kept(&found, "text/plain", &for_now(&seconds), &source)?) };
-    // With its content, which a `HEAD` didn't ask for.
-    let gone = || Fail::Internal(format!("the index of {name} is gone from R2"));
-    let found = if head { env.files().get(&index_key(name)).await?.ok_or_else(gone)? } else { found };
-    let mut text = content(&found).await?;
+    let mut text = content(&with_content(env, head, &index_key(name), found).await?).await?;
     let marked = cargo::mark(&mut text, |name, version, published| hold.has("cargo", name, version, published));
     let count = marked.map_err(|why| Fail::Internal(format!("the index of {name} in R2: {why}")))?;
     // Another number of them is another file.
-    let etag = format!("{}-{count}\"", found.etag().trim_end_matches('"'));
-    Ok(changed(&text, head, &etag, &for_now(&seconds), &source)?)
+    Ok(changed(&text, head, &format!("{etag}-{count}\""), "text/plain", &for_now(&seconds), &source)?)
+}
+
+/// What a `HEAD` didn't ask for.
+async fn with_content(env: &Env, head: bool, key: &str, found: Kept) -> Result<Kept, Fail> {
+    if !head {
+        return Ok(found);
+    }
+    env.files().get(key).await?.ok_or_else(|| Fail::Internal(format!("{key} is gone from R2")))
+}
+
+/// The versions in a list that are held now, by what was noted when it was fetched.
+async fn held_in(env: &Env, list: &maven::Asked, found: &Kept) -> Result<Vec<String>, Fail> {
+    let (Some(new), Some((name, _)), Some(hold)) = (found.note(NEWEST), list.package(), Hold::now(env).await?) else {
+        return Ok(Vec::new());
+    };
+    let too_new = new.split(' ').filter_map(|one| one.split_once('=')).filter(|(version, at)| hold.has("maven", &name, version, Some(at)));
+    Ok(too_new.map(|(version, _)| version.to_owned()).collect())
+}
+
+/// A list of versions without those that are held.
+async fn less(found: &Kept, held: &[String]) -> Result<String, Fail> {
+    let text = content(found).await?;
+    let text = maven::check(&text).map_err(|why| Fail::Internal(format!("in R2: {why}")))?;
+    Ok(maven::without(text, |version| held.iter().any(|held| held == version)))
+}
+
+async fn maven_list(env: &Env, head: bool, list: &maven::Asked, kind: &str, found: Current) -> Result<Response, Fail> {
+    let Current { kept: found, seconds, source } = found;
+    let too_new = held_in(env, list, &found).await?;
+    if too_new.is_empty() {
+        return Ok(kept(&found, kind, &for_now(&seconds), &source)?);
+    }
+    // Without others it is another file.
+    let etag = format!("{}-{}\"", found.etag().trim_end_matches('"'), &sha256(&too_new.join(" "))[..16]);
+    let text = less(&with_content(env, head, &list.key(), found).await?, &too_new).await?;
+    Ok(changed(text.as_bytes(), head, &etag, kind, &for_now(&seconds), &source)?)
 }
 
 async fn in_repositories(env: &Env, head: bool, mut asked: maven::Asked) -> Result<Response, Fail> {
@@ -132,7 +166,11 @@ async fn in_one(env: &Env, head: bool, maven: &maven::Asked) -> Result<Found<Res
     let (asked, kind) = (&Asked::Maven(maven.clone()), maven::content_type(&maven.path));
     match maven.kind {
         Kind::File => file(env, head, asked, &maven.key(), kind, FOR_EVER).await,
-        Kind::Metadata => index(env, head, asked, &maven.key(), kind).await,
+        Kind::Metadata => Ok(match current(env, head, asked, &maven.key()).await? {
+            Found::Here(found) => Found::Here(maven_list(env, head, maven, kind, found).await?),
+            Found::Missing(seconds, source) => Found::Missing(seconds, source),
+            Found::In(repo, seconds, source) => Found::In(repo, seconds, source),
+        }),
         Kind::Sum(sum) => {
             // Of the file here, so that the two fit. Without it, the checksum its repository has is passed on.
             match sum_here(env, maven.of(), sum).await? {
@@ -144,7 +182,15 @@ async fn in_one(env: &Env, head: bool, maven: &maven::Asked) -> Result<Found<Res
             let of = maven.of();
             Ok(match current(env, false, &Asked::Maven(of.clone()), &of.key()).await? {
                 Found::Here(Current { kept, seconds, source }) => {
-                    let hex = hash(&kept, sum).await?;
+                    // Of the list as it is given out.
+                    let too_new = held_in(env, &of, &kept).await?;
+                    let hex = if too_new.is_empty() {
+                        hash(&kept, sum).await?
+                    } else {
+                        let text = Response::new_with_opt_str(Some(&less(&kept, &too_new).await?))?;
+                        let gone = || Fail::Internal("a text without content".to_owned());
+                        hash_of(sum.algorithm(), &text.body().ok_or_else(gone)?).await?
+                    };
                     Found::Here(short(200, &hex, &for_now(&seconds), &source)?)
                 }
                 Found::Missing(seconds, source) => Found::Missing(seconds, source),

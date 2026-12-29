@@ -6,10 +6,11 @@ use std::rc::Rc;
 
 use js_sys::Date;
 use muztazh_tokens::words;
-use web_sys::console;
+use web_sys::{Response, console};
 
 use crate::cloudflare::{Env, now, within};
 use crate::fail::{Fail, said};
+use crate::maven;
 
 /// Where R2 has the list. No path that a client asks for is under this name.
 const LIST: &str = "let-through";
@@ -19,7 +20,7 @@ const WAIT: u32 = 3_000;
 /// Seconds a version is held.
 const HOLD: f64 = 3.0 * 24.0 * 3600.0;
 
-/// Lines `FORMAT NAME VERSION`, as `cargo serde 1.0.230`. A name may end with `*`, and a version may be `*`.
+/// Lines `FORMAT NAME VERSION`, as `cargo serde 1.0.230` and `maven org.slf4j:slf4j-api 2.1.0`. A name may end with `*`, and a version may be `*`.
 #[derive(Default)]
 struct Through(Vec<[String; 3]>);
 
@@ -31,7 +32,9 @@ impl Through {
             match words(line)[..] {
                 [] => {}
                 // `*` alone would be every package there is.
-                [format, name, version] if format == "cargo" && name != "*" => all.push([format, name, version].map(str::to_owned)),
+                [format, name, version] if matches!(format, "cargo" | "maven") && name != "*" => {
+                    all.push([format, name, version].map(str::to_owned));
+                }
                 _ => bad.push(at + 1),
             }
         }
@@ -78,6 +81,14 @@ impl Hold {
         published.is_some_and(|published| self.is_new(published)) && !self.through.has(format, name, version)
     }
 
+    /// Refuses a version of Maven's that was published then.
+    pub(crate) fn check(&self, asked: &maven::Asked, published: Option<&str>) -> Result<(), Fail> {
+        match (asked.package(), published) {
+            (Some((name, version)), Some(at)) if self.has("maven", &name, version, published) => Err(self.refusal(&name, version, at)),
+            _ => Ok(()),
+        }
+    }
+
     pub(crate) fn refusal(&self, name: &str, version: &str, published: &str) -> Fail {
         let until = time(Date::parse(published) + self.milliseconds);
         Fail::Held(format!(
@@ -90,6 +101,12 @@ impl Hold {
 fn is_after(published: &str, after: &str) -> bool {
     let seconds = |time: &str| time.get(..19).filter(|_| time.ends_with('Z') && time.as_bytes()[10] == b'T').map(str::to_owned);
     seconds(published).is_some_and(|published| Some(published) > seconds(after))
+}
+
+/// When a file was published, by its registry's `Last-Modified`.
+pub(crate) fn published(response: &Response) -> Result<Option<String>, Fail> {
+    let at = response.headers().get("last-modified")?.map(|at| Date::parse(&at));
+    Ok(at.filter(|at| at.is_finite()).map(time))
 }
 
 fn time(milliseconds: f64) -> String {
@@ -113,7 +130,7 @@ async fn through(env: &Env) -> Rc<Through> {
         Ok(Some(Ok(text))) => {
             let (through, bad) = Through::read(&text);
             if !bad.is_empty() {
-                console::error_1(&format!("{LIST}: not `cargo NAME VERSION`: lines {bad:?}").into());
+                console::error_1(&format!("{LIST}: not `FORMAT NAME VERSION`: lines {bad:?}").into());
             }
             let through = Rc::new(through);
             THROUGH.set(Some((Rc::clone(&through), at)));
@@ -134,8 +151,10 @@ mod tests {
 
     #[test]
     fn a_list_lets_through_what_it_names_and_nothing_else() {
-        let (list, bad) = Through::read("# ours\ncargo our-* *\n\ncargo serde 1.0.2 # urgent\ncargo x\ncargo * *\nnpm a 1\n");
+        let (list, bad) =
+            Through::read("# ours\ncargo our-* *\n\ncargo serde 1.0.2 # urgent\ncargo x\ncargo * *\nnpm a 1\nmaven org.ours:* *\n");
         assert_eq!(bad, [5, 6, 7]);
+        assert!(list.has("maven", "org.ours:x", "1") && !list.has("maven", "org.ours.not:x", "1"));
         for (name, version) in [("our-crate", "9.0.0"), ("our-", "1.0.0"), ("serde", "1.0.2")] {
             assert!(list.has("cargo", name, version), "{name}");
         }

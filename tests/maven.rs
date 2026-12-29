@@ -9,6 +9,7 @@ use std::path::PathBuf;
 use std::process::{Command, Output};
 use std::time::{Duration, Instant};
 
+use muztazh_tokens::date;
 use sha1::Sha1;
 use sha2::{Digest as _, Sha256};
 use support::worker::Worker;
@@ -25,6 +26,27 @@ const JAR_TEXT: &str = "no real jar, and Gradle doesn't look";
 
 fn sha1(bytes: &str) -> String {
     format!("{:x}", Sha1::digest(bytes))
+}
+
+/// A day counted from today, as `Last-Modified` has it.
+fn day_of(day: i64) -> String {
+    let today = date::of(std::time::SystemTime::UNIX_EPOCH.elapsed().unwrap().as_secs());
+    let number = today.checked_add_signed(day).unwrap();
+    let text = date::write(number);
+    let (month, week) = ("JanFebMarAprMayJunJulAugSepOctNovDec", "ThuFriSatSunMonTueWed");
+    let part = |names: &'static str, at: usize| &names[at * 3..at * 3 + 3];
+    let month = part(month, text[5..7].parse::<usize>().unwrap() - 1);
+    format!("{}, {} {month} {} 00:00:00 GMT", part(week, usize::try_from(number % 7).unwrap()), &text[8..10], &text[..4])
+}
+
+/// As a real list has it: with the latest version, and when the list was changed.
+fn dated_list(versions: &[&str], day: i64) -> String {
+    let today = date::of(std::time::SystemTime::UNIX_EPOCH.elapsed().unwrap().as_secs());
+    let updated = date::write(today.checked_add_signed(day).unwrap()).replace('-', "");
+    let last = versions.last().unwrap();
+    list(versions)
+        .replace("<versioning>", &format!("<versioning><latest>{last}</latest><release>{last}</release>"))
+        .replace("</versioning>", &format!("<lastUpdated>{updated}000000</lastUpdated></versioning>"))
 }
 
 fn list(versions: &[&str]) -> String {
@@ -108,8 +130,24 @@ impl World {
         }
     }
 
+    /// Puts a version of the package into Central that was published so many days from today.
+    fn publish(&self, version: &str, day: i64) {
+        let pom = format!(
+            "<project><modelVersion>4.0.0</modelVersion><groupId>org.example</groupId><artifactId>tiny</artifactId>\
+             <version>{version}</version></project>"
+        );
+        for (kind, text) in [("pom", &pom), ("jar", &format!("the jar of {version}"))] {
+            let headers = format!("x-checksum-sha1: {}\r\nlast-modified: {}\r\n", sha1(text), day_of(day));
+            self.central.put_with(&format!("/org/example/tiny/{version}/tiny-{version}.{kind}"), text.as_str(), &headers);
+        }
+    }
+
     /// Runs Gradle as on a new machine where only `muztazh setup gradle` was run.
     fn gradle(&self, name: &str, worker: &Worker) -> (Output, PathBuf) {
+        self.gradle_with(name, worker, "1.+")
+    }
+
+    fn gradle_with(&self, name: &str, worker: &Worker, version: &str) -> (Output, PathBuf) {
         let (home, app) = (self.dir.join(name).join("home"), self.dir.join(name).join("app"));
         std::fs::create_dir_all(&app).unwrap();
         passed(&Command::new(env!("CARGO_BIN_EXE_muztazh")).args(["setup", "gradle", "--home"]).arg(&home).output().unwrap());
@@ -120,8 +158,9 @@ impl World {
             "plugins { id 'org.example.hello' version '1.0' apply false }\n\
              repositories { google(); mavenCentral() }\n\
              configurations { tiny }\n\
-             dependencies { tiny 'org.example:tiny:1.+' }\n\
-             tasks.register('get', Copy) { from configurations.tiny; into 'got' }\n",
+             dependencies { tiny 'org.example:tiny:VERSION' }\n\
+             tasks.register('get', Copy) { from configurations.tiny; into 'got' }\n"
+                .replace("VERSION", version),
         )
         .unwrap();
         let mut command = Command::new(std::env::var_os("GRADLE").unwrap_or_else(|| "gradle".into()));
@@ -535,4 +574,119 @@ fn a_registry_that_never_begins_its_answer_is_given_up() {
         assert!(start.elapsed() < Duration::from_millis(29_500), "Gradle gives up after 30 s: {:?}", start.elapsed());
     }
     world.central.hold(false);
+}
+
+#[test]
+fn gradle_doesnt_pick_a_version_of_yesterday_and_is_told_why_it_cant_have_it() {
+    let world = world("maven-hold");
+    world.publish("1.0", -9);
+    world.publish("1.1", -1);
+    let all = dated_list(&["1.0", "1.1"], -1);
+    world.central.put(&format!("/{LIST}"), all.clone());
+    let open = world.worker(&[("HOLD_SECONDS", "0")]);
+    assert_eq!(get(&open, "central", LIST).body, all.as_bytes());
+    assert_eq!(world.central.asked("/org/example/tiny/1.1/tiny-1.1.pom"), 0);
+    drop(open);
+
+    let worker = world.worker(&[]);
+    let (out, _) = world.gradle("held", &worker);
+    passed(&out);
+    let jar = |name: &str, version: &str| std::fs::read_to_string(world.dir.join(name).join(format!("app/got/tiny-{version}.jar")));
+    assert_eq!(jar("held", "1.0").unwrap(), "the jar of 1.0");
+    let (out, _) = world.gradle_with("named", &worker, "1.1");
+    let said = String::from_utf8_lossy(&out.stderr);
+    assert!(!out.status.success() && said.contains("status code 403"), "{said}");
+    for file in ["pom", "jar"] {
+        let answer = get(&worker, "central", &format!("org/example/tiny/1.1/tiny-1.1.{file}"));
+        assert_eq!((answer.status, answer.header("cache-control")), (403, "no-store"));
+        let text = String::from_utf8(answer.body).unwrap();
+        assert!(text.starts_with("org.example:tiny 1.1 was published at") && text.contains("lets this one through at"), "{text}");
+    }
+    assert!(worker.r2.keys("maven/").iter().all(|key| !key.contains("/1.1/")), "{:?}", worker.r2.keys("maven/"));
+
+    // The list says nothing of it, and its checksums and headers are those of what is given out.
+    let got = get(&worker, "central", LIST);
+    let text = String::from_utf8(got.body.clone()).unwrap();
+    assert!(!text.contains("1.1") && text.contains("<latest>1.0</latest><release>1.0</release>"), "{text}");
+    assert_eq!(get(&worker, "central", &format!("{LIST}.sha1")).body, sha1(&text).as_bytes());
+    let head = worker.ask("HEAD", &format!("/maven/central/{LIST}"), &[]);
+    let of = |answer: &Answer| ["etag", "content-length", "content-type"].map(|name| answer.header(name).to_owned());
+    assert_eq!(of(&head), of(&got));
+    assert_eq!(of(&got)[1..], [text.len().to_string(), "application/xml".to_owned()]);
+}
+
+#[test]
+fn a_version_of_mavens_on_the_list_is_let_through_at_once() {
+    let world = world("maven-let-through");
+    world.publish("1.1", 0);
+    world.central.put(&format!("/{LIST}"), dated_list(&["1.0", "1.1"], 0));
+    let worker = world.worker(&[]);
+    worker.r2.put("let-through", "maven org.example:* 1.1\n");
+    let (out, _) = world.gradle("app", &worker);
+    passed(&out);
+    assert_eq!(std::fs::read_to_string(world.dir.join("app/app/got/tiny-1.1.jar")).unwrap(), "the jar of 1.1");
+}
+
+/// A list is in the order of its versions, so a new one can be anywhere.
+#[test]
+fn new_versions_of_every_line_are_held_and_few_dates_are_asked_for() {
+    let world = world("maven-lines");
+    let days = [("1.8", -90), ("1.9", -80), ("2.0.1", -70), ("2.0.2", -2), ("2.0.3", -1), ("2.1.0", -60), ("2.1.1", 0), ("3.0", -50)];
+    for (version, day) in days {
+        world.publish(version, day);
+    }
+    let versions = days.map(|(version, _)| version);
+    world.central.put(&format!("/{LIST}"), dated_list(&versions, 0));
+    let worker = world.worker(&[("INDEX_SECONDS", "0")]);
+    let left = |answer: &Answer| {
+        let text = String::from_utf8(answer.body.clone()).unwrap();
+        versions.into_iter().filter(|version| text.contains(&format!("<version>{version}</version>"))).collect::<Vec<_>>()
+    };
+    assert_eq!(left(&get(&worker, "central", LIST)), ["1.8", "1.9", "2.0.1", "2.1.0", "3.0"]);
+    let asked = world.central.asked_at_all();
+    // A list that is the same is no reason to ask for the dates again.
+    let again = get(&worker, "central", LIST);
+    assert_eq!((again.header("x-cache"), left(&again).len()), ("checked", 5));
+    assert_eq!(world.central.asked_at_all(), asked + 1);
+    // Nor is one that hasn't changed for longer than versions are held.
+    world.central.put(&format!("/{LIST}"), dated_list(&versions[..7], -5));
+    assert_eq!(get(&worker, "central", LIST).header("x-cache"), "miss");
+    assert_eq!(world.central.asked_at_all(), asked + 2);
+}
+
+/// Without a date a version of today would be in the list as if it were old, and stay there.
+#[test]
+fn a_list_isnt_kept_while_its_dates_cant_be_had() {
+    let world = world("maven-no-dates");
+    let worker = world.worker(&[("INDEX_SECONDS", "0")]);
+    let first = get(&worker, "central", LIST);
+    assert_eq!((first.status, first.header("x-cache")), (200, "miss"));
+    let pom = "/org/example/tiny/1.2/tiny-1.2.pom";
+    world.central.put_with(pom, "", "location: http://127.0.0.1:1/\r\n");
+    let newer = dated_list(&["1.0", "1.2"], 0);
+    world.central.put(&format!("/{LIST}"), newer.clone());
+    // Sent on to nowhere that is asked, or not there at all: then nobody can have it, or its file is refused.
+    assert_eq!(get(&worker, "central", LIST).body, newer.as_bytes());
+    world.central.put_with(pom, "x", "content-length: no\r\n");
+    let newest = dated_list(&["1.0", "1.1", "1.2"], 0);
+    world.central.put(&format!("/{LIST}"), newest);
+    let stale = get(&worker, "central", LIST);
+    assert_eq!((stale.header("x-cache"), &stale.body[..]), ("stale", newer.as_bytes()));
+}
+
+/// The portal sends on for a plugin's own files, and where it does they have their date.
+#[test]
+fn a_plugin_of_today_is_held() {
+    let world = world("maven-hold-plugin");
+    let (jar, date) = ("a new plugin", day_of(0));
+    let path = format!("/org.example.hello/hello/1.0/{:x}/hello-1.0.jar", Sha256::digest(jar));
+    world.plugins.put_with(&format!("/{PLUGIN}/hello-1.0.jar"), "", &format!("location: {}{path}\r\n", world.plugin_files.url));
+    world.plugin_files.put_with(&path, jar, &format!("last-modified: {date}\r\n"));
+    let worker = world.worker(&[]);
+    assert_eq!(get(&worker, "gradle-plugins", &format!("{PLUGIN}/hello-1.0.jar")).status, 403);
+    // So is one that the portal sends on to Central for.
+    world.publish("1.1", 0);
+    let path = "org/example/tiny/1.1/tiny-1.1.jar";
+    world.send_on(path, &format!("{}/{path}", world.central.url));
+    assert_eq!(get(&worker, "gradle-plugins", path).status, 403);
 }

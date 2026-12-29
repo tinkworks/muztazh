@@ -5,7 +5,7 @@
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
-use futures_util::future::{FutureExt as _, LocalBoxFuture, Shared};
+use futures_util::future::{FutureExt as _, LocalBoxFuture, Shared, join_all};
 use js_sys::{Object, Promise, Reflect, Uint8Array};
 use wasm_bindgen::prelude::*;
 use wasm_bindgen_futures::future_to_promise;
@@ -16,7 +16,8 @@ use crate::asked::{Asked, Is};
 use crate::cargo::{self, index_path};
 use crate::cloudflare::{Bucket, Env, Kept, State, now, object, within};
 use crate::fail::{Fail, said};
-use crate::file::{Begun, MAX_SUM, Opened, in_header, open};
+use crate::file::{Begun, MAX_SUM, Opened, in_header, open, published_at};
+use crate::hold::Hold;
 use crate::maven::{self, Kind};
 use crate::upstream::{self, Got, Known, body, length};
 
@@ -38,7 +39,12 @@ const REST: f64 = 30_000.0;
 /// How many seconds old "no such file" and "sent on" may get while upstream is down: the file may have been published
 /// since.
 const DAY: f64 = 24.0 * 3600.0;
-/// Under this name R2 has beside an index when its newest version was published.
+/// How many lines of releases in a list of versions are looked at, from its end, and about how many versions in all. One
+/// that is new and isn't seen stays in the list, and its files are held.
+const MAX_LINES: usize = 40;
+const MAX_ASKED: usize = 80;
+/// Under this name R2 has beside an index when its newest version was published, and beside a list of Maven's the versions
+/// that were new then.
 pub(crate) const NEWEST: &str = "newest";
 /// Under this name an object keeps its note.
 const NOTE: &str = "note";
@@ -239,7 +245,7 @@ impl Inner {
             Asked::Cargo(cargo::Asked::Index(name)) => {
                 let url = format!("{}/{}", self.env.base("CARGO_INDEX", "https://index.crates.io")?, index_path(name));
                 // A crate that isn't there is no answer worth a note: cargo asks for those that others name.
-                match self.index(&url, &index_key(name), MAX_INDEX, |text| cargo::check(text, name)).await? {
+                match self.index(&url, &index_key(name), MAX_INDEX, async |text| wrong(&url, cargo::check(text, name))).await? {
                     Ok(source) => Ok((Is::Here, source)),
                     Err(to) => Err(upstream::sent_on(&url, &to)),
                 }
@@ -258,10 +264,14 @@ impl Inner {
         let key = &maven.key();
         let got = match maven.kind {
             Kind::File => return self.file(asked, key, coming).await,
-            Kind::Metadata => self.index(&maven.url(&self.env)?, key, MAX_INDEX, maven::check).await?,
+            Kind::Metadata => {
+                let url = &maven.url(&self.env)?;
+                self.index(url, key, MAX_INDEX, async |text| self.new_ones(maven, wrong(url, maven::check(text))?).await).await?
+            }
             Kind::Sum(sum) => {
-                let check = |text: &[u8]| sum.read(text).map(|_| None).ok_or_else(|| "not a checksum".to_owned());
-                self.index(&maven.url(&self.env)?, key, MAX_SUM, check).await?
+                let url = &maven.url(&self.env)?;
+                let check = async |text: &[u8]| wrong(url, sum.read(text).map(|_| None).ok_or_else(|| "not a checksum".to_owned()));
+                self.index(url, key, MAX_SUM, check).await?
             }
             // Worked out from the list here.
             Kind::MetadataSum(_) => return Err(Fail::Missing),
@@ -272,13 +282,44 @@ impl Inner {
         }
     }
 
-    /// Fetches what changes, if it isn't the copy here. `check` says when the newest of what it lists was published. Returns where upstream sends on to instead, if it does.
+    /// The versions in a list that are so new that they may be held, each with when it was published: `1.1=2026-12-28T10:00:00Z`.
+    /// Asked for only when the list has changed since: it doesn't have these times itself.
+    async fn new_ones(&self, list: &maven::Asked, text: &str) -> Result<Option<String>, Fail> {
+        let Some(hold) = Hold::now(&self.env).await? else { return Ok(None) };
+        if maven::updated(text).is_some_and(|at| !hold.is_new(&at)) {
+            return Ok(None);
+        }
+        let versions = maven::versions(text);
+        // One that is new may follow another that is.
+        let (mut look, mut new, mut asked) = (maven::ends(&versions), Vec::new(), 0);
+        look.reverse();
+        look.truncate(MAX_LINES);
+        while !look.is_empty() && asked < MAX_ASKED {
+            asked += look.len();
+            let dates = join_all(look.iter().map(async |at| match list.pom(versions[*at]) {
+                Some(pom) => published_at(&self.env, &pom).await,
+                None => Ok(None),
+            }));
+            let mut next = Vec::new();
+            for (at, date) in look.iter().zip(dates.await) {
+                if let Some(date) = date?.filter(|date| hold.is_new(date)) {
+                    new.push(format!("{}={date}", versions[*at]));
+                    next.extend(at.checked_sub(1));
+                }
+            }
+            look = next;
+        }
+        Ok((!new.is_empty()).then(|| new.join(" ")))
+    }
+
+    /// Fetches what changes, if it isn't the copy here. `check` returns what is noted as `NEWEST` beside it. Returns where
+    /// upstream sends on to instead, if it does.
     async fn index(
         &self,
         url: &str,
         key: &str,
         max: u32,
-        check: impl Fn(&[u8]) -> Result<Option<String>, String>,
+        check: impl AsyncFn(&[u8]) -> Result<Option<String>, Fail>,
     ) -> Result<Result<Source, String>, Fail> {
         let (files, check) = (&self.env.files(), &check);
         let known = there(files, key)
@@ -291,7 +332,7 @@ impl Inner {
                 Got::File(response) => response,
             };
             let bytes = body(url, &response, max).await?;
-            let newest = check(&bytes).map_err(|why| Fail::Upstream(format!("{url}: {why}")))?;
+            let newest = check(&bytes).await?;
             let notes = Object::new();
             if let Some(newest) = newest {
                 Reflect::set(&notes, &NEWEST.into(), &newest.into())?;
@@ -334,6 +375,11 @@ impl Inner {
             Opened::Moved(repo) => (Is::In(repo), Source::Miss),
         })
     }
+}
+
+/// What upstream sent isn't what was asked for.
+fn wrong<T>(url: &str, got: Result<T, String>) -> Result<T, Fail> {
+    got.map_err(|why| Fail::Upstream(format!("{url}: {why}")))
 }
 
 /// Not told apart: cut off, another file, or R2's own trouble.

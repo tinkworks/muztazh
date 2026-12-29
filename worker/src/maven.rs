@@ -167,6 +167,24 @@ impl Asked {
         format!("maven/{}/{}", self.repo.name(), self.path)
     }
 
+    /// The package as `GROUP:ARTIFACT`, and its version if this is a file.
+    pub(crate) fn package(&self) -> Option<(String, &str)> {
+        let of = |path: &str| path.rsplit_once('/').map(|(group, artifact)| format!("{}:{artifact}", group.replace('/', ".")));
+        let (dir, _) = self.path.rsplit_once('/')?;
+        match self.kind {
+            Kind::Metadata | Kind::MetadataSum(_) => Some((of(dir)?, "")),
+            Kind::File | Kind::Sum(_) => dir.rsplit_once('/').and_then(|(dir, version)| Some((of(dir)?, version))),
+        }
+    }
+
+    /// The file that every version in this list has, or `None` if it can't be in a repository.
+    pub(crate) fn pom(&self, version: &str) -> Option<Asked> {
+        let (dir, _) = self.path.rsplit_once('/')?;
+        let artifact = dir.rsplit('/').next()?;
+        let path = format!("{dir}/{version}/{artifact}-{version}.pom");
+        (!version.contains('/') && kind(&path)? == Kind::File).then_some(Asked { repo: self.repo, path, kind: Kind::File })
+    }
+
     /// What this is the checksum of.
     pub(crate) fn of(&self) -> Asked {
         let (path, kind) = match self.kind {
@@ -194,11 +212,72 @@ impl Asked {
     }
 }
 
-/// Whether this is a list of versions, or why not: an error page must not become one. It doesn't say when each version was
-/// published.
-pub(crate) fn check(text: &[u8]) -> Result<Option<String>, String> {
-    let has = |part: &[u8]| text.windows(part.len()).any(|w| w == part);
-    if has(b"<metadata") && has(b"</metadata>") { Ok(None) } else { Err("not a list of versions".to_owned()) }
+/// A list of versions as text, or why it is none: an error page must not become one.
+pub(crate) fn check(text: &[u8]) -> Result<&str, String> {
+    let text = std::str::from_utf8(text).ok().filter(|text| text.contains("<metadata") && text.contains("</metadata>"));
+    text.ok_or_else(|| "not a list of versions".to_owned())
+}
+
+/// What is between `<NAME>` and `</NAME>`, and where that is.
+fn between<'a>(text: &'a str, name: &str) -> Option<(std::ops::Range<usize>, &'a str)> {
+    let (open, close) = (format!("<{name}>"), format!("</{name}>"));
+    let start = text.find(&open)? + open.len();
+    let end = start + text[start..].find(&close)?;
+    Some((start..end, &text[start..end]))
+}
+
+/// The versions in a list.
+pub(crate) fn versions(text: &str) -> Vec<&str> {
+    let mut rest = between(text, "versions").map_or("", |(_, versions)| versions);
+    let mut all = Vec::new();
+    while let Some((at, version)) = between(rest, "version") {
+        all.push(version.trim());
+        rest = &rest[at.end..];
+    }
+    all
+}
+
+/// When a list says that it last changed, as `2026-12-08T17:04:58Z`. It has no time for each version.
+pub(crate) fn updated(text: &str) -> Option<String> {
+    let at = between(text, "lastUpdated")?.1.trim();
+    let part = |from: usize, to: usize| &at[from..to];
+    (at.len() == 14 && at.bytes().all(|b| b.is_ascii_digit()))
+        .then(|| format!("{}-{}-{}T{}:{}:{}Z", part(0, 4), part(4, 6), part(6, 8), part(8, 10), part(10, 12), part(12, 14)))
+}
+
+/// Which versions may be new: the last of each line of releases, as `7.0` and `7.1`. Lists are in the order of the versions
+/// or of their release, and in both a new one ends its line.
+pub(crate) fn ends(versions: &[&str]) -> Vec<usize> {
+    let line = |version: &str| {
+        let mut parts = version.split(|c: char| !c.is_ascii_digit());
+        (parts.next().map(str::to_owned), parts.next().map(str::to_owned))
+    };
+    (0..versions.len()).filter(|at| versions.get(at + 1).is_none_or(|next| line(next) != line(versions[*at]))).collect()
+}
+
+/// A list without the versions that are held. Where it names the latest one, that is the last of the others.
+pub(crate) fn without(text: &str, is_held: impl Fn(&str) -> bool) -> String {
+    let Some((at, _)) = between(text, "versions") else { return text.to_owned() };
+    let (mut out, mut rest) = (text[..at.start].to_owned(), &text[at.clone()]);
+    while let Some((version, name)) = between(rest, "version") {
+        let end = version.end + "</version>".len();
+        if !is_held(name.trim()) {
+            out.push_str(&rest[..end]);
+        }
+        rest = &rest[end..];
+    }
+    out.push_str(rest);
+    out.push_str(&text[at.end..]);
+    let last = versions(&out).last().map(|last| (*last).to_owned());
+    for name in ["latest", "release"] {
+        if let Some((at, _)) = between(&out, name).filter(|(_, version)| is_held(version.trim())) {
+            match &last {
+                Some(last) => out.replace_range(at, last),
+                None => out.replace_range(at.start - name.len() - 2..at.end + name.len() + 3, ""),
+            }
+        }
+    }
+    out
 }
 
 /// The SHA-256 in an address where the plugin portal keeps `path`, or `None` if it isn't one:
@@ -259,6 +338,45 @@ mod tests {
         assert_eq!(Asked::read(&asked.path()), Some(asked));
         for bad in ["/maven/", "/maven/central", "/maven/central/", "/maven/other/a/b/1/b.jar", "/central/a/b/1/b.jar", ""] {
             assert_eq!(Asked::read(bad), None, "{bad}");
+        }
+    }
+
+    #[test]
+    fn what_a_list_says() {
+        let text = "<metadata>\n<version>9</version><versioning><latest>7.1.1</latest><release>7.1.1</release><versions>\n  \
+                    <version>7.0.0-M1</version>\n  <version>7.0.0</version>\n  <version>7.0.12</version>\n  \
+                    <version>7.1.0</version>\n  <version>7.1.1</version>\n</versions><lastUpdated>20261208170458</lastUpdated>\
+                    </versioning></metadata>";
+        let all = versions(text);
+        assert_eq!(all, ["7.0.0-M1", "7.0.0", "7.0.12", "7.1.0", "7.1.1"]);
+        assert_eq!(ends(&all), [2, 4]);
+        assert_eq!(ends(&["1.9", "2.0", "1.10", "1.10-b", "x"]), [0, 1, 3, 4]);
+        assert_eq!(updated(text).as_deref(), Some("2026-12-08T17:04:58Z"));
+        for bad in ["", "<lastUpdated>2026</lastUpdated>", "<lastUpdated>2026120817045é</lastUpdated>"] {
+            assert_eq!(updated(bad), None, "{bad}");
+        }
+        assert_eq!(without(text, |_| false), text);
+        let less = without(text, |version| version == "7.1.1" || version == "7.0.12");
+        assert_eq!(versions(&less), ["7.0.0-M1", "7.0.0", "7.1.0"]);
+        assert!(
+            less.contains("<latest>7.1.0</latest><release>7.1.0</release>")
+                && less.ends_with("</versions><lastUpdated>20261208170458</lastUpdated></versioning></metadata>"),
+            "{less}"
+        );
+        let nothing = without(text, |_| true);
+        assert!(versions(&nothing).is_empty() && nothing.contains("<versioning><versions>"), "{nothing}");
+        assert_eq!((versions("<metadata/>"), without("<metadata/>", |_| true)), (vec![], "<metadata/>".to_owned()));
+    }
+
+    #[test]
+    fn whose_file_it_is() {
+        let list = Asked::read("/maven/central/org/example/tiny/maven-metadata.xml").unwrap();
+        assert_eq!(list.package(), Some(("org.example:tiny".to_owned(), "")));
+        let pom = list.pom("1.0").unwrap();
+        assert_eq!(pom.path(), "/maven/central/org/example/tiny/1.0/tiny-1.0.pom");
+        assert_eq!(pom.package(), Some(("org.example:tiny".to_owned(), "1.0")));
+        for bad in ["", "../1", "1/2", "a b", "1-SNAPSHOT"] {
+            assert_eq!(list.pom(bad), None, "{bad}");
         }
     }
 
