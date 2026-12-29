@@ -15,7 +15,9 @@ use crate::asked::Asked;
 use crate::cargo;
 use crate::cloudflare::{DigestStream, Env, FixedLengthStream, within};
 use crate::fail::{Fail, said};
+use crate::hold::Hold;
 use crate::maven::{self, Repo, Sum, plugin_file};
+use crate::packages::line_of;
 use crate::upstream::{self, Got, Known, body, length};
 
 /// The largest file taken.
@@ -54,12 +56,28 @@ pub(crate) async fn open<T, F: Future<Output = Result<T, Fail>>>(
 ) -> Result<Opened<T>, Fail> {
     match asked {
         Asked::Cargo(cargo::Asked::File { name, version, sha256 }) => {
+            not_held(env, name, version).await?;
             let base = env.base("CARGO_FILES", "https://static.crates.io/crates")?;
             let url = format!("{base}/{name}/{name}-{}.crate", version.replace('+', "%2B"));
             known(&url, sha256, coming, with).await.map(Opened::Here)
         }
         Asked::Maven(asked) if asked.kind == maven::Kind::File => in_repository(env, asked, coming, with).await,
         _ => Err(Fail::Missing),
+    }
+}
+
+/// Refuses a version that is too new. Only before its file is fetched: what is in R2 was let through once.
+async fn not_held(env: &Env, name: &str, version: &str) -> Result<(), Fail> {
+    let Some(hold) = Hold::now(env).await? else { return Ok(()) };
+    let line = match line_of(env, name, version, "").await {
+        Ok(line) => line,
+        // The index doesn't have it, so its registry says whether it has the file.
+        Err(Fail::Missing) => return Ok(()),
+        Err(fail) => return Err(fail),
+    };
+    match line.pubtime {
+        Some(published) if hold.has("cargo", name, version, Some(&published)) => Err(hold.refusal(name, version, &published)),
+        _ => Ok(()),
     }
 }
 

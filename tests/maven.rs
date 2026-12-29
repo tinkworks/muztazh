@@ -443,6 +443,17 @@ fn a_plugins_large_file_is_sent_while_it_arrives_and_one_cut_off_has_no_end() {
     assert!(get(&worker, "gradle-plugins", &format!("{PLUGIN}/hello-1.0.jar")).body == large);
 }
 
+#[test]
+fn a_wrong_file_is_an_error_though_there_was_none_before() {
+    let world = world("maven-wrong-late");
+    let worker = world.worker(&[("INDEX_SECONDS", "0")]);
+    assert_eq!(get(&worker, "google", JAR).status, 404);
+    world.google.put_with(&format!("/{JAR}"), "x", &format!("x-checksum-sha1: {}\r\n", sha1("y")));
+    for _ in 0..2 {
+        assert_eq!(get(&worker, "google", JAR).status, 502);
+    }
+}
+
 /// Once, one that took over 5 seconds was still not there.
 #[test]
 fn a_file_that_comes_slowly_after_it_wasnt_there_is_there() {
@@ -476,7 +487,8 @@ fn a_file_of_unknown_length_is_checked_and_one_too_large_is_refused() {
     put(POM, JAR_TEXT, &sha1("another"), "no-length: x");
     assert_eq!(get(&worker, "central", POM).status, 502);
     put(POM, JAR_TEXT, &sha1(JAR_TEXT), "content-length: 2147483649");
-    assert_eq!(get(&worker, "central", POM).status, 502);
+    let refused = get(&worker, "central", POM);
+    assert!(refused.status == 502 && refused.body.ends_with(b"are too many\n"), "{refused:?}");
 
     let large = "a large jar ".repeat(100_000);
     put(LARGE, &large, &sha1("another"), "no-length: x");

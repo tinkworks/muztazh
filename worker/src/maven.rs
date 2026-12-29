@@ -194,10 +194,11 @@ impl Asked {
     }
 }
 
-/// Whether this is a list of versions, or why not: an error page must not become one.
-pub(crate) fn check(text: &[u8]) -> Result<(), String> {
+/// Whether this is a list of versions, or why not: an error page must not become one. It doesn't say when each version was
+/// published.
+pub(crate) fn check(text: &[u8]) -> Result<Option<String>, String> {
     let has = |part: &[u8]| text.windows(part.len()).any(|w| w == part);
-    if has(b"<metadata") && has(b"</metadata>") { Ok(()) } else { Err("not a list of versions".to_owned()) }
+    if has(b"<metadata") && has(b"</metadata>") { Ok(None) } else { Err("not a list of versions".to_owned()) }
 }
 
 /// The SHA-256 in an address where the plugin portal keeps `path`, or `None` if it isn't one:

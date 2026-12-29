@@ -4,15 +4,16 @@ use wasm_bindgen::JsValue;
 use wasm_bindgen_futures::JsFuture;
 use web_sys::{Request, Response, Url};
 
-use crate::answer::{FOR_EVER, IS, SECONDS, X_CACHE, for_now, kept, passing, short};
+use crate::answer::{FOR_EVER, IS, SECONDS, X_CACHE, changed, for_now, kept, passing, short};
 use crate::asked::{Asked, Is};
 use crate::cargo;
 use crate::cloudflare::{Env, Kept, hash_of, within};
 use crate::fail::Fail;
 use crate::file::{Opened, open, pass_on};
+use crate::hold::Hold;
 use crate::maven::{self, Kind, Repo, Sum};
-use crate::one::{file_key, index_key};
-use crate::upstream::length;
+use crate::one::{MAX_INDEX, NEWEST, file_key, index_key};
+use crate::upstream::{length, read};
 
 /// What came of looking for something.
 enum Found<T> {
@@ -30,8 +31,9 @@ struct Current {
     source: String,
 }
 
-/// Milliseconds until an answer has to begin. Clients give up after about 30 seconds.
-const WAIT: u32 = 28_000;
+/// Milliseconds until an answer has to begin. Clients give up after about 30 seconds, and the list
+/// of tokens may have taken 3 before.
+const WAIT: u32 = 26_000;
 
 pub(crate) async fn package(request: &Request, env: &Env) -> Result<Response, Fail> {
     let late = || Fail::Upstream(format!("nothing came in {} s", WAIT / 1000));
@@ -53,7 +55,11 @@ async fn look_for(request: &Request, env: &Env) -> Result<Response, Fail> {
 
 async fn crate_file(env: &Env, head: bool, asked: &Asked, cargo: &cargo::Asked) -> Result<Found<Response>, Fail> {
     match cargo {
-        cargo::Asked::Index(name) => index(env, head, asked, &index_key(name), "text/plain").await,
+        cargo::Asked::Index(name) => Ok(match current(env, head, asked, &index_key(name)).await? {
+            Found::Here(found) => Found::Here(crate_index(env, head, name, found).await?),
+            Found::Missing(seconds, source) => Found::Missing(seconds, source),
+            Found::In(repo, seconds, source) => Found::In(repo, seconds, source),
+        }),
         cargo::Asked::File { sha256, .. } => file(env, head, asked, &file_key(sha256), GZIP, FOR_EVER).await,
         cargo::Asked::Version { name, version } => {
             // A version can be deleted and published again with another file, so the answer is as good as the index.
@@ -62,14 +68,14 @@ async fn crate_file(env: &Env, head: bool, asked: &Asked, cargo: &cargo::Asked) 
                 let (name, version, sha256) = (name.clone(), version.clone(), sha256.to_owned());
                 (file_key(&sha256), Asked::Cargo(cargo::Asked::File { name, version, sha256 }))
             };
-            let sha256 = checksum(env, name, version, "").await?;
+            let sha256 = line_of(env, name, version, "").await?.cksum;
             let (key, asked) = of(&sha256);
             let got = file(env, head, &asked, &key, GZIP, keep).await;
             if !matches!(got, Err(Fail::Upstream(_))) {
                 return got;
             }
             // Then the index here is older than the file.
-            let newer = checksum(env, name, version, "?now").await?;
+            let newer = line_of(env, name, version, "?now").await?.cksum;
             if newer == sha256 {
                 return got;
             }
@@ -80,6 +86,22 @@ async fn crate_file(env: &Env, head: bool, asked: &Asked, cargo: &cargo::Asked) 
 }
 
 const GZIP: &str = "application/gzip";
+
+/// An index file, with the versions marked that are held.
+async fn crate_index(env: &Env, head: bool, name: &str, found: Current) -> Result<Response, Fail> {
+    let Current { kept: found, seconds, source } = found;
+    let hold = Hold::now(env).await?.filter(|hold| found.note(NEWEST).is_some_and(|newest| hold.is_new(&newest)));
+    let Some(hold) = hold else { return Ok(kept(&found, "text/plain", &for_now(&seconds), &source)?) };
+    // With its content, which a `HEAD` didn't ask for.
+    let gone = || Fail::Internal(format!("the index of {name} is gone from R2"));
+    let found = if head { env.files().get(&index_key(name)).await?.ok_or_else(gone)? } else { found };
+    let mut text = content(&found).await?;
+    let marked = cargo::mark(&mut text, |name, version, published| hold.has("cargo", name, version, published));
+    let count = marked.map_err(|why| Fail::Internal(format!("the index of {name} in R2: {why}")))?;
+    // Another number of them is another file.
+    let etag = format!("{}-{count}\"", found.etag().trim_end_matches('"'));
+    Ok(changed(&text, head, &etag, &for_now(&seconds), &source)?)
+}
 
 async fn in_repositories(env: &Env, head: bool, mut asked: maven::Asked) -> Result<Response, Fail> {
     let (mut old, mut good_for) = (false, u32::MAX);
@@ -178,6 +200,7 @@ async fn see_to(env: &Env, asked: &Asked, query: &str) -> Result<Said, Fail> {
     let why = text.trim_end().split_once(": ").map_or("", |(_, why)| why).to_owned();
     Err(match said.status() {
         404 => Fail::Missing,
+        403 => Fail::Held(text.trim_end().to_owned()),
         502 => Fail::Upstream(why),
         _ => Fail::Internal(why),
     })
@@ -249,23 +272,31 @@ async fn find(env: &Env, head: bool, key: &str) -> Result<Option<Kept>, JsValue>
     if head { env.files().head(key).await } else { env.files().get(key).await }
 }
 
-/// The SHA-256 the index has for a version. An index that is in R2 will do however old it is, but for `?now`. A version
+/// All of an index in R2.
+async fn content(kept: &Kept) -> Result<Vec<u8>, Fail> {
+    let all = match kept.body() {
+        Some(body) => read(&body, kept.size(), MAX_INDEX).await?,
+        None => None,
+    };
+    all.ok_or_else(|| Fail::Internal("R2 gave no content, or too much".to_owned()))
+}
+
+/// What the index has about a version. An index that is in R2 will do however old it is, but for `?now`. A version
 /// that isn't in it may be newer, so upstream is asked before the answer is no.
-async fn checksum(env: &Env, name: &str, version: &str, query: &str) -> Result<String, Fail> {
+pub(crate) async fn line_of(env: &Env, name: &str, version: &str, query: &str) -> Result<cargo::Line, Fail> {
     let lower = name.to_ascii_lowercase();
     let look = async || {
         let Some(kept) = env.files().get(&index_key(&lower)).await? else { return Ok(None) };
-        let text = kept.text().await?.as_string().unwrap_or_default();
-        cargo::sha256(text.as_bytes(), name, version).map_err(|why| Fail::Internal(format!("the index of {lower} in R2: {why}")))
+        cargo::find(&content(&kept).await?, name, version).map_err(|why| Fail::Internal(format!("the index of {lower} in R2: {why}")))
     };
     if query.is_empty()
-        && let Some(sha256) = look().await?
+        && let Some(line) = look().await?
     {
-        return Ok(sha256);
+        return Ok(line);
     }
     let said = see_to(env, &Asked::Cargo(cargo::Asked::Index(lower.clone())), "?now").await?;
     match look().await? {
-        Some(sha256) => Ok(sha256),
+        Some(line) => Ok(line),
         None if said.source == "stale" => Err(Fail::Upstream(format!("{name} {version} isn't in the index kept here"))),
         None => Err(Fail::Missing),
     }

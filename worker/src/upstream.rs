@@ -6,12 +6,14 @@ use std::future::Future;
 use js_sys::{Promise, Reflect, Uint8Array};
 use wasm_bindgen::prelude::*;
 use wasm_bindgen_futures::JsFuture;
-use web_sys::{AbortController, Headers, ReadableStreamDefaultReader, RequestCache, RequestInit, RequestRedirect, Response};
+use web_sys::{
+    AbortController, Headers, ReadableStream, ReadableStreamDefaultReader, RequestCache, RequestInit, RequestRedirect, Response,
+};
 
 use crate::cloudflare::{now, within};
 use crate::fail::{Fail, said};
 
-/// Milliseconds an upstream has to begin its answer. Two tries fit in the 30 s that clients wait.
+/// Milliseconds an upstream has to begin its answer. Two tries fit in the 26 s that `packages` has.
 const HEAD: u32 = 12_000;
 /// And after a failure this soon, there is time for a second try.
 const SOON: f64 = 15_000.0;
@@ -72,17 +74,24 @@ pub(crate) async fn body(url: &str, response: &Response, max: u32) -> Result<Vec
     if length(response)?.is_some_and(|length| length > f64::from(max)) {
         return Err(many());
     }
-    let mut all = Vec::new();
-    let Some(body) = response.body() else { return Ok(all) };
-    let reader: ReadableStreamDefaultReader = body.get_reader().unchecked_into();
+    let Some(content) = response.body() else { return Ok(Vec::new()) };
+    read(&content, length(response)?.unwrap_or(0.0), max).await.map_err(cut_off)?.ok_or_else(many)
+}
+
+/// All of a stream, or `None` if it is longer than `max`. `about` is how long it should be: with room for all of it from the
+/// start, a large one is in memory only once.
+#[expect(clippy::cast_possible_truncation, clippy::cast_sign_loss, reason = "at most `max`")]
+pub(crate) async fn read(content: &ReadableStream, about: f64, max: u32) -> Result<Option<Vec<u8>>, JsValue> {
+    let mut all = Vec::with_capacity(about.clamp(0.0, f64::from(max)) as usize);
+    let reader: ReadableStreamDefaultReader = content.get_reader().unchecked_into();
     loop {
-        let next = JsFuture::from(reader.read()).await.map_err(cut_off)?;
-        let Ok(chunk) = Reflect::get(&next, &"value".into())?.dyn_into::<Uint8Array>() else { return Ok(all) };
+        let next = JsFuture::from(reader.read()).await?;
+        let Ok(chunk) = Reflect::get(&next, &"value".into())?.dyn_into::<Uint8Array>() else { return Ok(Some(all)) };
         all.extend(chunk.to_vec());
         if all.len() > max as usize {
             // It may have ended by itself.
             let _ = JsFuture::from(reader.cancel()).await;
-            return Err(many());
+            return Ok(None);
         }
     }
 }
