@@ -21,10 +21,10 @@ fn sha1(bytes: &str) -> String {
 }
 
 fn list(versions: &[&str]) -> String {
-    let versions: String = versions.iter().map(|v| format!("<version>{v}</version>")).collect();
+    let versions = versions.join("</version><version>");
     format!(
         "<?xml version=\"1.0\"?>\n<metadata><groupId>org.example</groupId><artifactId>tiny</artifactId>\
-         <versioning><versions>{versions}</versions></versioning></metadata>\n"
+         <versioning><versions><version>{versions}</version></versions></versioning></metadata>\n"
     )
 }
 
@@ -256,4 +256,34 @@ fn paths_that_name_no_file_ask_nobody() {
         assert_eq!(muztazh.get(path, &[]).status, 404, "{path}");
     }
     assert_eq!(world.central.asked_at_all(), 0);
+}
+
+#[test]
+fn many_at_once_are_one_fetch() {
+    let world = world("maven-at-once");
+    let muztazh = world.muztazh(&[]);
+    world.central.hold(true);
+    std::thread::scope(|scope| {
+        let asking: Vec<_> = (0..40).map(|_| scope.spawn(|| get(&muztazh, "central", JAR))).collect();
+        while world.central.asked(&format!("/{JAR}")) == 0 {
+            std::thread::yield_now();
+        }
+        world.central.hold(false);
+        for answer in asking {
+            assert_eq!(answer.join().unwrap().body, JAR_TEXT.as_bytes());
+        }
+    });
+    assert_eq!(world.central.asked(&format!("/{JAR}")), 1);
+}
+
+#[test]
+fn a_file_cut_off_halfway_is_an_error_and_not_kept() {
+    let world = world("maven-cut-off");
+    let muztazh = world.muztazh(&[]);
+    world.central.mood(Mood::CutsOff);
+    assert_eq!(get(&muztazh, "central", JAR).status, 502);
+    let store = world.dir.join("store");
+    assert_eq!((files_in(&store.join("blobs")), files_in(&store.join("incoming"))), (0, 0));
+    world.central.mood(Mood::Well);
+    assert_eq!(get(&muztazh, "central", JAR).body, JAR_TEXT.as_bytes());
 }
