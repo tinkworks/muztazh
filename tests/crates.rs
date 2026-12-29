@@ -509,31 +509,34 @@ fn without_a_good_token_no_registry_is_asked() {
 }
 
 #[test]
-fn a_changed_token_file_stays_readable_and_the_one_that_a_link_names() {
+fn a_changed_token_file_keeps_its_mode_and_nothing_is_written_through_a_link() {
     use std::os::unix::fs::{PermissionsExt as _, symlink};
     let dir = scratch("tokens-link");
-    let (file, link, nowhere) = (dir.join("tokens"), dir.join("link"), dir.join("nowhere"));
+    let (file, link, victim) = (dir.join("tokens"), dir.join("link"), dir.join("victim"));
     add(&file, "a");
     let mode = |path: &Path| std::fs::metadata(path).unwrap().permissions().mode() & 0o777;
     assert_eq!(mode(&file), 0o600);
     std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o640)).unwrap();
-    symlink(&file, &link).unwrap();
-    add(&link, "b");
-    assert!(token(&link, &["remove", "a"]).status.success());
-    assert!(std::fs::symlink_metadata(&link).unwrap().is_symlink());
-    let text = std::fs::read_to_string(&file).unwrap();
-    assert!(text.starts_with("b ") && text.lines().count() == 1, "{text}");
-    assert_eq!(mode(&file), 0o640);
     // A link where the new file is written first: what it names is left alone.
-    let victim = dir.join("victim");
     std::fs::write(&victim, "mine").unwrap();
     symlink(&victim, dir.join("tokens.new")).unwrap();
-    add(&file, "c");
+    add(&file, "b");
+    assert!(token(&file, &["remove", "a"]).status.success());
     assert_eq!(std::fs::read_to_string(&victim).unwrap(), "mine");
-    assert_eq!(std::fs::read_to_string(&file).unwrap().lines().count(), 2);
-    assert!(!std::fs::symlink_metadata(&file).unwrap().is_symlink());
-    symlink(dir.join("missing"), &nowhere).unwrap();
-    assert!(!token(&nowhere, &["add", "d"]).status.success());
+    assert_eq!(mode(&file), 0o640);
+    let text = std::fs::read_to_string(&file).unwrap();
+    assert!(text.starts_with("b ") && text.lines().count() == 1, "{text}");
+    // The file by another name: refused, with the file's own.
+    symlink(&file, &link).unwrap();
+    for args in [["remove", "b"], ["add", "c"]] {
+        let out = token(&link, &args);
+        let error = String::from_utf8_lossy(&out.stderr);
+        assert!(!out.status.success() && out.stdout.is_empty() && error.contains(file.to_str().unwrap()), "{error}");
+    }
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), text);
+    std::fs::remove_file(&link).unwrap();
+    symlink(dir.join("missing"), &link).unwrap();
+    assert!(!token(&link, &["add", "c"]).status.success());
 }
 
 #[test]

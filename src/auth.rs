@@ -3,8 +3,8 @@
 //! changes, so a token is given out or withdrawn without a restart.
 
 use std::collections::HashMap;
-use std::io::{self, Write as _};
-use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt as _, fchown};
+use std::io::{self, Read as _, Write as _};
+use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt as _, PermissionsExt as _, fchown};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, PoisonError, RwLock};
 use std::time::Duration;
@@ -179,18 +179,16 @@ pub(crate) fn list(path: &Path) -> Result<Vec<(String, String, bool)>, String> {
 /// with the tokens it had.
 fn edit(path: &Path, change: impl FnOnce(&str) -> Result<String, String>) -> Result<(), String> {
     let failed = |error: io::Error| format!("{}: {error}", path.display());
-    // The file itself, not a link to it: the server may know it by another name.
-    let path = &match std::fs::canonicalize(path) {
-        // A link to nowhere is there, and a mistake.
-        Err(error) if error.kind() == io::ErrorKind::NotFound && std::fs::symlink_metadata(path).is_err() => path.to_owned(),
-        path => path.map_err(failed)?,
-    };
     let dir = path.parent().filter(|dir| !dir.as_os_str().is_empty()).unwrap_or(Path::new("."));
     let dir = std::fs::File::open(dir).map_err(failed)?;
     dir.lock().map_err(failed)?;
-    let (text, old) = match std::fs::read_to_string(path) {
-        Err(error) if error.kind() == io::ErrorKind::NotFound => (String::new(), None),
-        text => (text.map_err(failed)?, Some(std::fs::metadata(path).map_err(failed)?)),
+    let (text, old) = match open_itself(path)? {
+        Some(mut file) => {
+            let mut text = String::new();
+            file.read_to_string(&mut text).map_err(failed)?;
+            (text, Some(file.metadata().map_err(failed)?))
+        }
+        None => (String::new(), None),
     };
     // A broken file is mended by hand, not made longer.
     Tokens::parse(&text).map_err(|error| format!("{}: {error}", path.display()))?;
@@ -204,6 +202,26 @@ fn edit(path: &Path, change: impl FnOnce(&str) -> Result<String, String>) -> Res
     }
     // Or a power cut could bring the old one back.
     dir.sync_all().map_err(failed)
+}
+
+/// Opens the file, if there is one. A link is refused. Not followed, or who can change the directories on its way could
+/// send what root writes elsewhere; and not replaced, because the server may read what it names.
+fn open_itself(path: &Path) -> Result<Option<std::fs::File>, String> {
+    let failed = |error: io::Error| format!("{}: {error}", path.display());
+    let there = match std::fs::symlink_metadata(path) {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        there => there.map_err(failed)?,
+    };
+    if there.is_symlink() {
+        let to = std::fs::read_link(path).map_err(failed)?;
+        return Err(format!("{} is a link: name the file itself, {}", path.display(), to.display()));
+    }
+    let file = std::fs::File::open(path).map_err(failed)?;
+    let opened = file.metadata().map_err(failed)?;
+    if (opened.dev(), opened.ino()) != (there.dev(), there.ino()) {
+        return Err(format!("{} was replaced just now", path.display()));
+    }
+    Ok(Some(file))
 }
 
 /// Writes a file that whoever can read `old` can read too, and nobody else.
@@ -221,7 +239,7 @@ fn write_like(path: &Path, text: &str, old: Option<&std::fs::Metadata>) -> io::R
         if (new.uid(), new.gid()) != (old.uid(), old.gid()) {
             fchown(&file, Some(old.uid()), Some(old.gid()))?;
         }
-        file.set_permissions(old.permissions())?;
+        file.set_permissions(std::fs::Permissions::from_mode(old.mode() & 0o777))?;
     }
     file.sync_all()
 }

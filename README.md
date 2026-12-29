@@ -72,7 +72,7 @@ request.
 
 While the file is broken, gone or unreadable, the server says so in its log and goes on with the tokens it had. So
 deleting the file withdraws nobody: use `remove`, for each client. A changed file keeps its owner and mode, but not an
-access list. A server with no token left refuses everyone, and doesn't start again until there is one.
+access list. A link to the file is refused. A server with no token left refuses everyone, and doesn't start again until there is one.
 
 `--url` is the address clients use, when it isn't the one after `--listen`. cargo is told to fetch crate files, and to
 send its token, there. With `--listen 0.0.0.0:…` it is needed.
