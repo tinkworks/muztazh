@@ -20,8 +20,9 @@ use crate::file::{Begun, MAX_SUM, Opened, in_header, open};
 use crate::maven::{self, Kind};
 use crate::upstream::{self, Got, Known, body, length};
 
-/// The largest index file or list of versions taken. crates.io's largest are a few MB, and an instance has 128 MB.
-const MAX_INDEX: u32 = 16 << 20;
+/// The largest index file or list of versions taken. crates.io's largest, `swc_core`'s, had 17 MB in December 2026. An
+/// instance has 128 MB, and an index is in it twice for each request that has it marked at the same time.
+pub(crate) const MAX_INDEX: u32 = 32 << 20;
 /// The largest file taken whose length its registry doesn't say: R2 has to know it before.
 const MAX_UNSAID: u32 = 32 << 20;
 /// Milliseconds all of an index may take, each time it is tried.
@@ -37,6 +38,8 @@ const REST: f64 = 30_000.0;
 /// How many seconds old "no such file" and "sent on" may get while upstream is down: the file may have been published
 /// since.
 const DAY: f64 = 24.0 * 3600.0;
+/// Under this name R2 has beside an index when its newest version was published.
+pub(crate) const NEWEST: &str = "newest";
 /// Under this name an object keeps its note.
 const NOTE: &str = "note";
 
@@ -82,7 +85,13 @@ impl Note {
     }
 }
 
-type Flight = Shared<LocalBoxFuture<'static, Result<(Is, Source), Fail>>>;
+/// A fetch that is under way.
+#[derive(Clone)]
+struct Flight {
+    done: Shared<LocalBoxFuture<'static, Result<(Is, Source), Fail>>>,
+    /// Whether a registry has begun to send the file: then it isn't missing any more, however long it takes.
+    coming: Rc<Cell<bool>>,
+}
 
 #[wasm_bindgen]
 pub struct One(Rc<Inner>);
@@ -93,8 +102,6 @@ struct Inner {
     running: RefCell<Option<Flight>>,
     /// Until when upstream isn't asked about what is already known.
     rest: Cell<f64>,
-    /// Whether the fetch that is under way has a file coming: then it isn't missing any more, however long it takes.
-    coming: Cell<bool>,
 }
 
 #[wasm_bindgen]
@@ -102,7 +109,7 @@ impl One {
     #[wasm_bindgen(constructor)]
     pub fn new(state: JsValue, env: JsValue) -> One {
         let (state, env) = (state.unchecked_into(), env.unchecked_into());
-        One(Rc::new(Inner { state, env, running: RefCell::new(None), rest: Cell::new(0.0), coming: Cell::new(false) }))
+        One(Rc::new(Inner { state, env, running: RefCell::new(None), rest: Cell::new(0.0) }))
     }
 
     /// For a path that names something: sees to it that it is in R2, or says where else it is. With `?now` an index is
@@ -132,30 +139,31 @@ impl One {
 }
 
 impl Inner {
-    /// The fetch that is under way, or `work` as a new one. It goes on when nobody waits for it any more.
-    fn fly(self: &Rc<Self>, work: impl Future<Output = Result<(Is, Source), Fail>> + 'static) -> Flight {
+    /// The fetch that is under way, or a new one. It goes on when nobody waits for it any more.
+    fn fly(self: &Rc<Self>, asked: Asked) -> Flight {
         let mut running = self.running.borrow_mut();
         if let Some(flight) = &*running {
             return flight.clone();
         }
-        let inner = Rc::clone(self);
-        let flight = async move {
+        let (inner, coming) = (Rc::clone(self), Rc::new(Cell::new(false)));
+        let work = Rc::clone(self).fetch_now(asked, Rc::clone(&coming));
+        let done = async move {
             let late = || Fail::Internal(format!("a fetch didn't end in {} s", WAIT_FLIGHT / 1000));
             let got = within(WAIT_FLIGHT, work).await.map_err(Fail::from).and_then(|got| got.ok_or_else(late)?);
             if let Err(fail @ (Fail::Upstream(_) | Fail::Internal(_))) = &got {
                 console::error_1(&fail.to_string().into());
             }
             inner.running.take();
-            inner.coming.set(false);
             got
         };
-        let flight = flight.boxed_local().shared();
-        let all = flight.clone();
+        let done = done.boxed_local().shared();
+        let all = done.clone();
         self.state.wait_until(&future_to_promise(async move {
             // Whoever waits for it is told.
             let _ = all.await;
             Ok(JsValue::UNDEFINED)
         }));
+        let flight = Flight { done, coming };
         *running = Some(flight.clone());
         flight
     }
@@ -184,18 +192,19 @@ impl Inner {
         let copy = note.filter(|note| age < if note.is == Is::Here { stale } else { stale.min(gone) });
         // Not for long: upstream may be back soon.
         let old = copy.map(|note| (note.is, Source::Stale, REST.min(ttl)));
-        if let Some(old) = old.filter(|_| now() < self.rest.get() && !self.coming.get()) {
+        let coming = self.running.borrow().as_ref().is_some_and(|flight| flight.coming.get());
+        if let Some(old) = old.filter(|_| now() < self.rest.get() && !coming) {
             return Ok(old);
         }
         let path = asked.path();
-        let flight = self.fly(Rc::clone(self).fetch_now(asked));
+        let Flight { done, coming } = self.fly(asked);
         let good = |got: Result<(Is, Source), Fail>| got.map(|(is, source)| (is, source, ttl));
-        let Some(old) = old else { return good(flight.await) };
-        match within(WAIT_WITH_COPY, flight.clone()).await? {
-            Some(Err(Fail::Upstream(_) | Fail::Internal(_))) => Ok(old),
+        let Some(old) = old else { return good(done.await) };
+        match within(WAIT_WITH_COPY, done.clone()).await? {
+            Some(Err(Fail::Upstream(_) | Fail::Internal(_))) if !coming.get() => Ok(old),
             Some(got) => good(got),
             // Who asked passes it on when that takes too long.
-            None if self.coming.get() => good(flight.await),
+            None if coming.get() => good(done.await),
             None => {
                 let why = format!("{path}: no answer in {} s, so what is known is used", WAIT_WITH_COPY / 1000);
                 console::error_1(&why.into());
@@ -214,10 +223,10 @@ impl Inner {
         Ok((note.is, Source::Hit, 0.0))
     }
 
-    async fn fetch_now(self: Rc<Self>, asked: Asked) -> Result<(Is, Source), Fail> {
+    async fn fetch_now(self: Rc<Self>, asked: Asked, coming: Rc<Cell<bool>>) -> Result<(Is, Source), Fail> {
         let checked = now();
-        let got = self.ask(&asked).await;
-        self.rest.set(if matches!(got, Err(Fail::Upstream(_))) { now() + REST } else { 0.0 });
+        let got = self.ask(&asked, &coming).await;
+        self.rest.set(if matches!(got, Err(Fail::Upstream(_))) && !coming.get() { now() + REST } else { 0.0 });
         let (is, source) = got?;
         if !(asked.is_file() && is == Is::Here) {
             self.state.storage().put(NOTE, &Note { is, checked }.write()).await?;
@@ -225,7 +234,7 @@ impl Inner {
         Ok((is, source))
     }
 
-    async fn ask(&self, asked: &Asked) -> Result<(Is, Source), Fail> {
+    async fn ask(&self, asked: &Asked, coming: &Cell<bool>) -> Result<(Is, Source), Fail> {
         match asked {
             Asked::Cargo(cargo::Asked::Index(name)) => {
                 let url = format!("{}/{}", self.env.base("CARGO_INDEX", "https://index.crates.io")?, index_path(name));
@@ -235,9 +244,9 @@ impl Inner {
                     Err(to) => Err(upstream::sent_on(&url, &to)),
                 }
             }
-            Asked::Cargo(cargo::Asked::File { sha256, .. }) => self.file(asked, &file_key(sha256)).await,
+            Asked::Cargo(cargo::Asked::File { sha256, .. }) => self.file(asked, &file_key(sha256), coming).await,
             // A build asks one repository after another for each package, so that one has nothing is worth a note.
-            Asked::Maven(maven) => match self.in_repository(asked, maven).await {
+            Asked::Maven(maven) => match self.in_repository(asked, maven, coming).await {
                 Err(Fail::Missing) => Ok((Is::Missing, Source::Miss)),
                 got => got,
             },
@@ -245,13 +254,13 @@ impl Inner {
         }
     }
 
-    async fn in_repository(&self, asked: &Asked, maven: &maven::Asked) -> Result<(Is, Source), Fail> {
+    async fn in_repository(&self, asked: &Asked, maven: &maven::Asked, coming: &Cell<bool>) -> Result<(Is, Source), Fail> {
         let key = &maven.key();
         let got = match maven.kind {
-            Kind::File => return self.file(asked, key).await,
+            Kind::File => return self.file(asked, key, coming).await,
             Kind::Metadata => self.index(&maven.url(&self.env)?, key, MAX_INDEX, maven::check).await?,
             Kind::Sum(sum) => {
-                let check = |text: &[u8]| sum.read(text).map(|_| ()).ok_or_else(|| "not a checksum".to_owned());
+                let check = |text: &[u8]| sum.read(text).map(|_| None).ok_or_else(|| "not a checksum".to_owned());
                 self.index(&maven.url(&self.env)?, key, MAX_SUM, check).await?
             }
             // Worked out from the list here.
@@ -263,13 +272,14 @@ impl Inner {
         }
     }
 
-    /// Fetches what changes, if it isn't the copy here. Returns where upstream sends on to instead, if it does.
+    /// Fetches what changes, if it isn't the copy here. `check` says when the newest of what it lists was published.
+    /// Returns where upstream sends on to instead, if it does.
     async fn index(
         &self,
         url: &str,
         key: &str,
         max: u32,
-        check: impl Fn(&[u8]) -> Result<(), String>,
+        check: impl Fn(&[u8]) -> Result<Option<String>, String>,
     ) -> Result<Result<Source, String>, Fail> {
         let (files, check) = (&self.env.files(), &check);
         let known = there(files, key)
@@ -282,8 +292,11 @@ impl Inner {
                 Got::File(response) => response,
             };
             let bytes = body(url, &response, max).await?;
-            check(&bytes).map_err(|why| Fail::Upstream(format!("{url}: {why}")))?;
+            let newest = check(&bytes).map_err(|why| Fail::Upstream(format!("{url}: {why}")))?;
             let notes = Object::new();
+            if let Some(newest) = newest {
+                Reflect::set(&notes, &NEWEST.into(), &newest.into())?;
+            }
             for header in ["etag", "last-modified"] {
                 if let Some(value) = response.headers().get(header)? {
                     Reflect::set(&notes, &header.into(), &value.into())?;
@@ -301,7 +314,7 @@ impl Inner {
     }
 
     /// R2 compares the file with its checksum while it arrives, and keeps it only if it fits and is whole.
-    async fn file(&self, asked: &Asked, key: &str) -> Result<(Is, Source), Fail> {
+    async fn file(&self, asked: &Asked, key: &str, coming: &Cell<bool>) -> Result<(Is, Source), Fail> {
         let files = &self.env.files();
         // Another fetch may have ended between the look and this one's start.
         if there(files, key).await.is_some() {
@@ -317,7 +330,7 @@ impl Inner {
             let how = object(&[(sum.name(), hex.into()), ("customMetadata", notes.into())]);
             files.put(key, &content, &how).await.map_err(|error| not_kept(&url, &error))
         };
-        Ok(match open(&self.env, asked, || self.coming.set(true), put).await? {
+        Ok(match open(&self.env, asked, || coming.set(true), put).await? {
             Opened::Here(_) => (Is::Here, Source::Miss),
             Opened::Moved(repo) => (Is::In(repo), Source::Miss),
         })

@@ -3,6 +3,7 @@
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
+use muztazh_tokens::date;
 use sha2::{Digest as _, Sha256};
 
 use crate::support::worker::Worker;
@@ -58,6 +59,21 @@ pub(crate) fn world(name: &str) -> World {
     registry.put(INDEX, index(&[("1.0.0", &file)]));
     registry.put(FILE, file.clone());
     World { dir, registry, file }
+}
+
+/// A day counted from today, as `2026-12-29`.
+pub(crate) fn day_of(day: i64) -> String {
+    let today = date::of(std::time::SystemTime::UNIX_EPOCH.elapsed().unwrap().as_secs());
+    date::write(today.checked_add_signed(day).unwrap())
+}
+
+/// As `index`, with the day on which each version was published, counted from today.
+pub(crate) fn index_of(versions: &[(&str, &[u8], i64)]) -> String {
+    let line = |(version, file, day): &(&str, &[u8], i64)| {
+        let day = day_of(*day);
+        index(&[(version, file)]).replace("}\n", &format!(",\"pubtime\":\"{day}T00:00:00Z\"}}\n"))
+    };
+    versions.iter().map(line).collect()
 }
 
 pub(crate) fn index(versions: &[(&str, &[u8])]) -> String {

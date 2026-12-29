@@ -7,6 +7,8 @@
 use muztazh_tokens::is_sha256;
 use serde::Deserialize;
 
+use crate::hold::is_time;
+
 /// What a path below `/cargo/` names. Its names and versions are such that they can be a part of an address.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum Asked {
@@ -19,11 +21,13 @@ pub(crate) enum Asked {
 }
 
 /// A line of an index file, as far as it is read here.
-#[derive(Deserialize)]
-struct Line {
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
+pub(crate) struct Line {
     name: String,
     vers: String,
-    cksum: String,
+    pub(crate) cksum: String,
+    /// When it was published. Every line of crates.io has it, and not every one of others.
+    pub(crate) pubtime: Option<String>,
 }
 
 /// Whether crates.io could have a crate of this name.
@@ -107,15 +111,42 @@ fn lines(text: &[u8], lower: &str) -> Result<Vec<Line>, String> {
     if lines.is_empty() { Err("it is empty".to_owned()) } else { Ok(lines) }
 }
 
-pub(crate) fn check(text: &[u8], lower: &str) -> Result<(), String> {
-    lines(text, lower).map(|_| ())
+/// Checks an index file. Returns when its newest version was published, or nothing if it doesn't say.
+pub(crate) fn check(text: &[u8], lower: &str) -> Result<Option<String>, String> {
+    let times = lines(text, lower)?.into_iter().filter_map(|line| line.pubtime.filter(|time| is_time(time)));
+    Ok(Some(times.max().unwrap_or_default()))
 }
 
-/// The SHA-256 that an index file has for a version. By the exact name: `Serde` is no crate, though its index file is
+/// Marks the versions that are held as yanked, and returns which it marked. cargo doesn't pick a yanked version. It does
+/// take one that a lock file names, and then asks for its file, which is where it is told why not. In place, because an
+/// index can be a good part of the memory there is.
+pub(crate) fn mark(text: &mut [u8], is_held: impl Fn(&str, &str, Option<&str>) -> bool) -> Result<Vec<String>, String> {
+    // In a string these quotes would have a `\` before them.
+    const NOT: &[u8] = b"\"yanked\":false";
+    const YES: &[u8] = b"\"yanked\":true";
+    let mut marked = Vec::new();
+    for line in text.split_mut(|b| *b == b'\n').filter(|line| !line.is_empty()) {
+        let Line { name, vers, pubtime, .. } = serde_json::from_slice(line).map_err(|error| error.to_string())?;
+        if is_held(&name, &vers, pubtime.as_deref()) {
+            if let Some(at) = line.windows(NOT.len()).position(|part| part == NOT) {
+                line[at..at + NOT.len()].copy_from_slice(b"\"yanked\":true ");
+            } else if line.windows(YES.len()).any(|part| part == YES) {
+                continue;
+            } else {
+                // Written in another way. Without its line cargo doesn't know the version at all.
+                line.fill(b'\n');
+            }
+            marked.push(vers);
+        }
+    }
+    Ok(marked)
+}
+
+/// What an index file has about a version. By the exact name: `Serde` is no crate, though its index file is
 /// found.
-pub(crate) fn sha256(text: &[u8], name: &str, version: &str) -> Result<Option<String>, String> {
+pub(crate) fn find(text: &[u8], name: &str, version: &str) -> Result<Option<Line>, String> {
     let lines = lines(text, &name.to_ascii_lowercase())?;
-    Ok(lines.into_iter().find(|line| line.name == name && line.vers == version).map(|line| line.cksum))
+    Ok(lines.into_iter().find(|line| line.name == name && line.vers == version))
 }
 
 #[cfg(test)]
@@ -184,13 +215,40 @@ mod tests {
         let sum = "0".repeat(64);
         let line = |name: &str, sum: &str| format!("{{\"name\":\"{name}\",\"vers\":\"1.0.0\",\"cksum\":\"{sum}\",\"deps\":[]}}\n");
         let good = line("Ab", &sum);
-        assert_eq!(check(good.as_bytes(), "ab"), Ok(()));
-        assert_eq!(sha256(good.as_bytes(), "Ab", "1.0.0"), Ok(Some(sum.clone())));
+        assert_eq!(check(good.as_bytes(), "ab"), Ok(Some(String::new())));
+        assert_eq!(find(good.as_bytes(), "Ab", "1.0.0").unwrap().unwrap().cksum, sum);
         for (name, version) in [("ab", "1.0.0"), ("Ab", "1.0.1")] {
-            assert_eq!(sha256(good.as_bytes(), name, version), Ok(None));
+            assert_eq!(find(good.as_bytes(), name, version), Ok(None));
         }
         for bad in ["", "<html></html>", "{}", &line("cd", &sum), &line("ab", "short")] {
             assert!(check(bad.as_bytes(), "ab").is_err(), "{bad}");
         }
+    }
+
+    #[test]
+    fn a_version_that_is_held_is_marked_as_yanked_and_the_other_lines_stay_as_they_are() {
+        let line = |version: &str, time: &str, yanked: &str| {
+            let sum = "0".repeat(64);
+            format!("{{\"name\":\"a\",\"vers\":\"{version}\",\"cksum\":\"{sum}\",\"yanked\":{yanked},\"pubtime\":\"{time}\"}}\n")
+        };
+        let (old, new) = ("2026-01-01T00:00:00Z", "2026-02-01T00:00:00Z");
+        let text = [line("1.0.0", old, "true"), line("1.0.1", new, "false"), line("1.0.2", old, " false")].concat();
+        assert_eq!(check(text.as_bytes(), "a"), Ok(Some(new.to_owned())));
+        let odd = [text.clone(), line("1.0.3", "unknown", "false"), line("1.0.4", "9999-99-99T00:00:00Z", "false")].concat();
+        assert_eq!(check(odd.as_bytes(), "a"), Ok(Some(new.to_owned())));
+        let marked = |version: &str| {
+            let mut out = text.clone().into_bytes();
+            let marked = mark(&mut out, |_, this, _| this == version).unwrap();
+            (marked.join(" "), String::from_utf8(out).unwrap())
+        };
+        assert_eq!(marked("2.0.0"), (String::new(), text.clone()));
+        // Yanked already.
+        assert_eq!(marked("1.0.0"), (String::new(), text.clone()));
+        assert_eq!(marked("1.0.1"), ("1.0.1".to_owned(), text.replace("\"yanked\":false", "\"yanked\":true ")));
+        let (gone, without) = marked("1.0.2");
+        assert_eq!(
+            (gone.as_str(), without.len(), without.trim_end()),
+            ("1.0.2", text.len(), text[..text.find("1.0.2").unwrap()].rsplit_once('\n').unwrap().0)
+        );
     }
 }

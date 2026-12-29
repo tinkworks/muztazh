@@ -1,5 +1,6 @@
 //! Answers, and what is in R2 as one.
 
+use js_sys::Uint8Array;
 use wasm_bindgen::JsValue;
 use web_sys::{Headers, ReadableStream, Request, Response, ResponseInit};
 
@@ -56,6 +57,19 @@ pub(crate) fn short(status: u16, content: &str, keep: &str, source: &str) -> Res
     response.headers().set("cache-control", keep)?;
     response.headers().set(X_CACHE, source)?;
     Ok(response)
+}
+
+/// What was made of a file in R2.
+pub(crate) fn changed(content: &[u8], head: bool, etag: &str, keep: &str, source: &str) -> Result<Response, JsValue> {
+    let (how, headers) = (ResponseInit::new(), Headers::new()?);
+    headers.set("etag", etag)?;
+    headers.set("cache-control", keep)?;
+    headers.set(X_CACHE, source)?;
+    headers.set("content-type", "text/plain")?;
+    headers.set("content-length", &content.len().to_string())?;
+    how.set_headers(&headers);
+    let content = Uint8Array::from(content);
+    Response::new_with_opt_js_u8_array_and_init((!head).then_some(&content), &how)
 }
 
 /// A file that is passed on. No cache has it: whether it is right is known only at its end.

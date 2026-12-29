@@ -41,6 +41,26 @@ it withdraws nobody at once: use `remove`, for each client.
 
 A changed file keeps its owner and mode, but not an access list. A link to the file is refused.
 
+### New versions wait 3 days
+
+A crate's version is let through 3 days after it was published. Until then cargo doesn't pick it, and a lock file that
+names it fails with a 403 that says until when. In the index such a version is marked as yanked, so
+`cargo update --precise` and `cargo install --version` say that it was, though its author did no such thing. To let one through at once, put it on a list, a line for each:
+
+```
+cargo serde 1.0.230
+cargo our-* *
+```
+
+A name may end with `*`, and a version may be `*`. Anyone can publish a crate whose name starts with `our-`, so name each
+of your own if you can. The list is the object `let-through` in the bucket:
+
+```bash
+wrangler r2 object put muztazh/let-through --remote --file FILE
+```
+
+It counts after 6 minutes at most. A line that can't be read is named in the log, and the others count.
+
 ### With cargo
 
 In `~/.cargo/config.toml`, with the Worker's address:
@@ -111,6 +131,7 @@ doesn't answer).
 
 ## Limits
 
+- New versions of Maven's packages aren't held yet.
 - Lists of versions have no checksum that is sure to be of the same version of the list. One is checked against the
   header of its own answer when there is one, and otherwise only for being such a list.
 - Nothing is ever deleted.

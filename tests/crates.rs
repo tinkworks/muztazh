@@ -7,7 +7,8 @@ mod support;
 use std::time::{Duration, Instant};
 
 use support::Mood;
-use support::world::{ASK_INDEX, ASK_VERSION, FILE, INDEX, KEPT_INDEX, ask_file, cargo, index, passed, sha256, world};
+use support::worker::Worker;
+use support::world::{ASK_INDEX, ASK_VERSION, FILE, INDEX, KEPT_INDEX, ask_file, cargo, day_of, index, index_of, passed, sha256, world};
 
 #[test]
 fn cargo_builds_through_it_and_the_second_fetch_is_from_the_cache() {
@@ -59,12 +60,15 @@ fn a_file_cut_off_halfway_is_an_error_and_not_kept() {
     let world = world("cut-off");
     let worker = world.worker(&[]);
     world.registry.mood(Mood::CutsOff);
-    for ask in [world.ask_file().as_str(), ASK_INDEX] {
-        assert_eq!(worker.get(ask).status, 502, "{ask}");
-    }
-    // A kept connection may have been closed just then, so each is tried twice.
-    assert_eq!((world.registry.asked(FILE), world.registry.asked(INDEX)), (2, 2));
+    assert_eq!(worker.get(ASK_INDEX).status, 502);
     assert_eq!(worker.r2.keys(""), ["tokens"]);
+    world.registry.mood(Mood::Well);
+    assert_eq!(worker.get(ASK_INDEX).status, 200);
+    world.registry.mood(Mood::CutsOff);
+    assert_eq!(worker.get(&world.ask_file()).status, 502);
+    // A kept connection may have been closed just then, so each is tried twice.
+    assert_eq!((world.registry.asked(FILE), world.registry.asked(INDEX)), (2, 3));
+    assert_eq!(worker.r2.keys(""), [KEPT_INDEX, "tokens"]);
 }
 
 #[test]
@@ -103,6 +107,7 @@ fn many_at_once_are_one_fetch() {
 fn a_fetch_goes_on_when_the_one_who_started_it_leaves() {
     let world = world("leaves");
     let worker = world.worker(&[]);
+    assert_eq!(worker.get(ASK_INDEX).status, 200);
     world.registry.hold(true);
     let first = worker.begin("GET", &world.ask_file(), &[]);
     while world.registry.asked(FILE) == 0 {
@@ -135,6 +140,159 @@ fn an_index_is_checked_when_due_and_outlives_its_registry() {
     assert_eq!((down.status, down.header("cache-control")), (502, "no-store"));
     world.registry.mood(Mood::Well);
     assert_eq!(worker.get("/cargo/index/ot/he/other").status, 404);
+}
+
+#[test]
+fn cargo_doesnt_pick_a_version_of_yesterday_and_is_told_why_it_cant_have_its_file() {
+    let world = world("hold");
+    let new = b"the file of 1.0.1";
+    // The 3 days of the first are over since midnight, and those of the second aren't.
+    world.registry.put(INDEX, index_of(&[("1.0.0", &world.file, -3), ("1.0.1", new, -2)]));
+    world.registry.put("/files/tiny-crate/tiny-crate-1.0.1.crate", new);
+    let run = |name: &str, worker: &Worker, lock: Option<&str>, args: &[&str]| {
+        let (home, app) = world.project(name, &worker.muztazh);
+        if let Some(lock) = lock {
+            std::fs::write(app.join("Cargo.lock"), lock).unwrap();
+        }
+        let out = cargo(&home, &app).env("CARGO_REGISTRIES_MUZTAZH_TOKEN", &worker.token).args(args).output().unwrap();
+        (out, std::fs::read_to_string(app.join("Cargo.lock")).unwrap_or_default())
+    };
+    let open = world.worker(&[("HOLD_SECONDS", "0")]);
+    let (out, newest) = run("open", &open, None, &["generate-lockfile"]);
+    passed(&out);
+    assert!(newest.contains("\"1.0.1\""), "{newest}");
+    assert_eq!(open.get(ASK_INDEX).body, index_of(&[("1.0.0", &world.file, -3), ("1.0.1", new, -2)]).as_bytes());
+    drop(open);
+
+    let worker = world.worker(&[]);
+    let (out, lock) = run("held", &worker, None, &["run", "--quiet"]);
+    passed(&out);
+    assert!(lock.contains("\"1.0.0\"") && !lock.contains("\"1.0.1\""), "{lock}");
+    // A lock file that names it already isn't told that there is no such version.
+    let (out, _) = run("locked", &worker, Some(&newest), &["fetch", "--locked"]);
+    let said = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        !out.status.success()
+            && said.contains("tiny-crate 1.0.1 was published at")
+            && said.contains(&format!("lets this one through at {}T00:00:00Z", day_of(1))),
+        "{said}"
+    );
+    for ask in [&ask_file("1.0.1", new), "/cargo/crates/tiny-crate/tiny-crate-1.0.1.crate"] {
+        let answer = worker.get(ask);
+        assert_eq!((answer.status, answer.header("cache-control")), (403, "no-store"), "{ask}");
+    }
+    assert_eq!(world.registry.asked("/files/tiny-crate/tiny-crate-1.0.1.crate"), 0);
+    assert_eq!(worker.r2.keys("files/"), [format!("files/{}", sha256(&world.file))]);
+
+    // Marked, the index is another file than the one in R2, and has to say so.
+    let got = worker.get(ASK_INDEX);
+    let head = worker.ask("HEAD", ASK_INDEX, &[]);
+    assert_eq!((head.header("etag"), head.header("content-length")), (got.header("etag"), got.body.len().to_string().as_str()));
+    assert_eq!(worker.ask("GET", ASK_INDEX, &[("if-none-match", got.header("etag"))]).status, 304);
+}
+
+#[test]
+fn what_is_on_the_list_is_let_through_at_once() {
+    let world = world("let-through");
+    world.registry.put(INDEX, index_of(&[("1.0.0", &world.file, 0)]));
+    let worker = world.worker(&[]);
+    // One slip in it doesn't matter to the other lines.
+    worker.r2.put("let-through", "# urgent\ncargo tiny-* 1.0.0\ncargo\n");
+    let (home, app) = world.project("app", &worker.muztazh);
+    passed(&cargo(&home, &app).env("CARGO_REGISTRIES_MUZTAZH_TOKEN", &worker.token).args(["run", "--quiet"]).output().unwrap());
+}
+
+/// What was let through by mistake is taken back, and cargo has to see that: it asks with the etag it has.
+#[test]
+fn a_change_to_the_list_is_seen_in_the_index() {
+    let world = world("let-through-changed");
+    let text = index_of(&[("1.0.0", &world.file, -9), ("1.0.1", b"one", -1), ("1.0.2", b"two", -1)]);
+    world.registry.put(INDEX, text);
+    let worker = world.worker(&[("INDEX_SECONDS", "0")]);
+    let let_through = |worker: &Worker| {
+        let got = worker.get(ASK_INDEX);
+        let text = String::from_utf8(got.body.clone()).unwrap();
+        let open = text.lines().filter(|line| line.contains("\"yanked\":false")).count();
+        (
+            open,
+            ["1.0.1", "1.0.2"].map(|version| text.lines().any(|l| l.contains(version) && l.contains("false"))),
+            got.header("etag").to_owned(),
+        )
+    };
+    worker.r2.put("let-through", "cargo tiny-crate 1.0.1\n");
+    let (open, which, first) = let_through(&worker);
+    assert_eq!((open, which), (2, [true, false]));
+    worker.r2.put("let-through", "cargo tiny-crate 1.0.2\n");
+    let (open, which, second) = let_through(&worker);
+    assert_eq!((open, which), (2, [false, true]));
+    assert_eq!(worker.ask("GET", ASK_INDEX, &[("if-none-match", &first)]).status, 200);
+    // While R2 doesn't give the list, the one from before is used.
+    worker.r2.break_one("let-through");
+    assert_eq!(let_through(&worker), (2, [false, true], second));
+}
+
+/// A version that was taken back is gone from the index first, and one of today isn't in an old index yet.
+#[test]
+fn a_file_that_the_index_doesnt_name_is_not_there() {
+    let world = world("hold-unnamed");
+    let new = b"the file of 1.0.1";
+    world.registry.put("/files/tiny-crate/tiny-crate-1.0.1.crate", new);
+    let worker = world.worker(&[]);
+    assert_eq!(worker.get(&ask_file("1.0.1", new)).status, 404);
+    // Nor is a file let through for the age of the one that had its version before.
+    world.registry.put(FILE, new);
+    let again = ask_file("1.0.0", new);
+    assert_eq!(worker.get(&again).status, 502);
+    world.registry.put(INDEX, index_of(&[("1.0.0", new, 0)]));
+    assert_eq!(worker.get(&again).status, 403);
+    assert_eq!((world.registry.asked(FILE), worker.r2.keys("files/").len()), (0, 0));
+}
+
+/// Neither may one odd time let the others through, nor keep anyone waiting.
+#[test]
+fn a_time_that_is_none_changes_nothing_for_the_other_versions() {
+    let world = world("hold-odd");
+    let odd = |time: &str| index(&[("1.0.0", &world.file)]).replace("}\n", &format!(",\"pubtime\":\"{time}\"}}\n"));
+    let marked = index_of(&[("1.0.1", b"one", 0)]);
+    for (at, time) in ["unknown", "9999-99-99T00:00:00Z", "9998-02-31T00:00:00Z"].into_iter().enumerate() {
+        world.registry.put(INDEX, format!("{}{marked}", odd(time)));
+        let worker = world.worker(&[]);
+        let got = String::from_utf8(worker.get(ASK_INDEX).body).unwrap();
+        assert!(got.lines().last().unwrap().contains("\"yanked\":true"), "{got}");
+        // The last one is a time, but for its day.
+        assert_eq!(worker.get(&world.ask_file()).status, if at == 2 { 403 } else { 200 }, "{time}");
+    }
+}
+
+/// `swc_core`'s has 17 MB.
+#[test]
+fn a_very_large_index_is_marked_too() {
+    let world = world("hold-large");
+    let worker = world.worker(&[]);
+    let many: Vec<_> = (0..95_000).map(|at| (format!("0.{at}.0"), -9)).chain([("1.0.0".to_owned(), 0)]).collect();
+    let many: Vec<_> = many.iter().map(|(version, day)| (version.as_str(), &world.file[..], *day)).collect();
+    let text = index_of(&many);
+    assert!(text.len() > 17_100_000, "{}", text.len());
+    world.registry.put(INDEX, text.clone());
+    let (start, end) = text.rsplit_once("\"yanked\":false").unwrap();
+    for _ in 0..3 {
+        let got = worker.get(ASK_INDEX);
+        assert!(got.status == 200 && got.body == format!("{start}\"yanked\":true {end}").as_bytes(), "{}", got.status);
+    }
+}
+
+/// cargo has the index before it asks for a file, and Bazel hasn't.
+#[test]
+fn a_file_is_held_too_for_who_never_asked_for_the_index() {
+    let world = world("hold-file");
+    let worker = world.worker(&[]);
+    world.registry.put(INDEX, index_of(&[("1.0.0", &world.file, 0)]));
+    assert_eq!(worker.get(&world.ask_file()).status, 403);
+    // Without the index nobody knows how new it is.
+    let worker = world.worker(&[]);
+    world.registry.mood(Mood::Down);
+    assert_eq!(worker.get(&world.ask_file()).status, 502);
+    assert_eq!(world.registry.asked(FILE), 0);
 }
 
 #[test]
@@ -211,7 +369,8 @@ fn a_version_published_again_is_another_file() {
     // Who has the old index gets the old file, and who has the new one the new file.
     assert_eq!(worker.get(&world.ask_file()).body, world.file);
     assert_eq!(worker.get(&ask_file("1.0.0", b"again")).body, b"again");
-    assert_eq!(worker.get(ASK_INDEX).header("x-cache"), "miss");
+    // For that file the new index was fetched.
+    assert_eq!(worker.get(ASK_INDEX).header("x-cache"), "checked");
     assert_eq!(worker.get(ASK_VERSION).body, b"again");
 }
 
@@ -332,6 +491,7 @@ fn a_registry_that_hangs_is_not_waited_for_when_there_is_a_copy() {
 fn a_registry_that_doesnt_begin_its_answer_is_asked_again() {
     let world = world("no-answer");
     let worker = world.worker(&[]);
+    assert_eq!(worker.get(ASK_INDEX).status, 200);
     world.registry.hold(true);
     let start = Instant::now();
     let begun = worker.begin("GET", &world.ask_file(), &[]);
