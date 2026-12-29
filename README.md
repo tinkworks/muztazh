@@ -67,8 +67,8 @@ cargo sends its token from `CARGO_REGISTRIES_MUZTAZH_TOKEN` or `cargo login --re
 
 ## What it promises
 
-- A package file whose checksum isn't the one its registry publishes is never kept, or sent to its end, nor is one that was
-  cut off or has no published checksum: the answer is a 502.
+- A package file whose checksum isn't the one its registry publishes is never kept, or sent to its end, nor is one
+  that was cut off or has no published checksum: the answer is a 502.
 - Requests for the same file at the same time are one request upstream.
 - A file that takes over 2 seconds is sent while it arrives, all but its last 64 KB, which wait for the checksum. If it
   doesn't fit, or the file is cut off, the client's download ends early, and that is an error to it. A request for a

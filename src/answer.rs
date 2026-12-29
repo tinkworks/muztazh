@@ -152,7 +152,7 @@ pub(crate) async fn file(method: &Method, asked: &HeaderMap, found: Found, share
         Part::Whole => (0, length),
         Part::Outside => {
             let mut response = text(StatusCode::RANGE_NOT_SATISFIABLE, "past the end\n".to_owned());
-            let range = HeaderValue::from_str(&format!("bytes */{}", length));
+            let range = HeaderValue::from_str(&format!("bytes */{length}"));
             response.headers_mut().insert(header::CONTENT_RANGE, range.map_err(|error| Fail::Internal(error.to_string()))?);
             return Ok(response);
         }
