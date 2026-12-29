@@ -29,7 +29,6 @@ pub(crate) enum Mood {
 struct State {
     /// The content, and header lines of the file's own.
     files: HashMap<String, (Vec<u8>, String)>,
-    moved: HashMap<String, String>,
     asked: Vec<String>,
     mood: Mood,
     held: bool,
@@ -46,7 +45,7 @@ impl Registry {
     pub(crate) fn start() -> Registry {
         let listener = TcpListener::bind("127.0.0.1:0").expect("a port");
         let url = format!("http://{}", listener.local_addr().expect("its address"));
-        let state = State { files: HashMap::new(), moved: HashMap::new(), asked: Vec::new(), mood: Mood::Well, held: false };
+        let state = State { files: HashMap::new(), asked: Vec::new(), mood: Mood::Well, held: false };
         let registry = Registry { url, state: Arc::new((Mutex::new(state), Condvar::new())) };
         let served = registry.clone();
         std::thread::spawn(move || {
@@ -62,13 +61,9 @@ impl Registry {
         self.put_with(path, bytes, "");
     }
 
-    /// `headers` are whole lines, each with its line end.
+    /// `headers` are whole lines, each with its line end. With a `location` the answer is a redirect.
     pub(crate) fn put_with(&self, path: &str, bytes: impl Into<Vec<u8>>, headers: &str) {
         self.state.0.lock().unwrap().files.insert(path.to_owned(), (bytes.into(), headers.to_owned()));
-    }
-
-    pub(crate) fn send_on(&self, path: &str, to: &str) {
-        self.state.0.lock().unwrap().moved.insert(path.to_owned(), to.to_owned());
     }
 
     pub(crate) fn mood(&self, mood: Mood) {
@@ -93,20 +88,19 @@ impl Registry {
 
     fn serve(&self, mut stream: TcpStream) {
         let Some((path, headers)) = head(&stream) else { return };
-        let (found, moved, mood) = {
+        let (found, mood) = {
             let mut state = self.state.0.lock().unwrap();
             state.asked.push(path.clone());
             let state = self.state.1.wait_while(state, |s| s.held).unwrap();
-            (state.files.get(&path).cloned(), state.moved.get(&path).cloned(), state.mood)
+            (state.files.get(&path).cloned(), state.mood)
         };
         let close = "connection: close\r\n";
         let _ = match found {
             _ if mood == Mood::Down => write!(stream, "HTTP/1.1 503 Down\r\n{close}content-length: 0\r\n\r\n"),
-            None if moved.is_some() => {
-                let to = moved.unwrap_or_default();
-                write!(stream, "HTTP/1.1 303 There\r\n{close}location: {to}\r\ncontent-length: 0\r\n\r\n")
-            }
             None => write!(stream, "HTTP/1.1 404 No\r\n{close}content-length: 0\r\n\r\n"),
+            Some((_, own)) if own.starts_with("location:") => {
+                write!(stream, "HTTP/1.1 303 There\r\n{close}{own}content-length: 0\r\n\r\n")
+            }
             Some((bytes, own)) => {
                 let etag = format!("\"{}-{:?}\"", bytes.len(), bytes.iter().map(|b| u32::from(*b)).sum::<u32>());
                 if headers.get("if-none-match") == Some(&etag) {

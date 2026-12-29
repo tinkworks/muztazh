@@ -185,7 +185,7 @@ fn a_list_of_versions_is_checked_when_due_and_its_checksum_fits_it() {
     assert_eq!(world.central.asked(&format!("/{LIST}.sha1")), 0);
     world.central.put(&format!("/{LIST}"), "<html>Back soon</html>");
     let stale = get(&muztazh, "central", LIST);
-    assert_eq!((stale.status, stale.header("x-cache"), stale.body), (200, "stale", newer.into_bytes()));
+    assert_eq!((stale.status, stale.header("x-cache"), &stale.body[..]), (200, "stale", newer.as_bytes()));
 }
 
 #[test]
@@ -217,7 +217,7 @@ fn not_there_is_kept_for_a_while_and_an_upstream_that_is_down_is_never_not_there
 fn the_plugin_portal_sends_on_to_central_and_to_nowhere_else() {
     let world = world("maven-sent-on");
     let muztazh = world.muztazh(&[]);
-    world.plugins.send_on(&format!("/{JAR}"), &format!("{}/{JAR}", world.central.url));
+    world.plugins.put_with(&format!("/{JAR}"), "", &format!("location: {}/{JAR}\r\n", world.central.url));
     assert_eq!(get(&muztazh, "gradle-plugins", JAR).body, JAR_TEXT.as_bytes());
     // The same file: Central isn't asked again, nor is the portal.
     assert_eq!(get(&muztazh, "central", JAR).header("x-cache"), "hit");
@@ -232,10 +232,10 @@ fn the_plugin_portal_sends_on_to_central_and_to_nowhere_else() {
 
     let stranger = Registry::start();
     stranger.put_with(&format!("/{POM}"), "x", &format!("x-checksum-sha1: {}\r\n", sha1("x")));
-    world.plugins.send_on(&format!("/{POM}"), &format!("{}/{POM}", stranger.url));
+    world.plugins.put_with(&format!("/{POM}"), "", &format!("location: {}/{POM}\r\n", stranger.url));
     assert_eq!(get(&strict, "gradle-plugins", POM).status, 502);
     // Nor to another path of a repository that is known.
-    world.plugins.send_on(&format!("/{POM}"), &format!("{}/{JAR}", world.central.url));
+    world.plugins.put_with(&format!("/{POM}"), "", &format!("location: {}/{JAR}\r\n", world.central.url));
     assert_eq!(get(&strict, "gradle-plugins", POM).status, 502);
     assert_eq!(stranger.asked_at_all(), 0);
 }
