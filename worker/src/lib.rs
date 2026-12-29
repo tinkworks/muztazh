@@ -67,6 +67,7 @@ fn or_say(response: Result<Response, Fail>) -> Result<Response, JsValue> {
 }
 
 async fn check_and_pass_on(request: &Request, env: &Env, context: &Context) -> Result<Response, Fail> {
+    let start = now();
     if !matches!(request.method().as_str(), "GET" | "HEAD") {
         let response = text(405, "only GET and HEAD\n")?;
         response.headers().set("allow", "GET, HEAD")?;
@@ -87,7 +88,6 @@ async fn check_and_pass_on(request: &Request, env: &Env, context: &Context) -> R
     if let Some(why) = who.refusal() {
         return refuse(&why);
     }
-    let start = now();
     let asked = Asked::read(&path);
     let registry = asked.as_ref().map_or("-", Asked::registry);
     let response = if path == "/cargo/index/config.json" {

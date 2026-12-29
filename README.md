@@ -121,18 +121,19 @@ doesn't answer).
 
 ### Metrics
 
-Each request of a client is a line in Cloudflare's Analytics Engine, in the dataset `muztazh`, for 3 months. Requests
-without a good token are only in Cloudflare's own numbers.
+Each `GET` and `HEAD` of a client is a line in Cloudflare's Analytics Engine, in the dataset `muztazh`, for 3 months.
+Only in Cloudflare's own numbers are `/healthz`, requests without a good token, and all of them while the list of tokens
+can't be read: nobody knows then whose they are.
 
 | Column | What |
 | --- | --- |
 | `blob1` | the client's name |
 | `blob2` | `GET` or `HEAD` |
 | `blob3` | the registry: `crates`, `central`, `google`, `gradle-plugins`, or `-` for any other path |
-| `blob4` | the status: 403 is a version that is held, 502 a registry that failed |
+| `blob4` | the status: 403 is a version that is held, 502 a registry that failed, was too slow or sent a wrong file, 500 a fault here |
 | `blob5` | where the answer came from, as in `x-cache`, or `-` |
-| `double1` | milliseconds until the answer began |
-| `double2` | the bytes of the answer, or 0 if that wasn't known |
+| `double1` | milliseconds from the request until the answer began |
+| `double2` | the bytes of the answer. 0 for a `HEAD`, for a file whose registry doesn't say, and for what muztazh writes itself |
 
 What each registry's requests found in the last day, by its
 [SQL API](https://developers.cloudflare.com/analytics/analytics-engine/sql-api/):

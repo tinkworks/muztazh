@@ -239,6 +239,9 @@ fn each_request_of_a_client_is_a_line_of_the_metrics() {
     assert!(line("GET", "/nothing", &[]).starts_with("ci GET - 404 - "));
     world.registry.mood(support::Mood::Down);
     assert!(line("GET", "/maven/central/a/b/1/b-1.jar", &[]).starts_with("ci GET central 502 - "));
+    for (repo, path) in [("google", "/maven/google/a/b/1/b-1.jar"), ("gradle-plugins", "/maven/gradle-plugins/a/b/1/b-1.jar")] {
+        assert!(line("GET", path, &[]).starts_with(&format!("ci GET {repo} 502 - ")));
+    }
     // Who has no token can't fill them.
     let nobody = worker.muztazh.get(&file, &[]);
     assert_eq!((nobody.status, nobody.header("x-metrics")), (401, "[]"));
@@ -247,6 +250,29 @@ fn each_request_of_a_client_is_a_line_of_the_metrics() {
     assert_eq!(broken.get(&file).status, 502);
     world.registry.mood(support::Mood::Well);
     assert_eq!(broken.get(&file).body, world.file);
+}
+
+/// The time is all that the client waited, for the list of tokens too.
+#[test]
+fn the_metrics_have_the_time_a_client_waited() {
+    let world = world("metrics-time");
+    let worker = world.worker(&[("SHOW_METRICS", "yes")]);
+    // The second is a little less, because the request takes a moment to get there.
+    let (wait, least) = (Duration::from_millis(700), Duration::from_millis(500));
+    let time = |path: &str, hold: &dyn Fn(bool)| {
+        hold(true);
+        let (start, begun) = (Instant::now(), worker.begin("GET", path, &[]));
+        #[expect(clippy::disallowed_methods, reason = "the time itself is what is tested")]
+        std::thread::sleep(wait);
+        hold(false);
+        let answer = begun.end();
+        let points: serde_json::Value = serde_json::from_str(answer.header("x-metrics")).unwrap();
+        let time = Duration::from_secs_f64(points[0]["doubles"][0].as_f64().unwrap() / 1000.0);
+        assert!(answer.status == 200 && time <= start.elapsed(), "{} {time:?}", answer.status);
+        time
+    };
+    assert!(time(CONFIG, &|held| worker.r2.hold(held)) > least);
+    assert!(time(&world.ask_file(), &|held| world.registry.hold(held)) > least);
 }
 
 /// Analytics Engine takes an index of 96 bytes at most, and a name may have 100.
