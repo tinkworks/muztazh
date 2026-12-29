@@ -45,6 +45,9 @@ pub(crate) async fn run(config: Config) -> Result<(), String> {
     if tokens.is_none() && !config.listen.ip().is_loopback() {
         return Err(format!("{} can be reached from outside: --tokens must say who may ask", config.listen));
     }
+    if config.url.is_none() && config.listen.ip().is_unspecified() {
+        return Err(format!("{} is no address a client can use: --url must say which one is", config.listen));
+    }
     let store = Store::open(&config.dir).map_err(|error| format!("{}: {error}", config.dir.display()))?;
     let cargo = Cargo::new(config.cargo, Arc::new(store), Arc::new(Upstream::new()?))?;
     // Before the line that says it listens: who reads that line may send the signal at once.
@@ -104,7 +107,9 @@ impl Server {
             _ if path == "/healthz" => answer::text(StatusCode::OK, "ok\n".to_owned()),
             None => refuse(),
             Some(_) if method != Method::GET && method != Method::HEAD => {
-                answer::text(StatusCode::METHOD_NOT_ALLOWED, "only GET and HEAD\n".to_owned())
+                let mut response = answer::text(StatusCode::METHOD_NOT_ALLOWED, "only GET and HEAD\n".to_owned());
+                response.headers_mut().insert(header::ALLOW, HeaderValue::from_static("GET, HEAD"));
+                response
             }
             Some(_) => self.file(&request, &path).await.unwrap_or_else(|fail| {
                 if !matches!(fail, Fail::Missing) {

@@ -9,6 +9,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde::Deserialize;
+use tokio::time::timeout;
 
 use crate::answer::{Found, Source};
 use crate::fail::Fail;
@@ -22,7 +23,13 @@ const MAX_INDEX: u64 = 64 << 20;
 const MAX_CRATE: u64 = 512 << 20;
 /// Seconds without asking an upstream that just failed about an index that is here: a build asks for hundreds, and
 /// would wait for each.
-const REST: u64 = 10;
+const REST: u64 = 30;
+/// The longest an index is waited for when there is a copy to answer with, and when there is none. cargo gives up
+/// after 30 s.
+const WAIT_WITH_COPY: Duration = Duration::from_secs(5);
+const WAIT: Duration = Duration::from_secs(25);
+/// The longest a crate file may take: one that trickles in must not hold up all who ask for it for ever.
+const WAIT_FILE: Duration = Duration::from_secs(600);
 
 pub(crate) struct Config {
     pub(crate) index: String,
@@ -74,6 +81,11 @@ fn index_path(name: &str) -> String {
         3 => format!("3/{}/{name}", &name[..1]),
         _ => format!("{}/{}/{name}", &name[..2], &name[2..4]),
     }
+}
+
+/// Under which key the store has the record of a crate's index file.
+fn key(lower: &str) -> String {
+    format!("cargo/{}", index_path(lower))
 }
 
 /// The version that `NAME-VERSION.crate` names, for a crate called `name`.
@@ -163,33 +175,30 @@ impl Cargo {
         Ok(Found { file, length, etag, content_type: "application/gzip", max_age: None, source })
     }
 
-    /// The SHA-256 the index has for a version. One it doesn't have may be newer than the copy here, so upstream is
-    /// asked once more before the answer is no.
+    /// The SHA-256 the index has for a version. It never changes, so an index kept here will do however old it is.
+    /// A version that isn't in it may be newer, so upstream is asked before the answer is no.
     async fn checksum(&self, name: &str, version: &str) -> Result<String, Fail> {
         let lower = name.to_ascii_lowercase();
-        for again in [false, true] {
-            let (record, source) = self.record(&lower, again).await?;
-            let text = self.inner.read(&record.sha256).await?;
-            let versions = versions(&text, &lower).map_err(|why| Fail::Internal(format!("the index of {lower}: {why}")))?;
-            // By the exact name: `Serde` is no crate, though its index file is found.
-            if let Some(found) = versions.into_iter().find(|v| v.name == name && v.vers == version) {
-                return Ok(found.cksum);
-            }
-            match source {
-                Source::Hit => {}
-                Source::Stale => return Err(Fail::Upstream(format!("{name} {version} isn't in the index kept here"))),
-                Source::Miss | Source::Checked => break,
-            }
+        if let Some(record) = self.inner.store.record(&key(&lower)).await?
+            && let Some(sha256) = self.inner.find(&record, name, version).await?
+        {
+            return Ok(sha256);
         }
-        Err(Fail::Missing)
+        let (record, source) = self.record(&lower, true).await?;
+        match self.inner.find(&record, name, version).await? {
+            Some(sha256) => Ok(sha256),
+            None if source == Source::Stale => Err(Fail::Upstream(format!("{name} {version} isn't in the index kept here"))),
+            None => Err(Fail::Missing),
+        }
     }
 
     /// The record of a crate's index file, asking upstream when it is due, or when `now_please`.
     async fn record(&self, lower: &str, now_please: bool) -> Result<(Record, Source), Fail> {
-        let key = format!("cargo/{}", index_path(lower));
+        let key = key(lower);
         if !now_please
             && let Some(record) = self.inner.store.record(&key).await?
             && now().saturating_sub(record.checked) < self.inner.ttl
+            && self.inner.store.blob(&record.sha256).await?.is_some()
         {
             return Ok((record, Source::Hit));
         }
@@ -203,12 +212,15 @@ impl Inner {
         self.store.blob(sha256).await?.ok_or_else(|| Fail::Internal(format!("{sha256} is gone from the store")))
     }
 
-    async fn read(&self, sha256: &str) -> Result<Vec<u8>, Fail> {
+    /// The SHA-256 that an index file kept here has for a version, if the file is here and has it.
+    async fn find(&self, record: &Record, name: &str, version: &str) -> Result<Option<String>, Fail> {
         use tokio::io::AsyncReadExt as _;
-        let (mut file, _) = self.blob(sha256).await?;
+        let Some((mut file, _)) = self.store.blob(&record.sha256).await? else { return Ok(None) };
         let mut text = Vec::new();
         file.read_to_end(&mut text).await?;
-        Ok(text)
+        let versions = versions(&text, &name.to_ascii_lowercase()).unwrap_or_default();
+        // By the exact name: `Serde` is no crate, though its index file is found.
+        Ok(versions.into_iter().find(|v| v.name == name && v.vers == version).map(|v| v.cksum))
     }
 
     async fn fetch_crate(&self, url: &str, sha256: &str) -> Result<(), Fail> {
@@ -216,7 +228,9 @@ impl Inner {
         if self.store.blob(sha256).await?.is_some() {
             return Ok(());
         }
-        match self.upstream.get(url, &Known::default(), MAX_CRATE, &self.store).await? {
+        let get = self.upstream.get(url, &Known::default(), MAX_CRATE, &self.store);
+        let late = |_| Fail::Upstream(format!("{url}: not all of it came in {} s", WAIT_FILE.as_secs()));
+        match timeout(WAIT_FILE, get).await.map_err(late)?? {
             Got::Same => Err(Fail::Upstream(format!("{url}: not modified, though nothing was named"))),
             Got::File { file, .. } => match self.store.keep(*file, Some(sha256)).await {
                 Err(Fail::Mismatch(why)) => Err(Fail::Mismatch(format!("{url}: {why}"))),
@@ -237,14 +251,18 @@ impl Inner {
         {
             return Ok((record.clone(), Source::Stale));
         }
-        match self.ask_index(key, lower, kept).await {
-            Err(Fail::Upstream(why)) => {
-                self.resting.store(now() + REST, Ordering::Relaxed);
-                eprintln!("muztazh: {why}");
-                usable.map(|record| (record, Source::Stale)).ok_or(Fail::Upstream(why))
-            }
-            other => other,
+        let wait = if usable.is_some() { WAIT_WITH_COPY } else { WAIT };
+        let late = |_| Fail::Upstream(format!("the index of {lower}: no answer in {} s", wait.as_secs()));
+        let fail = match timeout(wait, self.ask_index(key, lower, kept)).await.map_err(late).flatten() {
+            Err(fail @ (Fail::Upstream(_) | Fail::Internal(_))) => fail,
+            other => return other,
+        };
+        if matches!(fail, Fail::Upstream(_)) {
+            self.resting.store(now() + REST, Ordering::Relaxed);
         }
+        let Some(record) = usable else { return Err(fail) };
+        eprintln!("muztazh: {fail}");
+        Ok((record, Source::Stale))
     }
 
     async fn ask_index(&self, key: &str, lower: &str, kept: Option<Record>) -> Result<(Record, Source), Fail> {
@@ -258,13 +276,16 @@ impl Inner {
                 let record = kept.ok_or_else(|| Fail::Upstream(format!("{url}: not modified, though nothing was named")))?;
                 (Record { checked, ..record }, Source::Checked)
             }
-            Got::File { file, etag, last_modified } => {
+            Got::File { mut file, etag, last_modified } => {
+                versions(&file.read().await?, lower).map_err(|why| Fail::Upstream(format!("{url}: not an index file: {why}")))?;
                 let sha256 = self.store.keep(*file, None).await?;
-                versions(&self.read(&sha256).await?, lower).map_err(|why| Fail::Upstream(format!("{url}: not an index file: {why}")))?;
                 (Record { sha256, etag, last_modified, checked }, Source::Miss)
             }
         };
-        self.store.set_record(key, &record).await?;
+        // A full disk loses the note, not the answer: the next request asks upstream again.
+        if let Err(error) = self.store.set_record(key, &record).await {
+            eprintln!("muztazh: the record of {key}: {error}");
+        }
         Ok((record, source))
     }
 }

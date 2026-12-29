@@ -75,6 +75,11 @@ impl Registry {
         self.state.0.lock().unwrap().asked.iter().filter(|p| *p == path).count()
     }
 
+    /// How many requests came, for any path.
+    pub(crate) fn asked_at_all(&self) -> usize {
+        self.state.0.lock().unwrap().asked.len()
+    }
+
     fn serve(&self, mut stream: TcpStream) {
         let Some((path, headers)) = head(&stream) else { return };
         let (found, mood) = {

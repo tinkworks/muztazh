@@ -4,6 +4,7 @@ mod support;
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
+use std::time::{Duration, Instant};
 
 use sha2::{Digest as _, Sha256};
 use support::{Mood, Muztazh, Registry, files_in, scratch};
@@ -151,11 +152,19 @@ fn many_at_once_are_one_fetch() {
     let muztazh = world.muztazh(&[]);
     assert_eq!(muztazh.get(ASK_INDEX, &[]).status, 200);
     world.registry.hold(true);
+    let about_to_ask = std::sync::Barrier::new(41);
     std::thread::scope(|scope| {
-        let asking: Vec<_> = (0..40).map(|_| scope.spawn(|| muztazh.get(ASK_FILE, &[]))).collect();
+        let ask = || {
+            about_to_ask.wait();
+            muztazh.get(ASK_FILE, &[])
+        };
+        let asking: Vec<_> = (0..40).map(|_| scope.spawn(ask)).collect();
+        about_to_ask.wait();
         while world.registry.asked(FILE) == 0 {
             std::thread::yield_now();
         }
+        // Time for the other 39 to arrive while the first waits.
+        std::thread::sleep(Duration::from_millis(300));
         world.registry.hold(false);
         for answer in asking {
             assert_eq!(answer.join().unwrap().body, world.file);
@@ -203,13 +212,78 @@ fn parts_and_conditions() {
     assert_eq!((part.status, &part.body[..]), (206, &world.file[10..20]));
     assert_eq!(part.header("content-range"), format!("bytes 10-19/{}", world.file.len()));
     assert_eq!(muztazh.get(ASK_FILE, &[("range", "bytes=10-19"), ("if-range", "\"old\"")]).status, 200);
-    assert_eq!(muztazh.get(ASK_FILE, &[("range", "bytes=9999999-")]).status, 416);
+    let outside = muztazh.get(ASK_FILE, &[("range", "bytes=9999999-")]);
+    assert_eq!((outside.status, outside.header("cache-control")), (416, "no-store"));
     let same = muztazh.get(ASK_FILE, &[("if-none-match", &etag)]);
     assert_eq!((same.status, same.body.len()), (304, 0));
     let head = muztazh.ask("HEAD", ASK_FILE, &[]);
     assert_eq!((head.status, head.body.len()), (200, 0));
     assert_eq!(head.header("content-length"), world.file.len().to_string());
-    assert_eq!(muztazh.ask("PUT", ASK_FILE, &[]).status, 405);
+    assert_eq!(muztazh.ask("HEAD", ASK_FILE, &[("range", "bytes=10-19")]).status, 200);
+    let put = muztazh.ask("PUT", ASK_FILE, &[]);
+    assert_eq!((put.status, put.header("allow")), (405, "GET, HEAD"));
+}
+
+#[test]
+fn a_kept_crate_outlives_its_index() {
+    let world = world("outlives");
+    let store = ["--index-ttl", "0", "--stale-limit", "0"];
+    let muztazh = world.muztazh(&store);
+    assert_eq!(muztazh.get(ASK_FILE, &[]).status, 200);
+    world.registry.mood(Mood::Down);
+    assert_eq!(muztazh.get(ASK_INDEX, &[]).status, 502);
+    let kept = muztazh.get(ASK_FILE, &[]);
+    assert_eq!((kept.status, kept.header("x-cache"), kept.body), (200, "hit", world.file));
+}
+
+#[test]
+fn a_file_lost_from_the_store_is_fetched_again() {
+    let world = world("lost");
+    let muztazh = world.muztazh(&[]);
+    for ask in [ASK_FILE, ASK_INDEX] {
+        assert_eq!(muztazh.get(ASK_FILE, &[]).status, 200);
+        std::fs::remove_dir_all(world.dir.join("store/blobs")).unwrap();
+        let answer = muztazh.get(ask, &[]);
+        assert_eq!((answer.status, answer.header("x-cache")), (200, "miss"), "{ask}");
+    }
+}
+
+#[test]
+fn a_page_that_is_no_index_is_not_kept() {
+    let world = world("page");
+    let muztazh = world.muztazh(&[]);
+    world.registry.put(INDEX, "<html>Back soon</html>");
+    assert_eq!(muztazh.get(ASK_INDEX, &[]).status, 502);
+    assert_eq!(files_in(&world.dir.join("store/blobs")), 0);
+}
+
+#[test]
+fn a_record_that_cant_be_written_is_no_reason_to_fail() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let world = world("full");
+    let muztazh = world.muztazh(&["--index-ttl", "0"]);
+    assert_eq!(muztazh.get(ASK_INDEX, &[]).status, 200);
+    let records = world.dir.join("store/records/cargo/ti/ny");
+    std::fs::set_permissions(&records, std::fs::Permissions::from_mode(0o555)).unwrap();
+    let answer = muztazh.get(ASK_INDEX, &[]);
+    std::fs::set_permissions(&records, std::fs::Permissions::from_mode(0o755)).unwrap();
+    assert_eq!((answer.status, answer.header("x-cache")), (200, "checked"));
+}
+
+#[test]
+fn a_registry_that_hangs_is_not_waited_for_when_there_is_a_copy() {
+    let world = world("hangs");
+    let muztazh = world.muztazh(&["--index-ttl", "0"]);
+    assert_eq!(muztazh.get(ASK_INDEX, &[]).status, 200);
+    world.registry.hold(true);
+    let start = Instant::now();
+    for _ in 0..3 {
+        assert_eq!(muztazh.get(ASK_INDEX, &[]).header("x-cache"), "stale");
+    }
+    // cargo gives up after 30 s. The second and third don't ask.
+    assert!(start.elapsed() < Duration::from_secs(15), "{:?}", start.elapsed());
+    assert_eq!(world.registry.asked(INDEX), 2);
+    world.registry.hold(false);
 }
 
 #[test]
@@ -227,7 +301,7 @@ fn paths_that_name_no_crate_ask_nobody() {
     ] {
         assert_eq!(muztazh.get(path, &[]).status, 404, "{path}");
     }
-    assert_eq!(world.registry.asked(INDEX), 0);
+    assert_eq!(world.registry.asked_at_all(), 0);
 }
 
 #[test]

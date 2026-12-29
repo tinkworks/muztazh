@@ -119,12 +119,14 @@ pub(crate) async fn file(method: &Method, asked: &HeaderMap, found: Found, share
     }
     response = response.header(header::ACCEPT_RANGES, "bytes").header(header::CONTENT_TYPE, found.content_type);
     // With an `If-Range` for another version, a part would be glued to the wrong rest.
-    let range = asked(header::RANGE).filter(|_| asked(header::IF_RANGE).is_none_or(|tag| tag == found.etag));
+    let range = asked(header::RANGE).filter(|_| method == Method::GET && asked(header::IF_RANGE).is_none_or(|tag| tag == found.etag));
     let (start, count) = match part(range, found.length) {
         Part::Whole => (0, found.length),
         Part::Outside => {
-            let range = format!("bytes */{}", found.length);
-            return finish(response.status(StatusCode::RANGE_NOT_SATISFIABLE).header(header::CONTENT_RANGE, range), None);
+            let mut response = text(StatusCode::RANGE_NOT_SATISFIABLE, "past the end\n".to_owned());
+            let range = HeaderValue::from_str(&format!("bytes */{}", found.length));
+            response.headers_mut().insert(header::CONTENT_RANGE, range.map_err(|error| Fail::Internal(error.to_string()))?);
+            return Ok(response);
         }
         Part::Some(start, count) => {
             let range = format!("bytes {start}-{}/{}", start + count - 1, found.length);

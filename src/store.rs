@@ -50,6 +50,12 @@ impl Incoming {
         self.hash.update(bytes);
         self.file.write_all(bytes).await
     }
+
+    /// All that was written, to check it before it is kept.
+    pub(crate) async fn read(&mut self) -> io::Result<Vec<u8>> {
+        self.file.flush().await?;
+        tokio::fs::read(&self.path).await
+    }
 }
 
 /// Whether `text` is a SHA-256 as this program writes it. A blob's name always is: it becomes a path.
@@ -111,7 +117,8 @@ impl Store {
             return Err(Fail::Mismatch(format!("its SHA-256 is {sha256}, and the index says {expected}")));
         }
         incoming.file.flush().await?;
-        // Before the name, or a power cut could leave the name with less than the content.
+        // Before the name, or a power cut could leave the name with less than the content. The name itself may be lost
+        // with the power: then the file is fetched again.
         incoming.file.sync_all().await?;
         let path = self.blob_path(&sha256);
         if let Some(parent) = path.parent() {

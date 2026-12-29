@@ -118,9 +118,9 @@ mod tests {
             }
         };
         assert!(tokio::time::timeout(std::time::Duration::ZERO, flights.run("a", work)).await.is_err());
-        gate.add_permits(1);
-        // Joins the first's work, or starts anew once it has ended.
-        let second = flights.run("a", async { Ok(1) }).await;
+        // Had the first's work ended with its caller, the second's own would run, and fail.
+        let open = async { gate.add_permits(1) };
+        let (second, ()) = tokio::join!(flights.run("a", async { Err(Fail::Missing) }), open);
         assert_eq!(second, Ok(1));
     }
 }

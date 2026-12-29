@@ -75,7 +75,8 @@ package is gone.
 - Clients send tokens in three ways (cargo: the bare header; npm: `Bearer`; the rest: `Basic`). All three work.
 - **CloudFront removes `Authorization` from a `GET` unless told otherwise, and a cached file never reaches the
   server.** So the token has to be checked at the edge, by a CloudFront Function with the hashes in its key-value
-  store. Until that exists, answers to a token are marked `private`, which CloudFront doesn't cache.
+  store. Until that exists, answers to a token are marked `private`, which CloudFront doesn't cache as long as the
+  cache policy's minimum TTL is 0. With a higher one it would, and hand them to anyone: the minimum has to be 0.
 - **mek's jobs hold no secret.** `mek job` adds the token from outside the command, as it does for grotz's key.
 - **Pull requests from forks get no token**, because GitHub gives them no secrets. They use the public registries.
 

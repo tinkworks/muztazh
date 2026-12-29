@@ -38,12 +38,11 @@ rewrite static.crates.io/crates/([^/]+)/([^/]+\.crate) http://127.0.0.1:8080/car
 
 ## With tokens
 
-An address other people can reach needs `--tokens FILE`, or it won't start. A line for each client, the name and the
-SHA-256 of its token:
+An address other people can reach needs `--tokens FILE`, or it won't start. The file has a line for each client: a name,
+a space, and the SHA-256 of its token, as `printf %s "$TOKEN" | shasum -a 256` writes it.
 
-```
-laptop 9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08
-```
+`--url` is the address clients use, when it isn't the one after `--listen`. cargo is told to fetch crate files, and to
+send its token, there. With `--listen 0.0.0.0:…` it is needed.
 
 cargo sends its token from `CARGO_REGISTRIES_MUZTAZH_TOKEN` or `cargo login --registry muztazh`.
 
@@ -51,7 +50,7 @@ cargo sends its token from `CARGO_REGISTRIES_MUZTAZH_TOKEN` or `cargo login --re
 
 - A file whose SHA-256 isn't the index's is never sent or kept, nor is one that was cut off: the answer is a 502.
 - Requests for the same file at the same time are one request upstream.
-- While upstream is down, what is here is still served; an index for at most 7 days after its last check (`--stale-limit`).
+- While upstream is down, what is here is still served: a crate file always, an index for at most 7 days after its last check (`--stale-limit`).
 
 ## Limits
 
