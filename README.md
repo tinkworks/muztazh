@@ -36,8 +36,8 @@ export MUZTAZH_URL=http://127.0.0.1:8080
 ```
 
 The first writes an init script into `~/.gradle/init.d`. Maven Central, Google's repository and the plugin portal now
-come through muztazh, for every build, whichever way it names them. Other repositories are left alone. `MUZTAZH_TOKEN` is sent if it is set. A plugin that `settings.gradle`
-itself uses still comes from the portal directly, unless its `pluginManagement` lists repositories.
+come through muztazh, for every build, whichever way it names them. Other repositories are left alone. `MUZTAZH_TOKEN`
+is sent if it is set. A plugin that `settings.gradle` itself uses still comes from the portal directly, unless its `pluginManagement` lists repositories.
 
 For anything else, the addresses are `/maven/central/`, `/maven/google/` and `/maven/gradle-plugins/`.
 
@@ -70,7 +70,8 @@ cargo sends its token from `CARGO_REGISTRIES_MUZTAZH_TOKEN` or `cargo login --re
   cut off or has no published checksum: the answer is a 502.
 - Requests for the same file at the same time are one request upstream.
 - While upstream is down, what is here is still served: a package file always, an index for at most 7 days after its
-  last check (`--stale-limit`). "No such file" from a Maven repository is kept too, for at most a day, because builds ask one repository after another.
+  last check (`--stale-limit`). "No such file" from a Maven repository is kept too, for at most a day,
+  because builds ask one repository after another.
 - A package file that is here is served even after its registry has removed it.
 
 ## Limits
