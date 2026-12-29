@@ -17,13 +17,13 @@ use crate::cargo::{self, index_path};
 use crate::cloudflare::{Bucket, Env, Kept, State, now, object, within};
 use crate::fail::{Fail, said};
 use crate::file::{Begun, MAX_SUM, Opened, in_header, open, published_at};
-use crate::hold::Hold;
+use crate::hold::{Hold, is_time};
 use crate::maven::{self, Kind};
 use crate::upstream::{self, Got, Known, body, length};
 
 /// The largest index file or list of versions taken. crates.io's largest, `swc_core`'s, had 17 MB in December 2026. An
-/// instance has 128 MB, and one is in it twice.
-pub(crate) const MAX_INDEX: u32 = 40 << 20;
+/// instance has 128 MB, and an index is in it twice for each request that has it marked at the same time.
+pub(crate) const MAX_INDEX: u32 = 32 << 20;
 /// The largest file taken whose length its registry doesn't say: R2 has to know it before.
 const MAX_UNSAID: u32 = 32 << 20;
 /// Milliseconds all of an index may take, each time it is tried.
@@ -43,6 +43,7 @@ const DAY: f64 = 24.0 * 3600.0;
 /// that is new and isn't seen stays in the list, and its files are held.
 const MAX_LINES: usize = 40;
 const MAX_ASKED: usize = 80;
+const MAX_NOTE: usize = 4_000;
 /// Under this name R2 has beside an index when its newest version was published, and beside a list of Maven's the versions
 /// that were new then.
 pub(crate) const NEWEST: &str = "newest";
@@ -270,7 +271,8 @@ impl Inner {
             }
             Kind::Sum(sum) => {
                 let url = &maven.url(&self.env)?;
-                let check = async |text: &[u8]| wrong(url, sum.read(text).map(|_| None).ok_or_else(|| "not a checksum".to_owned()));
+                let check =
+                    async |text: &[u8]| wrong(url, sum.read(text).map(|_| Some(String::new())).ok_or_else(|| "not a checksum".to_owned()));
                 self.index(url, key, MAX_SUM, check).await?
             }
             // Worked out from the list here.
@@ -286,8 +288,8 @@ impl Inner {
     /// Asked for only when the list has changed since: it doesn't have these times itself.
     async fn new_ones(&self, list: &maven::Asked, text: &str) -> Result<Option<String>, Fail> {
         let Some(hold) = Hold::now(&self.env).await? else { return Ok(None) };
-        if maven::updated(text).is_some_and(|at| !hold.is_new(&at)) {
-            return Ok(None);
+        if maven::updated(text).is_some_and(|at| is_time(&at) && !hold.is_new(&at)) {
+            return Ok(Some(String::new()));
         }
         let versions = maven::versions(text);
         // One that is new may follow another that is.
@@ -309,11 +311,15 @@ impl Inner {
             }
             look = next;
         }
-        Ok((!new.is_empty()).then(|| new.join(" ")))
+        // R2 has a few KB for notes.
+        let mut left = MAX_NOTE;
+        new.retain(|one| left.checked_sub(one.len() + 1).inspect(|less| left = *less).is_some());
+        Ok(Some(new.join(" ")))
     }
 
-    /// Fetches what changes, if it isn't the copy here. `check` returns what is noted as `NEWEST` beside it. Returns where
-    /// upstream sends on to instead, if it does.
+    /// Fetches what changes, if it isn't the copy here. `check` returns what is noted as `NEWEST` beside it; without that
+    /// note, as from a time when nothing was held, a copy is fetched again. Returns where upstream sends on to instead, if
+    /// it does.
     async fn index(
         &self,
         url: &str,
@@ -324,6 +330,7 @@ impl Inner {
         let (files, check) = (&self.env.files(), &check);
         let known = there(files, key)
             .await
+            .filter(|kept| kept.note(NEWEST).is_some())
             .map_or_else(Known::default, |kept| Known { etag: kept.note("etag"), last_modified: kept.note("last-modified") });
         upstream::get(url, &known, WAIT_INDEX, |got| async move {
             let response = match got {

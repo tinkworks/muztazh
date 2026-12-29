@@ -151,7 +151,8 @@ A version is let through 3 days after it was published, because most malicious r
 - **A list lets versions through at once**: urgent fixes, and packages of our own. It is the object `let-through` in R2,
   with a line for each, `cargo NAME VERSION` or `maven GROUP:ARTIFACT VERSION`. It is read again after a minute, and an
   index may be in the cache for 5. Without the list nothing is let through early.
-- The index says when a file's version was published. Where it isn't in R2 yet, it is fetched before the file.
+- The index says when a file's version was published. Where it isn't in R2 yet, it is fetched before the file. A file
+  that the index doesn't name isn't given out, even if its registry still has it: it may have been taken back.
 - It guards updates made through muztazh, and isn't a wall: a build that uses the public registries isn't held.
 
 Maven's lists of versions don't say when each was published, so a file's `Last-Modified` does. Central, Google and the

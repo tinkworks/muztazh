@@ -44,8 +44,13 @@ A changed file keeps its owner and mode, but not an access list. A link to the f
 ### New versions wait 3 days
 
 A version of a crate or of a Maven package is let through 3 days after it was published. Until then cargo and Gradle
-don't pick it, and a build that names it fails with a 403 that says until when. cargo shows that text. Gradle shows only the
-address; ask for it with a token to see the text. To let a version through at once, put it on a list, a line for each:
+don't pick it, and a build that names it fails with a 403 that says until when. cargo shows that text. Gradle shows
+only the address; ask for it with a token to see the text.
+
+In crates' index such a version is marked as yanked, so `cargo update --precise` and `cargo install --version` say that
+it was, though its author did no such thing.
+
+To let a version through at once, put it on a list, a line for each:
 
 ```
 cargo serde 1.0.230
@@ -53,7 +58,8 @@ cargo our-* *
 maven org.slf4j:slf4j-api 2.1.0
 ```
 
-A name may end with `*`, and a version may be `*`. The list is the object `let-through` in the bucket:
+A name may end with `*`, and a version may be `*`. Anyone can publish a crate whose name starts with `our-`, so name
+each of your own if you can. The list is the object `let-through` in the bucket:
 
 ```bash
 wrangler r2 object put muztazh/let-through --remote --file FILE

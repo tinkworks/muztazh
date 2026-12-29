@@ -91,14 +91,15 @@ const GZIP: &str = "application/gzip";
 /// An index file, with the versions marked that are held.
 async fn crate_index(env: &Env, head: bool, name: &str, found: Current) -> Result<Response, Fail> {
     let Current { kept: found, seconds, source } = found;
-    let hold = Hold::now(env).await?.filter(|hold| found.note(NEWEST).is_some_and(|newest| hold.is_new(&newest)));
+    let hold = Hold::now(env).await?.filter(|hold| found.note(NEWEST).is_none_or(|newest| hold.is_new(&newest)));
     let etag = found.etag().trim_end_matches('"').to_owned();
     let Some(hold) = hold else { return Ok(kept(&found, "text/plain", &for_now(&seconds), &source)?) };
     let mut text = content(&with_content(env, head, &index_key(name), found).await?).await?;
     let marked = cargo::mark(&mut text, |name, version, published| hold.has("cargo", name, version, published));
-    let count = marked.map_err(|why| Fail::Internal(format!("the index of {name} in R2: {why}")))?;
-    // Another number of them is another file.
-    Ok(changed(&text, head, &format!("{etag}-{count}\""), "text/plain", &for_now(&seconds), &source)?)
+    let marked = marked.map_err(|why| Fail::Internal(format!("the index of {name} in R2: {why}")))?;
+    // With others marked it is another file.
+    let etag = format!("{etag}-{}\"", &sha256(&marked.join(" "))[..16]);
+    Ok(changed(&text, head, &etag, "text/plain", &for_now(&seconds), &source)?)
 }
 
 /// What a `HEAD` didn't ask for.
