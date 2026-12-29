@@ -78,9 +78,9 @@ after another, so without it one that is down would stop them all.
   proxy would pay for strangers' downloads.
 - The server keeps SHA-256s of the tokens, not the tokens.
 - Clients send tokens in three ways (cargo: the bare header; npm: `Bearer`; the rest: `Basic`). All three work.
-- **A cached file never reaches the server**, so the token has to be checked at the edge, by a Cloudflare Worker with
-  the same hashes, before the cache is asked. Until that exists, answers to a token are marked `private`, which a
-  shared cache must not keep.
+- **A cached file never reaches the server**, so the token is checked at the edge, by a Cloudflare Worker with the
+  same hashes, before the cache is asked. Answers to a client that comes without the Worker are marked `private`, which
+  a shared cache must not keep.
 - **mek's jobs hold no secret.** `mek job` adds the token from outside the command, as it does for grotz's key.
 - **Pull requests from forks get no token**, because GitHub gives them no secrets. They use the public registries.
 
@@ -90,13 +90,25 @@ after another, so without it one that is down would stop them all.
 
 ### Cloudflare in front
 
-Decided on 2026-12-29, in place of CloudFront, and not built.
+Decided on 2026-12-29, in place of CloudFront. The Worker is built and tested in Cloudflare's runtime (`workerd`);
+nothing is deployed.
 
 - It protects from floods of requests. One without a good token ends there, and never reaches the server.
 - The server has no public address to go around it by: it opens a tunnel out to Cloudflare.
-- A Worker checks the token, takes it off the request, and only then asks the cache. It is to be written in Rust.
-- The Worker needs the list of hashes. How a withdrawal gets there, and how fast, is still to be designed.
+- The Worker (`edge/`) checks the token, takes it off the request, and only then asks the cache. It asks with a token
+  of its own, and names the client by the hash of the client's token. The server looks that hash up again. So whatever
+  isn't in the cache follows a withdrawal within 5 seconds, and the log names the client.
+- **The list of tokens** is a page of the server that only the Worker's token opens: hashes and last days, no names.
+  The Worker keeps it 5 seconds, and so does Cloudflare's cache, so that a flood of made-up tokens is one request in 5
+  seconds from each of Cloudflare's places. With the 5 seconds between two looks at the file, a withdrawal takes 15 at
+  most. The other choice was Workers KV: one more store, a Cloudflare credential on the server, and up to a minute.
+- Without the server the Worker uses its last list for an hour, so that what is in the cache is still served. A new
+  Worker without a list answers 503, never 401 or 404.
+- A file that is still arriving, and so isn't checked yet, is `private` for the Worker too: the cache gets it the next
+  time.
 - On the plans below Enterprise its cache holds files up to 512 MB. Larger ones come from R2 or the server each time.
+- **To be tested when it is deployed**, because `workerd` has no cache: that a second request is a hit, that the list
+  is kept for 5 seconds and no longer, and how the cache answers ranges.
 
 ### When muztazh is down
 
@@ -180,7 +192,7 @@ in it would be shared.
 
 1. Crates (prototype done), and Bazel's use of them.
 2. Maven: Central, Google, the Gradle plugin portal and sending while fetching (prototype done).
-3. What the first deploy needs: R2, a size limit on the machine's disk, the edge token check, the hold on new
+3. What the first deploy needs: R2, a size limit on the machine's disk, the edge token check (built), the hold on new
    versions, `muztazh setup`, metrics and the cost alarm.
 4. Plain downloads from a list of hosts, for Bazel's archives and toolchains.
 5. Python, npm, Go.

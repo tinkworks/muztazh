@@ -1,7 +1,7 @@
 //! Days as people write them, `2027-03-31`, for tokens' last days. All in UTC.
 
 /// The day's number since 1970, if there is such a day.
-pub(crate) fn read(text: &str) -> Option<u64> {
+pub fn read(text: &str) -> Option<u64> {
     let parts: Vec<&str> = text.split('-').collect();
     let [year, month, day] = parts[..] else { return None };
     if (year.len(), month.len(), day.len()) != (4, 2, 2) || !parts.concat().bytes().all(|b| b.is_ascii_digit()) {
@@ -22,7 +22,7 @@ pub(crate) fn read(text: &str) -> Option<u64> {
 /// Days from 1 March of the year 0 to 1970, and one, because days of a month count from 1.
 const BEFORE_1970: u64 = 719_469;
 
-pub(crate) fn write(number: u64) -> String {
+pub fn write(number: u64) -> String {
     let days = number + BEFORE_1970 - 1;
     let (era, of_era) = (days / 146_097, days % 146_097);
     let year_of_era = (of_era - of_era / 1460 + of_era / 36_524 - of_era / 146_096) / 365;
@@ -33,8 +33,9 @@ pub(crate) fn write(number: u64) -> String {
     format!("{:04}-{month:02}-{day:02}", era * 400 + year_of_era + year)
 }
 
-pub(crate) fn today() -> u64 {
-    crate::rest::now() / (24 * 3600)
+/// The day that `seconds` since 1970 are in.
+pub fn of(seconds: u64) -> u64 {
+    seconds / (24 * 3600)
 }
 
 #[cfg(test)]

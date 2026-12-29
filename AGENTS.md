@@ -8,6 +8,8 @@ Fetches packages from public registries once, checks them, and serves them to ev
 - Never keep a package file, or send the end of one, that wasn't checked against what its registry publishes.
 - An upstream that doesn't answer is a 502, never a 404: a client must not conclude that a package is gone. Only a 404
   that upstream itself gave is repeated, for a day at most.
+- What Cloudflare may keep for everyone is `public`, and only the Worker gets that. A file that isn't checked to its end
+  never is.
 - Nothing a client sends picks the host that is asked. A name becomes a path only after a check of every byte.
 - A format is done when its real client works against it in a test, with the second fetch from the cache.
 - Never print a token, nor the line of a file that may hold one.
@@ -33,8 +35,12 @@ Fetches packages from public registries once, checks them, and serves them to ev
 - `src/flight.rs`: one fetch for all who ask at the same time.
 - `src/upstream.rs`: requests to registries.
 - `src/answer.rs`: a file as an HTTP answer: ranges, conditions, how long it may be kept.
-- `src/auth.rs`: tokens, in the three ways clients send them, and the file they are in. `src/date.rs`: their last days.
+- `src/auth.rs`: the file of tokens, and how it is changed.
+- `tokens/`: tokens, in the three ways clients send them, and their last days. The server and the Worker share it.
+- `edge/`: the Cloudflare Worker that checks tokens before the cache is asked. `edge-build/` packs it: WebAssembly, and
+  the JavaScript around it, which is generated and never committed.
 - `src/setup.rs`: `muztazh setup`: makes a client use muztazh. The tests set their clients up with it.
+- `tests/edge.rs`: the Worker in Cloudflare's runtime, in front of a running muztazh.
 - `tests/support/`: a fake registry that counts what it is asked, and a running muztazh.
 - `docs/design.md`: the design, what is decided, and what is not built yet.
 
@@ -48,7 +54,8 @@ The order in `docs/design.md`.
 cargo fmt --check && cargo lint && cargo t
 ```
 
-The Maven tests need Gradle 9 on the `PATH`, or its path in `$GRADLE`.
+The Maven tests need Gradle 9 on the `PATH`, or its path in `$GRADLE`. The Worker's need
+[workerd](https://github.com/cloudflare/workerd/releases), or its path in `$WORKERD`.
 
 CI also runs `cargo deny`, repo-rules (`repo-rules.toml`), lock-rules, `cargo shear`, actionlint, zizmor,
 shellcheck and typos. `ci` is the one check to require. `ci/tools.txt` and `ci/tools.sha256` pin repo-rules and

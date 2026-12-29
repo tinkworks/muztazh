@@ -4,7 +4,6 @@ mod answer;
 mod arrival;
 mod auth;
 mod cargo;
-mod date;
 mod fail;
 mod flight;
 mod maven;
@@ -119,6 +118,9 @@ struct Serve {
     /// Who may ask: a file that `muztazh token` writes
     #[arg(long)]
     tokens: Option<PathBuf>,
+    /// The client in --tokens that is the Cloudflare Worker in front of this server
+    #[arg(long, value_name = "NAME", requires = "tokens")]
+    edge: Option<String>,
     /// Seconds an index is served without asking upstream whether it changed
     #[arg(long, default_value_t = 300)]
     index_ttl: u64,
@@ -157,6 +159,7 @@ fn main() -> ExitCode {
         dir: args.dir,
         url: args.url,
         tokens: args.tokens,
+        edge: args.edge,
         cargo: cargo::Config { index: args.cargo_index, files: args.cargo_files, ttl, stale },
         maven: maven::Config {
             central: args.maven_central,

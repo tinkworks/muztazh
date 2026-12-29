@@ -1,0 +1,15 @@
+[package]
+name = "muztazh-tokens"
+description = "Who may ask muztazh: read alike by the server and by the Worker in front of it."
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+sha2 = { version = "0.10", default-features = false }
+
+[lints]
+workspace = true

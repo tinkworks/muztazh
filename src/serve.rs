@@ -13,13 +13,13 @@ use hyper::{Method, Request, Response, StatusCode};
 use hyper_util::rt::{TokioExecutor, TokioIo, TokioTimer};
 use hyper_util::server::conn::auto;
 use hyper_util::server::graceful::GracefulShutdown;
+use muztazh_tokens::{ASK_FOR_TOKEN, LIST, ON_BEHALF, Tokens, Who, asked_with};
 use tokio::net::TcpListener;
 use tokio::signal::unix::{SignalKind, signal};
 
 use crate::answer::{self, Body};
-use crate::auth::{Keys, Who};
+use crate::auth::{self, Keys};
 use crate::cargo::{self, Cargo};
-use crate::date;
 use crate::fail::Fail;
 use crate::maven::{self, Maven};
 use crate::store::Store;
@@ -33,6 +33,7 @@ pub(crate) struct Config {
     pub(crate) dir: PathBuf,
     pub(crate) url: Option<String>,
     pub(crate) tokens: Option<PathBuf>,
+    pub(crate) edge: Option<String>,
     pub(crate) cargo: cargo::Config,
     pub(crate) maven: maven::Config,
 }
@@ -40,6 +41,8 @@ pub(crate) struct Config {
 struct Server {
     url: String,
     keys: Option<Arc<Keys>>,
+    /// The client that is the Worker at Cloudflare's edge.
+    edge: Option<String>,
     cargo: Cargo,
     maven: Maven,
 }
@@ -48,6 +51,11 @@ pub(crate) async fn run(config: Config) -> Result<(), String> {
     let keys = config.tokens.map(Keys::open).transpose()?.map(Arc::new);
     if keys.is_none() && !config.listen.ip().is_loopback() {
         return Err(format!("{} can be reached from outside: --tokens must say who may ask", config.listen));
+    }
+    if let (Some(keys), Some(edge)) = (&keys, &config.edge)
+        && !keys.tokens().has(edge)
+    {
+        return Err(format!("--edge {edge}: no client in --tokens has that name"));
     }
     if config.url.is_none() && config.listen.ip().is_unspecified() {
         return Err(format!("{} is no address a client can use: --url must say which one is", config.listen));
@@ -67,7 +75,7 @@ pub(crate) async fn run(config: Config) -> Result<(), String> {
     }
     println!("listening on http://{address}");
 
-    let server = Arc::new(Server { url, keys, cargo, maven });
+    let server = Arc::new(Server { url, keys, edge: config.edge, cargo, maven });
     let mut http = auto::Builder::new(TokioExecutor::new());
     http.http1().timer(TokioTimer::new()).header_read_timeout(Duration::from_secs(30));
     http.http2().timer(TokioTimer::new());
@@ -107,23 +115,18 @@ impl Server {
     async fn answer(&self, request: Request<Incoming>) -> Response<Body> {
         let start = Instant::now();
         let (method, path) = (request.method().clone(), request.uri().path().to_owned());
-        let who = request.headers().get(header::AUTHORIZATION).and_then(|v| v.to_str().ok());
         let tokens = self.keys.as_ref().map(|keys| keys.tokens());
-        let who = match (&tokens, who) {
-            (None, _) => Who::Client("anyone"),
-            (Some(tokens), Some(header)) => tokens.who(header, date::today()),
-            (Some(_), None) => Who::Unknown,
-        };
-        let client = if let Who::Client(name) = who { Some(name) } else { None };
-        let response = match client {
-            _ if path == "/healthz" => answer::text(StatusCode::OK, "ok\n".to_owned()),
-            None => refuse(&who),
-            Some(_) if method != Method::GET && method != Method::HEAD => {
+        let asker = self.asker(tokens.as_deref(), &request, &path);
+        let response = match &asker {
+            _ if path == "/healthz" => kept_5_seconds("ok\n".to_owned()),
+            Asker::Edge(tokens, name) => kept_5_seconds(tokens.nameless_without(name)),
+            Asker::Client { who, .. } if who.refusal().is_some() => refuse(who),
+            Asker::Client { .. } if method != Method::GET && method != Method::HEAD => {
                 let mut response = answer::text(StatusCode::METHOD_NOT_ALLOWED, "only GET and HEAD\n".to_owned());
                 response.headers_mut().insert(header::ALLOW, HeaderValue::from_static("GET, HEAD"));
                 response
             }
-            Some(_) => self.file(&request, &path).await.unwrap_or_else(|fail| {
+            Asker::Client { shared, .. } => self.file(&request, &path, *shared).await.unwrap_or_else(|fail| {
                 if !matches!(fail, Fail::Missing) {
                     eprintln!("muztazh: {path}: {fail}");
                 }
@@ -134,16 +137,38 @@ impl Server {
             let cache = response.headers().get("x-cache").and_then(|v| v.to_str().ok()).unwrap_or("-");
             let (status, ms) = (response.status().as_u16(), start.elapsed().as_millis());
             // The path as Debug: a client must not write lines of its own into the log.
-            println!("{method} {path:?} {status} {cache} {ms} ms {}", asker(&who));
+            println!("{method} {path:?} {status} {cache} {ms} ms {}", asker.name());
         }
         response
     }
 
-    async fn file(&self, request: &Request<Incoming>, path: &str) -> Result<Response<Body>, Fail> {
+    /// Who asks. The Worker asks with its own token, and names in a header whose request it passes on. That one's token
+    /// is looked up again here, so that a withdrawal counts at once for all that isn't in Cloudflare's cache.
+    fn asker<'a>(&'a self, tokens: Option<&'a Tokens>, request: &Request<Incoming>, path: &str) -> Asker<'a> {
+        let Some(tokens) = tokens else { return Asker::Client { who: Who::Client("anyone"), shared: true } };
+        let (today, unknown) = (auth::today(), Asker::Client { who: Who::Unknown, shared: false });
+        let header = |name: &str| request.headers().get(name).and_then(|value| value.to_str().ok());
+        let Some(sha256) = header("authorization").and_then(asked_with) else { return unknown };
+        let who = tokens.who(&sha256, today);
+        match (who, self.edge.as_deref()) {
+            (Who::Client(name), Some(edge)) if name == edge => match request.headers().get(ON_BEHALF) {
+                None if path == LIST => Asker::Edge(tokens, edge),
+                None => unknown,
+                Some(sha256) => match tokens.who(sha256.to_str().unwrap_or(""), today) {
+                    // Or someone who has the Worker's own token could use it like a client's.
+                    Who::Client(name) if name == edge => unknown,
+                    who => Asker::Client { who, shared: true },
+                },
+            },
+            (who, _) => Asker::Client { who, shared: false },
+        }
+    }
+
+    async fn file(&self, request: &Request<Incoming>, path: &str, shared: bool) -> Result<Response<Body>, Fail> {
         let whole = answer::whole(request.method(), request.headers());
         if let Some(path) = path.strip_prefix("/maven/") {
             let found = self.maven.get(path, whole).await?;
-            return answer::file(request.method(), request.headers(), found, self.keys.is_none()).await;
+            return answer::file(request.method(), request.headers(), found, shared).await;
         }
         let path = path.strip_prefix("/cargo/").ok_or(Fail::Missing)?;
         if path == "index/config.json" {
@@ -153,27 +178,40 @@ impl Server {
             return Ok(response);
         }
         let found = self.cargo.get(path, whole).await?;
-        answer::file(request.method(), request.headers(), found, self.keys.is_none()).await
+        answer::file(request.method(), request.headers(), found, shared).await
     }
 }
 
-/// Who asked, for the log.
-fn asker(who: &Who<'_>) -> String {
-    match who {
-        Who::Client(name) => (*name).to_owned(),
-        Who::Ended(name, _) => format!("{name} (ended)"),
-        Who::Unknown => "-".to_owned(),
+/// Who a request is from.
+enum Asker<'a> {
+    /// The Worker, for the list of tokens. This one's name isn't in it.
+    Edge(&'a Tokens, &'a str),
+    /// `shared`: whether the cache that the answer goes into asks everyone for a token.
+    Client { who: Who<'a>, shared: bool },
+}
+
+impl Asker<'_> {
+    /// For the log.
+    fn name(&self) -> String {
+        match self {
+            Asker::Edge(_, name) | Asker::Client { who: Who::Client(name), .. } => (*name).to_owned(),
+            Asker::Client { who: Who::Ended(name, _), .. } => format!("{name} (ended)"),
+            Asker::Client { who: Who::Unknown, .. } => "-".to_owned(),
+        }
     }
 }
 
-/// Asks for a token in the way each client understands: cargo reads its own scheme, the rest `Basic`.
+/// What Cloudflare may keep, so that a flood of requests for it doesn't get here.
+fn kept_5_seconds(text: String) -> Response<Body> {
+    let mut response = answer::text(StatusCode::OK, text);
+    response.headers_mut().insert(header::CACHE_CONTROL, HeaderValue::from_static("public, max-age=5"));
+    response
+}
+
 fn refuse(who: &Who<'_>) -> Response<Body> {
-    let why = match who {
-        Who::Ended(name, until) => format!("the token of {name} was good until {}\n", date::write(*until)),
-        _ => "a token is needed\n".to_owned(),
-    };
-    let mut response = answer::text(StatusCode::UNAUTHORIZED, why);
-    response.headers_mut().append(header::WWW_AUTHENTICATE, HeaderValue::from_static("Cargo"));
-    response.headers_mut().append(header::WWW_AUTHENTICATE, HeaderValue::from_static("Basic realm=\"muztazh\""));
+    let mut response = answer::text(StatusCode::UNAUTHORIZED, who.refusal().unwrap_or_default());
+    for scheme in ASK_FOR_TOKEN {
+        response.headers_mut().append(header::WWW_AUTHENTICATE, HeaderValue::from_static(scheme));
+    }
     response
 }

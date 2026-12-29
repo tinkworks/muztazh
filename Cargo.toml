@@ -1,12 +1,24 @@
-[package]
-name = "muztazh"
-description = "Fetches packages from public registries once, checks them, and serves them to every build."
-version = "0.1.0"
+[workspace]
+members = ["tokens", "edge", "edge-build"]
+# So that a plain `cargo clippy` or `cargo nextest run` is about all of them.
+default-members = [".", "tokens", "edge", "edge-build"]
+
+[workspace.package]
 edition = "2024"
 rust-version = "1.100"
 license = "FSL-1.1-ALv2"
 repository = "https://github.com/tinkworks/muztazh"
 publish = false
+
+[package]
+name = "muztazh"
+description = "Fetches packages from public registries once, checks them, and serves them to every build."
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
 
 [dependencies]
 clap = { version = "4", default-features = false, features = ["std", "derive", "help", "usage", "error-context"] }
@@ -14,6 +26,7 @@ bytes = "1"
 futures-util = { version = "0.3", default-features = false, features = ["std"] }
 http-body-util = "0.1"
 hyper = { version = "1", default-features = false, features = ["http1", "http2", "client", "server"] }
+muztazh-tokens = { path = "tokens" }
 # TLS on ring, like the other tinkworks services, with Mozilla's roots built in.
 hyper-rustls = { version = "0.27", default-features = false, features = ["http1", "http2", "ring", "tls12", "webpki-tokio"] }
 hyper-util = { version = "0.1", default-features = false, features = ["client-legacy", "http1", "http2", "server-auto", "server-graceful", "tokio"] }
@@ -25,14 +38,20 @@ sha1 = { version = "0.10", default-features = false, features = ["std"] }
 sha2 = { version = "0.10", default-features = false, features = ["std"] }
 tokio = { version = "1", default-features = false, features = ["fs", "io-util", "macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
 
-[lints.rust]
+[dev-dependencies]
+muztazh-edge-build = { path = "edge-build" }
+
+[lints]
+workspace = true
+
+[workspace.lints.rust]
 unsafe_code = "forbid"
 unused_must_use = "deny"
 unreachable_pub = "warn"
 
 # Pedantic, minus the lints that are noise here. Silence one at the site with
 # `#[expect(lint, reason = "...")]`.
-[lints.clippy]
+[workspace.lints.clippy]
 pedantic = { level = "warn", priority = -1 }
 dbg_macro = "deny"
 todo = "warn"
@@ -61,3 +80,12 @@ incremental = false
 codegen-units = 1
 lto = "thin"
 strip = true
+
+# The Worker: small, because Cloudflare loads it anew in each of its places.
+[profile.edge]
+inherits = "release"
+opt-level = "s"
+lto = true
+panic = "abort"
+# wasm-bindgen reads what `strip` would take away.
+strip = false
