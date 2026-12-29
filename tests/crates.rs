@@ -163,7 +163,7 @@ fn many_at_once_are_one_fetch() {
         while world.registry.asked(FILE) == 0 {
             std::thread::yield_now();
         }
-        // Time for the other 39 to arrive while the first waits.
+        #[expect(clippy::disallowed_methods, reason = "nothing shows from outside that the other 39 have arrived and wait")]
         std::thread::sleep(Duration::from_millis(300));
         world.registry.hold(false);
         for answer in asking {
@@ -233,7 +233,7 @@ fn a_kept_crate_outlives_its_index() {
     world.registry.mood(Mood::Down);
     assert_eq!(muztazh.get(ASK_INDEX, &[]).status, 502);
     let kept = muztazh.get(ASK_FILE, &[]);
-    assert_eq!((kept.status, kept.header("x-cache"), kept.body), (200, "hit", world.file));
+    assert_eq!((kept.status, kept.header("x-cache"), &kept.body), (200, "hit", &world.file));
 }
 
 #[test]
@@ -283,7 +283,34 @@ fn a_registry_that_hangs_is_not_waited_for_when_there_is_a_copy() {
     // cargo gives up after 30 s. The second and third don't ask.
     assert!(start.elapsed() < Duration::from_secs(15), "{:?}", start.elapsed());
     assert_eq!(world.registry.asked(INDEX), 2);
+    // The fetch nobody waited for goes on, so a slow registry still brings the news.
+    let newer = index(&[("1.0.0", &world.file), ("1.0.1", b"newer")]);
+    world.registry.put(INDEX, newer.clone());
     world.registry.hold(false);
+    let before = Instant::now();
+    while muztazh.get(ASK_INDEX, &[]).body != newer.as_bytes() {
+        assert!(before.elapsed() < Duration::from_secs(10), "the new index never came");
+    }
+}
+
+#[test]
+fn a_version_published_again_is_served_with_its_new_checksum() {
+    let world = world("again");
+    let muztazh = world.muztazh(&[]);
+    assert_eq!(muztazh.get(ASK_INDEX, &[]).status, 200);
+    world.registry.put(INDEX, index(&[("1.0.0", b"again")]));
+    world.registry.put(FILE, "again");
+    assert_eq!(muztazh.get(ASK_FILE, &[]).body, b"again");
+}
+
+#[test]
+fn a_damaged_index_is_fetched_again_and_never_a_missing_crate() {
+    let world = world("damaged");
+    let muztazh = world.muztazh(&[]);
+    assert_eq!(muztazh.get(ASK_INDEX, &[]).status, 200);
+    let sum = sha256(index(&[("1.0.0", &world.file)]).as_bytes());
+    std::fs::write(world.dir.join("store/blobs").join(&sum[..2]).join(&sum), "{").unwrap();
+    assert_eq!(muztazh.get(ASK_FILE, &[]).body, world.file);
 }
 
 #[test]

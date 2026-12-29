@@ -14,9 +14,9 @@ use sha2::{Digest as _, Sha256, Sha512};
 use crate::answer::{Found, Source};
 use crate::fail::Fail;
 use crate::flight::Flights;
-use crate::rest::{Rest, WAIT_FILE, now, wait};
+use crate::rest::{Rest, WAIT_FILE, WAIT_INDEX, now};
 use crate::store::{Incoming, Record, Store, digest, hex};
-use crate::upstream::{Got, Known, Limits, Upstream, check_base};
+use crate::upstream::{Got, Known, Upstream, check_base};
 
 /// The largest list of versions, and the largest checksum file. Real ones are far smaller.
 const MAX_METADATA: u64 = 16 << 20;
@@ -225,9 +225,13 @@ impl Maven {
         if let Some(note) = self.inner.settled(repo, path, kind).await? {
             return Ok((note, Source::Hit));
         }
-        let (inner, path) = (Arc::clone(&self.inner), path.to_owned());
-        let key = key(&self.inner.repos[repo], &path);
-        self.flights.run(&key, async move { inner.fetch(repo, &path, kind).await }).await
+        let copy = self.inner.kept(repo, path).await?.filter(|note| now().saturating_sub(note.checked()) < self.inner.stale);
+        let inner = Arc::clone(&self.inner);
+        let owned = path.to_owned();
+        let key = key(&self.inner.repos[repo], path);
+        let fetch = self.flights.run(&key, async move { inner.fetch(repo, &owned, kind).await });
+        let Some(copy) = copy else { return fetch.await };
+        self.inner.repos[repo].rest.unless(path, fetch).await.unwrap_or(Ok((copy, Source::Stale)))
     }
 }
 
@@ -270,40 +274,30 @@ impl Inner {
             return Ok((note, Source::Hit));
         }
         let kept = self.kept(repo, path).await?;
-        let usable = kept.clone().filter(|note| now().saturating_sub(note.checked()) < self.stale);
-        let rest = &self.repos[repo].rest;
-        if rest.on()
-            && let Some(note) = usable
-        {
-            return Ok((note, Source::Stale));
-        }
-        let limit = if kind == Kind::Metadata { wait(usable.is_some()) } else { WAIT_FILE };
-        let late = |_| Fail::Upstream(format!("{path}: not all of it came in {} s", limit.as_secs()));
-        let ask = self.ask(repo, path, kind, kept, usable.is_some());
-        let fail = match tokio::time::timeout(limit, ask).await.map_err(late).flatten() {
-            Ok((note, source)) => {
+        let limit = if kind == Kind::Metadata { WAIT_INDEX } else { WAIT_FILE };
+        let late = |_| Fail::Upstream(format!("{}: not all of it came in {} s", self.url(repo, path), limit.as_secs()));
+        let got = tokio::time::timeout(limit, self.ask(repo, path, kind, kept)).await.map_err(late).flatten();
+        match &got {
+            Ok((note, _)) => {
                 // A full disk loses the note, not the answer: the next request asks upstream again.
-                if let Err(error) = self.store.set_record(&key(&self.repos[repo], path), &note).await {
+                if let Err(error) = self.store.set_record(&key(&self.repos[repo], path), note).await {
                     eprintln!("muztazh: the record of {path}: {error}");
                 }
-                return Ok((note, source));
             }
-            Err(fail @ (Fail::Upstream(_) | Fail::Internal(_))) => fail,
-            Err(fail) => return Err(fail),
-        };
-        if matches!(fail, Fail::Upstream(_)) {
-            rest.begin();
+            Err(fail @ Fail::Upstream(_)) => {
+                eprintln!("muztazh: {fail}");
+                self.repos[repo].rest.begin();
+            }
+            Err(fail) => eprintln!("muztazh: {fail}"),
         }
-        let Some(note) = usable else { return Err(fail) };
-        eprintln!("muztazh: {fail}");
-        Ok((note, Source::Stale))
+        got
     }
 
     fn url(&self, repo: usize, path: &str) -> String {
         format!("{}/{}", self.repos[repo].base, path.replace('+', "%2B"))
     }
 
-    async fn ask(&self, repo: usize, path: &str, kind: Kind, kept: Option<Note>, with_copy: bool) -> Result<(Note, Source), Fail> {
+    async fn ask(&self, repo: usize, path: &str, kind: Kind, kept: Option<Note>) -> Result<(Note, Source), Fail> {
         let url = self.url(repo, path);
         let checked = now();
         let kept = kept.and_then(|note| if let Note::File(record) = note { Some(record) } else { None });
@@ -314,7 +308,7 @@ impl Inner {
             Kind::Sum(_) => MAX_SUM,
             Kind::File => MAX_FILE,
         };
-        let (mut file, etag, last_modified, sha1) = match self.upstream.get(&url, &known, Limits::new(max, with_copy), &self.store).await {
+        let (mut file, etag, last_modified, sha1) = match self.upstream.get(&url, &known, max, &self.store).await {
             Err(Fail::Missing) => return Ok((Note::Missing { checked }, Source::Miss)),
             Err(fail) => return Err(fail),
             Ok(Got::Moved(to)) => {
@@ -357,7 +351,7 @@ impl Inner {
                 break;
             }
             let url = self.url(repo, &format!("{path}{}", sum.suffix()));
-            match self.upstream.get(&url, &Known::default(), Limits::new(MAX_SUM, false), &self.store).await {
+            match self.upstream.get(&url, &Known::default(), MAX_SUM, &self.store).await {
                 Ok(Got::File { file: mut text, .. }) => {
                     let read = sum.read(&text.read().await?);
                     published = Some((sum, read.ok_or_else(|| Fail::Upstream(format!("{url}: not a checksum")))?));

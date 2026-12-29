@@ -20,21 +20,6 @@ use crate::store::{Incoming, Store};
 const STEP: Duration = Duration::from_secs(20);
 /// The longest wait for an answer's head, connecting included. Two tries have to fit in the 30 s that clients wait.
 const HEAD: Duration = Duration::from_secs(12);
-/// The same when there is something here to answer with instead.
-const HEAD_WITH_COPY: Duration = Duration::from_secs(5);
-
-/// How much, and how long, an answer may be waited for.
-#[derive(Clone, Copy)]
-pub(crate) struct Limits {
-    bytes: u64,
-    head: Duration,
-}
-
-impl Limits {
-    pub(crate) fn new(bytes: u64, with_copy: bool) -> Limits {
-        Limits { bytes, head: if with_copy { HEAD_WITH_COPY } else { HEAD } }
-    }
-}
 
 /// Registries ask automated clients to name themselves.
 const AGENT: &str = concat!("package-proxy/", env!("CARGO_PKG_VERSION"));
@@ -96,16 +81,16 @@ impl Upstream {
         Ok(Upstream { client })
     }
 
-    /// Fetches `url` into the store's unfinished files, within `limits`. Tries twice: a kept connection that the
+    /// Fetches `url` into the store's unfinished files, at most `max` bytes. Tries twice: a kept connection that the
     /// other side just closed is no answer about the file.
-    pub(crate) async fn get(&self, url: &str, known: &Known<'_>, limits: Limits, store: &Store) -> Result<Got, Fail> {
-        match self.once(url, known, limits, store).await {
-            Err(Fail::Upstream(_)) => self.once(url, known, limits, store).await,
+    pub(crate) async fn get(&self, url: &str, known: &Known<'_>, max: u64, store: &Store) -> Result<Got, Fail> {
+        match self.once(url, known, max, store).await {
+            Err(Fail::Upstream(_)) => self.once(url, known, max, store).await,
             other => other,
         }
     }
 
-    async fn once(&self, url: &str, known: &Known<'_>, limits: Limits, store: &Store) -> Result<Got, Fail> {
+    async fn once(&self, url: &str, known: &Known<'_>, max: u64, store: &Store) -> Result<Got, Fail> {
         let mut request = Request::get(url).header(header::USER_AGENT, AGENT);
         if let Some(etag) = known.etag {
             request = request.header(header::IF_NONE_MATCH, etag);
@@ -113,12 +98,12 @@ impl Upstream {
             request = request.header(header::IF_MODIFIED_SINCE, at);
         }
         let request = request.body(Empty::new()).map_err(|error| Fail::Internal(error.to_string()))?;
-        let response = timeout(limits.head, self.client.request(request))
+        let response = timeout(HEAD, self.client.request(request))
             .await
-            .map_err(|_| Fail::Upstream(format!("{url}: no answer in {} s", limits.head.as_secs())))?
+            .map_err(|_| Fail::Upstream(format!("{url}: no answer in {} s", HEAD.as_secs())))?
             .map_err(|error| Fail::Upstream(format!("{url}: {error}")))?;
         match response.status() {
-            StatusCode::OK => receive(url, response, limits.bytes, store).await,
+            StatusCode::OK => receive(url, response, max, store).await,
             StatusCode::NOT_MODIFIED if known.etag.is_some() || known.last_modified.is_some() => Ok(Got::Same),
             status if status.is_redirection() && response.headers().contains_key(header::LOCATION) => {
                 let to = response.headers().get(header::LOCATION).and_then(|v| v.to_str().ok()).unwrap_or("");

@@ -127,7 +127,9 @@ impl Store {
 
     pub(crate) async fn incoming(&self) -> io::Result<Incoming> {
         let path = self.dir.join("incoming").join(self.next.fetch_add(1, Ordering::Relaxed).to_string());
-        Ok(Incoming { file: File::create_new(&path).await?, path, hash: Sha256::new(), kept: false })
+        // Made in one go: who stops waiting for it drops the whole, and the file goes with it.
+        let make = move || Ok(Incoming { file: File::from_std(std::fs::File::create_new(&path)?), path, hash: Sha256::new(), kept: false });
+        tokio::task::spawn_blocking(make).await.map_err(io::Error::other)?
     }
 
     /// Makes a finished file a blob, if its hash is `expected` when there is one. Returns its SHA-256.
@@ -162,6 +164,13 @@ impl Store {
             Ok(text) => Ok(serde_json::from_slice(&text).ok()),
             Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
             Err(error) => Err(error),
+        }
+    }
+
+    pub(crate) async fn forget(&self, key: &str) -> io::Result<()> {
+        match tokio::fs::remove_file(self.record_path(key)).await {
+            Err(error) if error.kind() != io::ErrorKind::NotFound => Err(error),
+            _ => Ok(()),
         }
     }
 
