@@ -1,0 +1,238 @@
+# Design
+
+Status: **a Cloudflare Worker and nothing else, decided on 2026-12-29.** It serves crates and
+Maven's repositories. Nothing is deployed, and of what follows, the cost alarm, `muztazh setup` for all but Gradle and
+the hold on new versions of Maven's packages are not built.
+
+## The design
+
+One Rust program that runs as a Cloudflare Worker, with its files in Cloudflare R2. There is no server, no disk and no
+AWS service. Every request needs a token. Formats come one at a time: crates, Maven, plain downloads for Bazel, Python,
+npm, Go.
+
+It serves CI, builders and developers' machines, for every repository under active development. If it is down, builds
+use the public registries.
+
+## Who needs what
+
+Read from both repositories on 2026-12-28.
+
+| | How it fetches today | What it needs from here |
+| --- | --- | --- |
+| mek's jobs | A fetch phase with the network on, then the command runs offline. What it fetched is packed and kept in a bucket for each repository, so a changed lockfile downloads everything again | crates, Maven and Bazel's downloads. No secret may be on the job's machine |
+| mek's boxes | `--net registries` allows 13 package hosts through mek's own proxy | One host in place of 13, later |
+| GitHub Actions | Each run downloads from the public registries, or restores a cache kept for its repository | One cache for all repositories |
+| Developers' machines | From the public registries | The same, with a token for each machine |
+| grotz | Nothing: its actions have no network. Whoever builds on it (a laptop, CI, mek) fetches first, with Bazel | Bazel's downloads: crates, Maven files, archives, toolchains |
+
+Crates come first because both need them most. The three projects grotz's README measures (rust-build, mek, waaagh)
+are all Rust. simee's build files and lockfiles name 1,180 packages by the crates.io index and 256 files on PyPI;
+mek's docs count 474 Maven artifacts for simee's Android build.
+
+mek's cache plan (`docs/caches.md` there) already has a store for *tool binaries*, checked by mek. This service is
+for *packages* and doesn't replace it.
+
+## How it works
+
+```
+client ──> answer ──> Cloudflare's cache ──> packages ──> R2
+          (token)                               │
+                                                └──> One, for what isn't in R2 ──> crates.io, Maven Central, ...
+```
+
+`answer` and `packages` are two entry points of one Worker, and `One` is a Durable Object.
+
+- **`answer` checks the token**, and reads the path. What names nothing ends here. It asks the cache without the token,
+  and with one spelling of the path, so that a file is one entry in it.
+- **`packages` answers from R2.** What it answers is what Cloudflare's cache keeps: a file for ever, an index or a
+  "no such file" for as long as it is good, an error never.
+- **One fetch for many.** Of the Durable Object with a file's name there is one in the world, so all who miss the same
+  file at the same time wait for one download. It goes on if the client that started it leaves. The object sends the
+  file into R2, and every client gets it from there.
+- **Files that never change** (a crate, a jar, a wheel) are sent with `immutable`. R2 has a crate under its SHA-256,
+  and a Maven file under its path, with its checksum beside it.
+- **Nothing unchecked is kept, or sent to its end.** R2 is told the checksum before the file. It compares while the
+  file arrives, and an object has its name only when all of it is there and fits. Otherwise the answer is a 502.
+- **Indexes** (which versions exist) are good for 5 minutes, then checked upstream with `If-None-Match`. The Durable
+  Object knows when that was last done, and tells the cache how much of the 5 minutes is left. After that the
+  cache has to ask again (`must-revalidate`): it would otherwise answer an error with what it had, for ever and
+  unmarked.
+- **A crate's address has its hash**: cargo puts the SHA-256 from its index into it. So the address is good for ever,
+  and a version that is deleted and published again is another address. Bazel names only the version. For it the hash
+  is looked up in the index here, and the answer is good for 5 minutes.
+- **What isn't there** is an answer too with Maven, where a build asks one repository after another for each package.
+  The Durable Object notes it, and Cloudflare's cache keeps it as long as an index.
+- **The plugin portal sends on** to where it keeps a plugin's files, with their SHA-256 in the address, and to Maven
+  Central for the rest. The first is fetched from there. The second is the same file as Central's here. Any other
+  address is refused.
+
+### Large files
+
+Clients give up after about 30 seconds without a byte, so a file of hundreds of MB has to be sent while it arrives. R2
+shows a file only at its end. So a client waits 8 seconds for R2 to have the file. Then the Worker asks the registry for
+it once more and passes that on, while the Durable Object goes on filling R2. It works the checksum out on the way and
+holds back the last 64 KB until it is right. If it isn't, the connection ends early: the client has less than the
+`Content-Length` it was told, which is an error to it. No cache keeps such an answer.
+
+An answer that hasn't begun after 26 seconds is a 502, whatever it is waiting for.
+
+The price is that each client that asks for a slow file in the time until R2 has it is a request to the registry. Pieces
+that can be read while the rest arrives would avoid that, and need a store of their own beside R2's files, with its
+own rules for what is right and what is left over. Not worth it for files that are fetched once.
+
+A file has 2 minutes, and a second more for each 2.5 MB, up to 14 minutes: Cloudflare may end a Durable Object that
+nobody has asked for 15.
+
+### Checksums
+
+| Format | What the file is checked against |
+| --- | --- |
+| Crates | `cksum` in the index |
+| Maven | for a plugin's files, the SHA-256 in the address that the plugin portal sends on to. For the rest, the SHA-1 in the header of Maven Central's answer, or else the first of `.sha1`, `.sha256` and `.sha512` beside the file. SHA-1 is the one that every file has (junit 4.13.2 has no `.sha256`). It finds a damaged file; against a forged one, a build needs hashes of its own, as in Gradle's `verification-metadata.xml` |
+| npm | `dist.integrity` in the package's document |
+| Python | the hash in the simple API |
+| Go | the sum database. `go` checks it too, and its requests to the database go through here |
+| Plain downloads | nothing is published. The first copy's hash is kept, a later one that differs is refused, and Bazel checks its own |
+
+### When upstream is down
+
+Files that are here keep being served. An index past its 5 minutes is served as it was, for at most 7 days, marked
+`x-cache: stale`. A file or index that isn't here is a 502, never a 404: a client must not conclude that a
+package is gone. The one exception is a 404 that a Maven repository gave less than a day ago: builds ask one repository
+after another, so without it one that is down would stop them all.
+
+### Who may ask
+
+- **Closed.** Every request needs a token, before the cache is asked. Without a list of tokens the Worker answers 503.
+  An open proxy would pay for strangers' downloads.
+- **Everything that uses muztazh has a token of its own**: every repository's CI, every builder and every machine. A
+  token has a name and a last day, is shown once, and is withdrawn alone (`muztazh token`). The log names the client of
+  every request.
+- **The list of tokens** is an object in R2, `tokens`: names, SHA-256s and last days, never a token. No path that a
+  client asks for leads to it. A Worker's instance uses the list it has for 5 seconds, and for 10 at most while it
+  asks for a new one: that is how long a withdrawn token is good.
+- If R2 doesn't give the list, an instance goes on with the one it has until that is an hour old, so that what is in the
+  cache is still served. After that, or without a list, the answer is 503, never 401 or 404.
+- Clients send tokens in three ways (cargo: the bare header; npm: `Bearer`; the rest: `Basic`). All three work.
+- **mek's jobs hold no secret.** `mek job` adds the token from outside the command, as it does for grotz's key.
+- **Pull requests from forks get no token**, because GitHub gives them no secrets. They use the public registries.
+
+### What Cloudflare does
+
+- It protects from floods of requests. One without a good token ends in `answer`: it reads the list at most, and only an
+  instance that has no new one does.
+- The route has to **fail closed**: where a Worker's limits are reached, Cloudflare can otherwise leave it out.
+- The answers to clients are `private`, because a cache between here and them knows nothing of tokens. Cloudflare's
+  own, behind the check, gets them as `public`.
+- **To be tested when it is deployed**, because `workerd` has no cache: that a second request is a hit, that a client
+  without a token gets nothing that is in the cache, how the cache answers ranges and conditions, and what the largest
+  file is that it keeps. Larger ones come from R2 each time.
+- Cloudflare gives a Durable Object 30 seconds to end what it does when it updates its runtime or the Worker. A fetch
+  that is cut off by that starts again with the next request.
+
+### When muztazh is down
+
+Bazel can try the public address after a rewritten one. cargo, Gradle, npm and uv ask only the address in their
+configuration. So `muztazh setup` will ask `/healthz` first, and turn a client's configuration on only if it gets an
+answer (not built: `setup gradle` asks nothing, and `MUZTAZH_URL` turns it on); otherwise the client keeps the public
+registries. A build that has started when muztazh goes down still fails. Lockfiles hold checksums, so it doesn't
+matter to a locked build which of the two a file came from.
+
+### New versions are held for 3 days
+
+A version is let through 3 days after it was published, because most malicious releases are found within days. Built for
+crates. `HOLD_SECONDS` sets the time, and 0 turns it off.
+
+- **In the index a held version is marked as yanked.** So cargo doesn't pick it, and picks an older one. Each line of
+  crates.io's index says when its version was published (`pubtime`). A line without it isn't held.
+- **Its file is refused**, with a 403 that names the version and when it is let through, which cargo prints. So a lock
+  file that already names it fails, and not as if there were no such version: hidden from the index, it would. The file
+  isn't fetched either. One that is in R2 was let through once, and stays.
+- **A list lets versions through at once**: urgent fixes, and packages of our own. It is the object `let-through` in R2,
+  with a line `cargo NAME VERSION` for each. It is read again after a minute, and an index may be in the cache for 5.
+  Without the list nothing is let through early.
+- The index says when a file's version was published. Where it isn't in R2 yet, it is fetched before the file. A file
+  that the index doesn't name isn't given out, even if its registry still has it: it may have been taken back.
+- It guards updates made through muztazh, and isn't a wall: a build that uses the public registries isn't held.
+
+To be built with the other formats: npm, PyPI and Go's proxy have a time for each version too. Maven's metadata has none,
+so the `Last-Modified` of a version's files has to do. Until then new versions of Maven's packages aren't held.
+
+### Private and public names
+
+A private package name must never be looked up on a public registry, where a stranger could register it.
+
+- Each registry has its own path (`/cargo/`, `/maven/central/`, `/npm/`). Nothing merges two into one list,
+  so a public package can never win over a private one here.
+- A list of private names and prefixes is refused before any request leaves. Not built.
+- Hosting private packages is out of scope for now.
+- The upstream addresses are fixed in the configuration. A client can't name a host, and redirects are errors unless
+  the format lists the target. Plain downloads get a list of allowed hosts.
+
+## How clients are set up
+
+| Client | Setting |
+| --- | --- |
+| cargo | `~/.cargo/config.toml`: `source.crates-io.replace-with`. Lockfiles don't change (tested) |
+| Bazel | `--downloader_config=FILE` with a `rewrite` line or two for each host (README; tested by hand, on the prototype's server, which is gone); the token from `~/.netrc` or `--credential_helper` (not tested) |
+| Gradle | `muztazh setup gradle` writes an init script into `~/.gradle/init.d` that replaces the repositories' addresses (tested) |
+| uv | `UV_DEFAULT_INDEX`, and `~/.netrc`. Its lockfile records the index's address: to be tested before promising no change |
+| npm | `registry=` in `~/.npmrc` |
+| Go | `GOPROXY`, and `~/.netrc` |
+
+Only cargo's, Bazel's and Gradle's rows have been tried.
+
+`config.json` tells cargo the address for the files: the one that the index was asked at.
+
+## Choices
+
+### Why only a Worker
+
+The other choices were a Fly machine or a Cloudflare Container, with a disk, behind the Worker. The Worker was needed
+in any case, to check the token before the cache. Alone it leaves nothing to keep running, to patch or to size, no
+address to go around it by, and no second copy of a file to keep right. What a server would add is a fetch that lives
+longer than 30 seconds past an update, and files on a disk next to it; a Worker has its files in R2 at the same place,
+and R2's checksums do what the server's own code did.
+
+What it gives up: mek's and grotz's machines reach it through the internet and not a private network, and a registry
+that limits requests by address sees Cloudflare's, which others use too. To be watched when it is deployed.
+
+### Where files live
+
+In R2. Its transfer out is free.
+
+### Cost
+
+There will be an alarm on the month's expected cost, and no limit that turns clients away.
+
+### Language
+
+Rust. The template, the checks and mek are Rust, and mek could link a format's code. grotz's proxy is Go, but nothing
+in it would be shared.
+
+## How it is tested
+
+- Each format has a test that runs the **real client** with an empty home against muztazh, and muztazh against a
+  registry on the same machine that counts requests. It runs in CI without the internet.
+- The proof of caching: the second client builds while the registry is down, and the count hasn't moved.
+- The same tests cover a wrong hash, a file cut off halfway, 40 requests at once, an upstream that is down, and a
+  missing token.
+- The Worker runs in Cloudflare's runtime (`workerd`) with a small R2 of the tests' own, that can be told to fail, to
+  hang and to lose a file. Before a release, once with Cloudflare's own simulator of R2 (`wrangler dev`).
+- By hand, before a release: a real project's lockfile against the real registry. On 2026-12-28, mek's `Cargo.lock`
+  (399 crates) with `cargo fetch --locked`, on the prototype's server: the first run was 782 misses, the second,
+  from an empty cargo home, 782 hits. On 2026-12-29, this repository's own `Cargo.lock` (126 crates) on the Worker
+  with Cloudflare's simulator of R2: all of them came, and again from an empty cargo home without a request to
+  crates.io. The same day, a Gradle 9.9.4 build with a plugin from the portal and libraries from Central and Google:
+  112 misses, and none from a second, empty Gradle home. Four jars of 55 MB, with the wait cut to 1 second, were
+  passed on whole, and were in R2 about when the client had them. The same day, the hold: a project with 35
+  dependencies that are released often had 633 packages resolved directly, and 631 through muztazh, with older
+  versions of those just released. The direct lock file was refused at the first new one.
+
+## Order
+
+1. Crates. Done.
+2. Maven: Central, Google and the Gradle plugin portal, with slow files sent while they arrive. Done.
+3. What the first deploy needs: the hold on new versions (done for crates), `muztazh setup`, metrics and the cost alarm.
+4. Plain downloads from a list of hosts, for Bazel's archives and toolchains.
+5. Python, npm, Go.

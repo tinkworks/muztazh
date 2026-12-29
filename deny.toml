@@ -1,5 +1,5 @@
 [graph]
-targets = ["x86_64-unknown-linux-gnu", "aarch64-unknown-linux-gnu", "aarch64-apple-darwin"]
+targets = ["x86_64-unknown-linux-gnu", "aarch64-unknown-linux-gnu", "aarch64-apple-darwin", "wasm32-unknown-unknown"]
 
 [advisories]
 yanked = "deny"
@@ -7,13 +7,19 @@ yanked = "deny"
 [licenses]
 # The tool's own crates are FSL-1.1-ALv2 and `publish = false`: not checked.
 private = { ignore = true }
-allow = ["Apache-2.0", "MIT", "Unicode-3.0"]
+allow = ["Apache-2.0", "BSD-3-Clause", "CDLA-Permissive-2.0", "ISC", "MIT", "Unicode-3.0", "Zlib"]
 unused-allowed-license = "allow"
 
 [bans]
 # One version of every crate. Skip one only for a duplicate we can't control, with a reason.
 multiple-versions = "deny"
 wildcards = "deny"
+# This repository's own crates name each other by path.
+allow-wildcard-paths = true
+skip = [
+    { crate = "hashbrown@0.16", reason = "wasmparser, in the tool that packs the Worker, is behind indexmap" },
+    { crate = "syn@2", reason = "walrus-macro, in the tool that packs the Worker, is behind serde_derive" },
+]
 
 [sources]
 unknown-registry = "deny"

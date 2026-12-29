@@ -83,13 +83,21 @@ jobs:
     steps:
       # The code, the pinned toolchain and the dependencies, at the same time. If only a cache fails, it
       # warns and the job goes on. The last steps save what it didn't find.
-      - uses: tinkworks/ci-setup@942d9da9bed2000b5e47b93f2f5128263db4f200 # v0.3.12
+      - uses: tinkworks/ci-setup@47f33f4cd833715c1a190d3557bb2b83438dd289 # v0.5.0
         id: setup
         with:
           sha: ${{ inputs.ref }}
-      - uses: taiki-e/install-action@4fead11d320dd82fe0017341561c0da863a5896b # v2.91.7
+      - uses: taiki-e/install-action@fa9a24974447b01f323a039fb99616ba813a2037 # v2.91.10
         with:
           tool: cargo-nextest@0.9.152
+      # Cloudflare's runtime, for the tests of the Worker.
+      - name: Install workerd
+        run: |
+          curl -fsSL --retry 3 -o "$RUNNER_TEMP/workerd.gz" \
+            https://github.com/cloudflare/workerd/releases/download/v1.20261225.1/workerd-linux-64.gz
+          echo "2cec0b021d1fb9735e804b10c3e84a88d027c58c1670ca3864f5c63aee223b93  $RUNNER_TEMP/workerd.gz" | sha256sum --check --quiet
+          gunzip -c "$RUNNER_TEMP/workerd.gz" >"$HOME/.cargo/bin/workerd"
+          chmod +x "$HOME/.cargo/bin/workerd"
       - if: ${{ !inputs.test }}
         run: cargo fmt --check
       - if: ${{ !inputs.test }}
@@ -128,7 +136,7 @@ jobs:
           persist-credentials: false
           ref: ${{ inputs.ref }}
           fetch-depth: 2 # a pull request's merge commit, and the main it was merged into
-      - uses: taiki-e/install-action@4fead11d320dd82fe0017341561c0da863a5896b # v2.91.7
+      - uses: taiki-e/install-action@fa9a24974447b01f323a039fb99616ba813a2037 # v2.91.10
         with:
           tool: cargo-deny@0.22.2,cargo-shear@1.14.1,shellcheck@0.11.0,typos@1.53.0,zizmor@1.33.1
       - name: Install actionlint
