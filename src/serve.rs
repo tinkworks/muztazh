@@ -13,7 +13,7 @@ use hyper::{Method, Request, Response, StatusCode};
 use hyper_util::rt::{TokioExecutor, TokioIo, TokioTimer};
 use hyper_util::server::conn::auto;
 use hyper_util::server::graceful::GracefulShutdown;
-use muztazh_tokens::{ASK_FOR_TOKEN, LIST, ON_BEHALF, Tokens, Who, asked_with};
+use muztazh_tokens::{ASK_FOR_TOKEN, LIST, MADE, ON_BEHALF, Tokens, Who, asked_with};
 use tokio::net::TcpListener;
 use tokio::signal::unix::{SignalKind, signal};
 
@@ -22,6 +22,7 @@ use crate::auth::{self, Keys};
 use crate::cargo::{self, Cargo};
 use crate::fail::Fail;
 use crate::maven::{self, Maven};
+use crate::rest;
 use crate::store::Store;
 use crate::upstream::Upstream;
 
@@ -119,7 +120,11 @@ impl Server {
         let asker = self.asker(tokens.as_deref(), &request, &path);
         let response = match &asker {
             _ if path == "/healthz" => kept_5_seconds("ok\n".to_owned()),
-            Asker::Edge(tokens, name) => kept_5_seconds(tokens.nameless_without(name)),
+            Asker::Edge(tokens, name) => {
+                let mut response = kept_5_seconds(tokens.nameless_without(name));
+                response.headers_mut().insert(MADE, HeaderValue::from(rest::now()));
+                response
+            }
             Asker::Client { who, .. } if who.refusal().is_some() => refuse(who),
             Asker::Client { .. } if method != Method::GET && method != Method::HEAD => {
                 let mut response = answer::text(StatusCode::METHOD_NOT_ALLOWED, "only GET and HEAD\n".to_owned());
@@ -175,6 +180,9 @@ impl Server {
             let config = Cargo::config(&self.url, self.keys.is_some());
             let mut response = answer::text(StatusCode::OK, config);
             response.headers_mut().insert(header::CONTENT_TYPE, HeaderValue::from_static("application/json"));
+            // As long as an index: cargo reads this first, and without it nothing else in the cache is of use.
+            let keep = if shared { "public, max-age=300" } else { "private, max-age=300" };
+            response.headers_mut().insert(header::CACHE_CONTROL, HeaderValue::from_static(keep));
             return Ok(response);
         }
         let found = self.cargo.get(path, whole).await?;
@@ -201,10 +209,11 @@ impl Asker<'_> {
     }
 }
 
-/// What Cloudflare may keep, so that a flood of requests for it doesn't get here.
+/// What Cloudflare may keep, so that a flood of requests for it doesn't get here. But not longer because the server is
+/// gone: that is what these are asked for.
 fn kept_5_seconds(text: String) -> Response<Body> {
     let mut response = answer::text(StatusCode::OK, text);
-    response.headers_mut().insert(header::CACHE_CONTROL, HeaderValue::from_static("public, max-age=5"));
+    response.headers_mut().insert(header::CACHE_CONTROL, HeaderValue::from_static("public, max-age=5, must-revalidate"));
     response
 }
 

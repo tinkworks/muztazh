@@ -93,7 +93,8 @@ after another, so without it one that is down would stop them all.
 Decided on 2026-12-29, in place of CloudFront. The Worker is built and tested in Cloudflare's runtime (`workerd`);
 nothing is deployed.
 
-- It protects from floods of requests. One without a good token ends there, and never reaches the server.
+- It protects from floods of requests. One without a good token ends there, and never reaches the server. Only
+  `/healthz` needs none, and the cache keeps its answer for 5 seconds.
 - The server has no public address to go around it by: it opens a tunnel out to Cloudflare.
 - The Worker (`edge/`) checks the token, takes it off the request, and only then asks the cache. It asks with a token
   of its own, and names the client by the hash of the client's token. The server looks that hash up again. So whatever
@@ -101,14 +102,16 @@ nothing is deployed.
 - **The list of tokens** is a page of the server that only the Worker's token opens: hashes and last days, no names.
   The Worker keeps it 5 seconds, and so does Cloudflare's cache, so that a flood of made-up tokens is one request in 5
   seconds from each of Cloudflare's places. With the 5 seconds between two looks at the file, a withdrawal takes 15 at
-  most. The other choice was Workers KV: one more store, a Cloudflare credential on the server, and up to a minute.
+  most: the server says when it made the list, and the Worker counts from then, however long the answer took or lay in
+  the cache. One that is 10 seconds old is used only if there is no newer one. The other choice was Workers KV: one more store, a Cloudflare credential on the server, and up to a minute.
 - Without the server the Worker uses its last list for an hour, so that what is in the cache is still served. A new
-  Worker without a list answers 503, never 401 or 404.
+  Worker without a list answers 503, never 401 or 404. Indexes are in the cache for 5 minutes, so a build that starts
+  from nothing soon needs the public registries.
 - A file that is still arriving, and so isn't checked yet, is `private` for the Worker too: the cache gets it the next
   time.
 - On the plans below Enterprise its cache holds files up to 512 MB. Larger ones come from R2 or the server each time.
 - **To be tested when it is deployed**, because `workerd` has no cache: that a second request is a hit, that the list
-  is kept for 5 seconds and no longer, and how the cache answers ranges.
+  is kept for 5 seconds and no longer, with the server gone too, and how the cache answers ranges.
 
 ### When muztazh is down
 

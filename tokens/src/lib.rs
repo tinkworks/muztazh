@@ -10,6 +10,8 @@ use sha2::{Digest as _, Sha256};
 
 /// Where the Worker gets the list of tokens from the server.
 pub const LIST: &str = "/tokens";
+/// The header that says when the server made that list, in seconds since 1970. `Date` won't do: a cache may set its own.
+pub const MADE: &str = "x-muztazh-made";
 /// The header in which the Worker names whose request it passes on, by the SHA-256 of its token.
 pub const ON_BEHALF: &str = "x-muztazh-token";
 /// How a refusal asks for a token, in the way each client understands: cargo reads its own scheme, the rest `Basic`.

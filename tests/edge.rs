@@ -11,7 +11,7 @@ use std::net::TcpListener;
 use std::os::fd::OwnedFd;
 use std::path::Path;
 use std::process::{Command, Stdio};
-use std::time::{Duration, Instant};
+use std::time::{Duration, UNIX_EPOCH};
 
 use support::{Mood, Muztazh};
 use world::{ASK_FILE, ASK_INDEX, FILE, INDEX, World, add, cargo, index, passed, sha256, token, world};
@@ -47,7 +47,8 @@ fn edge(name: &str) -> Edge {
 
 fn start(dir: &Path, listener: TcpListener, server: &Muztazh, own: &str) -> Muztazh {
     let address = listener.local_addr().expect("its address");
-    muztazh_edge_build::build(dir).expect("the Worker");
+    let target = Path::new(env!("CARGO_TARGET_TMPDIR")).join("edge-target");
+    muztazh_edge_build::build(&target, dir).expect("the Worker");
     let modules = muztazh_edge_build::FILES.map(|file| {
         let kind = if file.rsplit('.').next() == Some("wasm") { "wasm" } else { "esModule" };
         format!("(name = \"{file}\", {kind} = embed \"{file}\")")
@@ -153,13 +154,19 @@ fn the_server_lets_only_the_workers_answers_into_the_shared_cache() {
     assert_eq!(keep(&[own, ("x-muztazh-token", &sum)]), "public, max-age=300");
     assert_eq!(keep(&[client]), "private, max-age=300");
     assert_eq!(keep(&[client, ("x-muztazh-token", &sum)]), "private, max-age=300");
+    // The first thing that cargo asks for.
+    let config = |headers: &[(&str, &str)]| edge.server.get(CONFIG, headers).header("cache-control").to_owned();
+    assert_eq!(config(&[own, ("x-muztazh-token", &sum)]), "public, max-age=300");
+    assert_eq!(config(&[client]), "private, max-age=300");
     // For nobody, for itself, and for one it doesn't know.
     let itself = sha256(edge.own.as_bytes());
     for headers in [vec![own], vec![own, ("x-muztazh-token", &itself)], vec![own, ("x-muztazh-token", "x")]] {
         assert_eq!(edge.server.get(ASK_INDEX, &headers).status, 401, "{headers:?}");
     }
     let list = edge.server.get("/tokens", &[own]);
-    assert_eq!(list.header("cache-control"), "public, max-age=5");
+    assert_eq!(list.header("cache-control"), "public, max-age=5, must-revalidate");
+    let made = Duration::from_secs(list.header("x-muztazh-made").parse().unwrap());
+    assert!(UNIX_EPOCH.elapsed().unwrap().abs_diff(made) < Duration::from_secs(10), "{made:?}");
     let list = String::from_utf8(list.body).unwrap();
     assert!(list.starts_with(&format!("- {sum} ")) && list.lines().count() == 1, "{list}");
 }
@@ -205,22 +212,24 @@ fn many_at_once_ask_a_new_worker() {
     assert_eq!(edge.world.registry.asked(FILE), 1);
 }
 
+/// After a quiet time, which is when a Worker has an old list and many requests come at once.
 #[test]
-fn a_withdrawn_token_ends_at_the_worker_too_and_a_new_one_begins() {
+fn after_15_seconds_no_request_finds_an_old_list_of_tokens() {
     let edge = edge("edge-withdrawn");
-    let becomes = |token: &str, want: u16| {
-        let start = Instant::now();
-        while edge.worker.get(CONFIG, &[("authorization", token)]).status != want {
-            assert!(start.elapsed() < Duration::from_secs(20), "never {want}");
-            std::thread::park_timeout(Duration::from_millis(100));
-        }
-    };
-    becomes(&edge.client, 200);
+    let status = |token: &str| edge.worker.get(ASK_FILE, &[("authorization", token)]).status;
+    assert_eq!(status(&edge.client), 200);
     let tokens = edge.world.dir.join("tokens");
     assert!(token(&tokens, &["remove", "ci"]).status.success());
     let other = add(&tokens, "other");
-    becomes(&edge.client, 401);
-    becomes(&other, 200);
+    #[expect(clippy::disallowed_methods, reason = "the 15 seconds are what is promised, and asking meanwhile would end the quiet")]
+    std::thread::sleep(Duration::from_secs(15));
+    std::thread::scope(|scope| {
+        for _ in 0..6 {
+            // The Worker alone refuses who isn't in its list, so that each 200 is from one with the new list.
+            scope.spawn(|| assert_eq!(status(&other), 200));
+            scope.spawn(|| assert_eq!(status(&edge.client), 401));
+        }
+    });
 }
 
 #[test]

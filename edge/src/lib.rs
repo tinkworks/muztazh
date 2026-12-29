@@ -8,7 +8,7 @@ use std::cell::RefCell;
 use std::rc::Rc;
 
 use js_sys::{Date, Object, Promise, Reflect};
-use muztazh_tokens::{ASK_FOR_TOKEN, LIST, ON_BEHALF, Tokens, asked_with, date};
+use muztazh_tokens::{ASK_FOR_TOKEN, LIST, MADE, ON_BEHALF, Tokens, asked_with, date};
 use wasm_bindgen::prelude::*;
 use wasm_bindgen_futures::JsFuture;
 use web_sys::{AbortSignal, Headers, Request, RequestInit, RequestRedirect, Response, ResponseInit, Url, console};
@@ -91,19 +91,21 @@ async fn tokens(url: &Url, secret: &str) -> Option<Rc<Tokens>> {
         Next::Ask(old) => old,
     };
     match list(url, secret).await {
-        Ok(tokens) => {
+        Ok((tokens, made)) => {
             let tokens = Rc::new(tokens);
-            TOKENS.with_borrow_mut(|list| list.keep(Rc::clone(&tokens), Date::now()));
+            TOKENS.with_borrow_mut(|list| list.keep(Rc::clone(&tokens), made, Date::now()));
             Some(tokens)
         }
         Err(error) => {
             console::error_2(&"no list of tokens:".into(), &error);
+            TOKENS.with_borrow_mut(|list| list.failed(Date::now()));
             old
         }
     }
 }
 
-async fn list(url: &Url, secret: &str) -> Result<Tokens, JsValue> {
+/// The server's list, or Cloudflare's copy of it, and when the server made it.
+async fn list(url: &Url, secret: &str) -> Result<(Tokens, f64), JsValue> {
     let how = as_the_worker(secret, &Headers::new()?)?;
     how.set_signal(Some(&AbortSignal::timeout_with_u32(WAIT_LIST)));
     let response: Response = JsFuture::from(ask(&format!("{}{LIST}", url.origin()), &how)).await?.dyn_into()?;
@@ -111,7 +113,9 @@ async fn list(url: &Url, secret: &str) -> Result<Tokens, JsValue> {
     if response.status() != 200 {
         return Err(format!("the server says {}: {text}", response.status()).into());
     }
-    Tokens::parse(&text).map_err(Into::into)
+    let made = response.headers().get(MADE)?.and_then(|seconds| seconds.parse::<f64>().ok());
+    let made = made.filter(|seconds| seconds.is_finite()).ok_or("the list doesn't say when it was made")?;
+    Ok((Tokens::parse(&text)?, made * 1000.0))
 }
 
 async fn pass_on(request: &Request, url: &Url, secret: &str, sha256: Option<&str>) -> Result<Response, JsValue> {

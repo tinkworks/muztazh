@@ -22,18 +22,17 @@ pub fn repository() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap_or(Path::new(".")).to_owned()
 }
 
-/// Compiles the Worker and writes its files into `out`. One at a time: cargo takes its output away for a moment while
-/// it writes it anew.
-pub fn build(out: &Path) -> Result<(), String> {
+/// Compiles the Worker in `target`, cargo's directory for it, and writes its files into `out`. One at a time: cargo takes
+/// its output away for a moment while it writes it anew.
+pub fn build(target: &Path, out: &Path) -> Result<(), String> {
     let (root, wasm) = (repository(), "wasm32-unknown-unknown");
-    let target = root.join("target");
     let failed = |error: std::io::Error| format!("{}: {error}", target.display());
-    std::fs::create_dir_all(&target).map_err(failed)?;
+    std::fs::create_dir_all(target).map_err(failed)?;
     let lock = File::create(target.join("edge.lock")).map_err(failed)?;
     lock.lock().map_err(failed)?;
     let cargo = std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
     let args = ["build", "--locked", "--quiet", "--package", "muztazh-edge", "--profile", "edge", "--target", wasm];
-    let status = Command::new(cargo).args(args).arg("--target-dir").arg(&target).current_dir(&root).status();
+    let status = Command::new(cargo).args(args).arg("--target-dir").arg(target).current_dir(&root).status();
     let status = status.map_err(|error| format!("cargo: {error}"))?;
     if !status.success() {
         return Err(format!("cargo: {status}"));

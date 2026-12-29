@@ -4,17 +4,23 @@ use std::rc::Rc;
 
 use muztazh_tokens::Tokens;
 
-/// Milliseconds a list is used without asking for a newer one. The server looks at its file every 5 seconds, and
-/// Cloudflare's cache keeps the list for 5: a withdrawal is known here after 15 seconds at most.
+/// Milliseconds since the server made a list that it is used without asking for a newer one.
 const FRESH: f64 = 5_000.0;
-/// The longest a list is used while the server gives none. What is in the cache is served meanwhile; a withdrawn token
-/// is good for that long too.
+/// And the most it is used while another request asks. Cloudflare's cache keeps a list for 5 seconds, and the server
+/// looks at its file every 5: a withdrawal is known here after 15 seconds at most.
+const WHILE_ASKED: f64 = 10_000.0;
+/// The longest a list is used while the server gives no newer one. What is in the cache is served meanwhile; a
+/// withdrawn token is good for that long too.
 const OLD: f64 = 3_600_000.0;
 
-/// The list this instance has, and when it asked. Times are JavaScript's: milliseconds since 1970.
+/// The list this instance has. Times are JavaScript's: milliseconds since 1970.
 pub(crate) struct List {
+    /// With the time at which the server made it, so that neither a slow answer nor an old copy in the cache makes it
+    /// any younger.
     kept: Option<(Rc<Tokens>, f64)>,
     asked: f64,
+    /// When there was no newer one to be had.
+    failed: f64,
 }
 
 pub(crate) enum Next {
@@ -25,24 +31,35 @@ pub(crate) enum Next {
 
 impl List {
     pub(crate) const fn new() -> List {
-        List { kept: None, asked: f64::NEG_INFINITY }
+        List { kept: None, asked: f64::NEG_INFINITY, failed: f64::NEG_INFINITY }
     }
 
-    /// Of many requests at a time one asks, and the others use the list there is. Without a list each has to ask: one
-    /// request can't wait for another's answer in a Worker.
+    /// One request can't wait for another's answer in a Worker. So of many at a time one asks, as long as the list is
+    /// still good enough for the others, and else each of them does.
     pub(crate) fn next(&mut self, now: f64) -> Next {
-        let kept = self.kept.as_ref().filter(|(_, read)| now - read < OLD);
-        match kept {
-            Some((tokens, read)) if now - read < FRESH || now - self.asked < FRESH => Next::Use(Rc::clone(tokens)),
-            kept => {
-                self.asked = now;
-                Next::Ask(kept.map(|(tokens, _)| Rc::clone(tokens)))
+        let kept = self.kept.as_ref().filter(|(_, made)| now - made < OLD);
+        if let Some((tokens, made)) = kept {
+            let (age, asking) = (now - made, now - self.asked < FRESH);
+            if age < FRESH || (age < WHILE_ASKED && asking) || now - self.failed < FRESH {
+                return Next::Use(Rc::clone(tokens));
             }
+        }
+        self.asked = now;
+        Next::Ask(kept.map(|(tokens, _)| Rc::clone(tokens)))
+    }
+
+    /// `made` is the server's clock, and one that is ahead makes no list younger than its arrival.
+    pub(crate) fn keep(&mut self, tokens: Rc<Tokens>, made: f64, now: f64) {
+        let made = made.min(now);
+        self.kept = Some((tokens, made));
+        if now - made >= WHILE_ASKED {
+            self.failed(now);
         }
     }
 
-    pub(crate) fn keep(&mut self, tokens: Rc<Tokens>, now: f64) {
-        self.kept = Some((tokens, now));
+    /// The server gave none. It isn't asked again for 5 seconds, or each request would wait for it.
+    pub(crate) fn failed(&mut self, now: f64) {
+        self.failed = now;
     }
 }
 
@@ -59,13 +76,42 @@ mod tests {
     }
 
     #[test]
-    fn one_asks_every_5_seconds_and_a_list_does_for_an_hour_without_the_server() {
+    fn one_asks_while_the_list_is_good_enough_for_the_others() {
         let mut list = List::new();
         assert_eq!([next(&mut list, 0.0), next(&mut list, 1.0)], ["ask", "ask"]);
-        list.keep(Rc::default(), 10.0);
-        assert_eq!([next(&mut list, 11.0), next(&mut list, 5_009.0)], ["use", "use"]);
-        // The server doesn't answer: nothing newer is kept.
-        assert_eq!([next(&mut list, 5_010.0), next(&mut list, 5_011.0)], ["ask, or use", "use"]);
-        assert_eq!([next(&mut list, 3_600_009.0), next(&mut list, 3_600_010.0)], ["ask, or use", "ask"]);
+        list.keep(Rc::default(), 0.0, 10.0);
+        assert_eq!([next(&mut list, 11.0), next(&mut list, 4_999.0)], ["use", "use"]);
+        assert_eq!([next(&mut list, 5_001.0), next(&mut list, 5_002.0)], ["ask, or use", "use"]);
+        // The answer takes long, and the list is too old for anyone by now.
+        assert_eq!([next(&mut list, 9_999.0), next(&mut list, 10_000.0)], ["use", "ask, or use"]);
+    }
+
+    #[test]
+    fn after_a_quiet_time_each_asks() {
+        let mut list = List::new();
+        list.keep(Rc::default(), 0.0, 0.0);
+        assert_eq!([next(&mut list, 25_000.0), next(&mut list, 25_001.0)], ["ask, or use", "ask, or use"]);
+    }
+
+    #[test]
+    fn without_the_server_a_list_does_for_an_hour() {
+        let mut list = List::new();
+        list.keep(Rc::default(), 0.0, 0.0);
+        assert_eq!(next(&mut list, 20_000.0), "ask, or use");
+        list.failed(20_100.0);
+        assert_eq!([next(&mut list, 25_099.0), next(&mut list, 25_100.0)], ["use", "ask, or use"]);
+        // The cache still has a copy, and gives it again and again. That isn't a newer list.
+        for now in [1_000_000.0, 3_599_000.0] {
+            list.keep(Rc::default(), 0.0, now);
+            assert_eq!(next(&mut list, now + 1.0), "use");
+        }
+        assert_eq!(next(&mut list, 3_600_000.0), "ask");
+    }
+
+    #[test]
+    fn a_server_whose_clock_is_ahead_makes_no_list_younger() {
+        let mut list = List::new();
+        list.keep(Rc::default(), 9e12, 1_000.0);
+        assert_eq!([next(&mut list, 5_999.0), next(&mut list, 6_000.0)], ["use", "ask, or use"]);
     }
 }

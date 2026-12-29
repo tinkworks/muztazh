@@ -3,8 +3,9 @@
 use std::process::ExitCode;
 
 fn main() -> ExitCode {
-    let out = muztazh_edge_build::repository().join("target/edge-worker");
-    match muztazh_edge_build::build(&out) {
+    let target = muztazh_edge_build::repository().join("target");
+    let out = target.join("edge-worker");
+    match muztazh_edge_build::build(&target, &out) {
         Ok(()) => {
             println!("{}", out.display());
             ExitCode::SUCCESS
