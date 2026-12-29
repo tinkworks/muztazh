@@ -432,7 +432,7 @@ fn becomes(muztazh: &Muztazh, token: &str, want: u16) {
     let start = Instant::now();
     while muztazh.get("/cargo/index/config.json", &[("authorization", token)]).status != want {
         assert!(start.elapsed() < Duration::from_secs(20), "never {want}");
-        std::thread::yield_now();
+        std::thread::park_timeout(Duration::from_millis(50));
     }
 }
 
@@ -506,4 +506,39 @@ fn without_a_good_token_no_registry_is_asked() {
         }
     }
     assert_eq!((registry.asked_at_all(), files_in(&dir.join("store/blobs"))), (0, 0));
+}
+
+#[test]
+fn a_changed_token_file_stays_readable_and_the_one_that_a_link_names() {
+    use std::os::unix::fs::{PermissionsExt as _, symlink};
+    let dir = scratch("tokens-link");
+    let (file, link, nowhere) = (dir.join("tokens"), dir.join("link"), dir.join("nowhere"));
+    add(&file, "a");
+    let mode = |path: &Path| std::fs::metadata(path).unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode(&file), 0o600);
+    std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o640)).unwrap();
+    symlink(&file, &link).unwrap();
+    add(&link, "b");
+    assert!(token(&link, &["remove", "a"]).status.success());
+    assert!(std::fs::symlink_metadata(&link).unwrap().is_symlink());
+    let text = std::fs::read_to_string(&file).unwrap();
+    assert!(text.starts_with("b ") && text.lines().count() == 1, "{text}");
+    assert_eq!(mode(&file), 0o640);
+    symlink(dir.join("missing"), &nowhere).unwrap();
+    assert!(!token(&nowhere, &["add", "c"]).status.success());
+}
+
+#[test]
+fn changes_at_once_are_all_made() {
+    let file = scratch("tokens-at-once").join("tokens");
+    add(&file, "old");
+    std::thread::scope(|scope| {
+        let file = &file;
+        for at in 0..8 {
+            scope.spawn(move || add(file, &format!("ci-{at}")));
+        }
+        scope.spawn(move || assert!(token(file, &["remove", "old"]).status.success()));
+    });
+    let text = std::fs::read_to_string(&file).unwrap();
+    assert!(text.lines().count() == 8 && !text.contains("old"), "{text}");
 }
