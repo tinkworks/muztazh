@@ -1,0 +1,188 @@
+//! What every format's tests need: a fake registry that counts what it is asked, a running muztazh, and plain requests.
+
+use std::collections::HashMap;
+use std::io::{BufRead as _, BufReader, Read as _, Write as _};
+use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::sync::{Arc, Condvar, Mutex};
+
+/// An empty directory of this test's own.
+pub(crate) fn scratch(name: &str) -> PathBuf {
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join(name);
+    if dir.exists() {
+        std::fs::remove_dir_all(&dir).expect("clear the last run's files");
+    }
+    std::fs::create_dir_all(&dir).expect("a scratch directory");
+    dir
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Mood {
+    Well,
+    /// Answers 503.
+    Down,
+    /// Closes the connection halfway through a file.
+    CutsOff,
+}
+
+struct State {
+    files: HashMap<String, Vec<u8>>,
+    asked: Vec<String>,
+    mood: Mood,
+    held: bool,
+}
+
+/// A registry on this machine. An `ETag` is the file's length and first bytes: enough to tell the tests' files apart.
+#[derive(Clone)]
+pub(crate) struct Registry {
+    pub(crate) url: String,
+    state: Arc<(Mutex<State>, Condvar)>,
+}
+
+impl Registry {
+    pub(crate) fn start() -> Registry {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("a port");
+        let url = format!("http://{}", listener.local_addr().expect("its address"));
+        let state = State { files: HashMap::new(), asked: Vec::new(), mood: Mood::Well, held: false };
+        let registry = Registry { url, state: Arc::new((Mutex::new(state), Condvar::new())) };
+        let served = registry.clone();
+        std::thread::spawn(move || {
+            for stream in listener.incoming().flatten() {
+                let served = served.clone();
+                std::thread::spawn(move || served.serve(stream));
+            }
+        });
+        registry
+    }
+
+    pub(crate) fn put(&self, path: &str, bytes: impl Into<Vec<u8>>) {
+        self.state.0.lock().unwrap().files.insert(path.to_owned(), bytes.into());
+    }
+
+    pub(crate) fn mood(&self, mood: Mood) {
+        self.state.0.lock().unwrap().mood = mood;
+    }
+
+    /// Answers nothing until released.
+    pub(crate) fn hold(&self, held: bool) {
+        self.state.0.lock().unwrap().held = held;
+        self.state.1.notify_all();
+    }
+
+    /// How often a path was asked for.
+    pub(crate) fn asked(&self, path: &str) -> usize {
+        self.state.0.lock().unwrap().asked.iter().filter(|p| *p == path).count()
+    }
+
+    /// How many requests came, for any path.
+    pub(crate) fn asked_at_all(&self) -> usize {
+        self.state.0.lock().unwrap().asked.len()
+    }
+
+    fn serve(&self, mut stream: TcpStream) {
+        let Some((path, headers)) = head(&stream) else { return };
+        let (found, mood) = {
+            let mut state = self.state.0.lock().unwrap();
+            state.asked.push(path.clone());
+            let state = self.state.1.wait_while(state, |s| s.held).unwrap();
+            (state.files.get(&path).cloned(), state.mood)
+        };
+        let close = "connection: close\r\n";
+        let _ = match found {
+            _ if mood == Mood::Down => write!(stream, "HTTP/1.1 503 Down\r\n{close}content-length: 0\r\n\r\n"),
+            None => write!(stream, "HTTP/1.1 404 No\r\n{close}content-length: 0\r\n\r\n"),
+            Some(bytes) => {
+                let etag = format!("\"{}-{:?}\"", bytes.len(), bytes.iter().map(|b| u32::from(*b)).sum::<u32>());
+                if headers.get("if-none-match") == Some(&etag) {
+                    write!(stream, "HTTP/1.1 304 Same\r\n{close}etag: {etag}\r\n\r\n")
+                } else {
+                    let sent = if mood == Mood::CutsOff { bytes.len() / 2 } else { bytes.len() };
+                    write!(stream, "HTTP/1.1 200 OK\r\n{close}etag: {etag}\r\ncontent-length: {}\r\n\r\n", bytes.len())
+                        .and_then(|()| stream.write_all(&bytes[..sent]))
+                }
+            }
+        };
+    }
+}
+
+/// A request's path, or an answer's status, and the headers.
+fn head(stream: &TcpStream) -> Option<(String, HashMap<String, String>)> {
+    let mut lines = BufReader::new(stream.try_clone().ok()?).lines();
+    let path = lines.next()?.ok()?.split(' ').nth(1)?.to_owned();
+    let mut headers = HashMap::new();
+    for line in lines.map_while(Result::ok).take_while(|line| !line.is_empty()) {
+        let (name, value) = line.split_once(':')?;
+        headers.insert(name.to_ascii_lowercase(), value.trim().to_owned());
+    }
+    Some((path, headers))
+}
+
+pub(crate) struct Muztazh {
+    child: Child,
+    pub(crate) address: SocketAddr,
+}
+
+impl Drop for Muztazh {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+impl Muztazh {
+    pub(crate) fn start(dir: &Path, args: &[&str]) -> Muztazh {
+        let mut child = Command::new(env!("CARGO_BIN_EXE_muztazh"))
+            .args(["serve", "--listen", "127.0.0.1:0", "--dir"])
+            .arg(dir)
+            .args(args)
+            .stdout(Stdio::piped())
+            .spawn()
+            .expect("run muztazh");
+        let mut out = BufReader::new(child.stdout.take().expect("its output"));
+        let mut line = String::new();
+        out.read_line(&mut line).expect("its first line");
+        let address = line.trim().strip_prefix("listening on http://").expect("an address").parse().expect("an address");
+        // Read on, or its log fills the pipe and it stands still.
+        std::thread::spawn(move || std::io::copy(&mut out, &mut std::io::sink()));
+        Muztazh { child, address }
+    }
+
+    pub(crate) fn get(&self, path: &str, headers: &[(&str, &str)]) -> Answer {
+        self.ask("GET", path, headers)
+    }
+
+    pub(crate) fn ask(&self, method: &str, path: &str, headers: &[(&str, &str)]) -> Answer {
+        let mut stream = TcpStream::connect(self.address).expect("connect");
+        let mut request = format!("{method} {path} HTTP/1.1\r\nhost: x\r\nconnection: close\r\n");
+        for (name, value) in headers {
+            request.push_str(&format!("{name}: {value}\r\n"));
+        }
+        stream.write_all(format!("{request}\r\n").as_bytes()).expect("send");
+        let mut all = Vec::new();
+        stream.read_to_end(&mut all).expect("read");
+        let end = all.windows(4).position(|w| w == b"\r\n\r\n").expect("a head") + 4;
+        let mut lines = std::str::from_utf8(&all[..end]).expect("text").lines();
+        let status = lines.next().and_then(|l| l.split(' ').nth(1)).and_then(|s| s.parse().ok()).expect("a status");
+        let headers = lines.filter_map(|l| l.split_once(':')).map(|(n, v)| (n.to_ascii_lowercase(), v.trim().to_owned())).collect();
+        Answer { status, headers, body: all.split_off(end) }
+    }
+}
+
+#[derive(Debug)]
+pub(crate) struct Answer {
+    pub(crate) status: u16,
+    pub(crate) headers: HashMap<String, String>,
+    pub(crate) body: Vec<u8>,
+}
+
+impl Answer {
+    pub(crate) fn header(&self, name: &str) -> &str {
+        self.headers.get(name).map_or("", String::as_str)
+    }
+}
+
+/// How many files are kept, unfinished ones too.
+pub(crate) fn files_in(dir: &Path) -> usize {
+    std::fs::read_dir(dir).map_or(0, |entries| entries.flatten().map(|e| if e.path().is_dir() { files_in(&e.path()) } else { 1 }).sum())
+}

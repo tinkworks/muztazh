@@ -1,0 +1,149 @@
+//! The server: who asks, for what, and the answer.
+
+use std::convert::Infallible;
+use std::net::SocketAddr;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use hyper::body::Incoming;
+use hyper::header::{self, HeaderValue};
+use hyper::service::service_fn;
+use hyper::{Method, Request, Response, StatusCode};
+use hyper_util::rt::{TokioExecutor, TokioIo, TokioTimer};
+use hyper_util::server::conn::auto;
+use hyper_util::server::graceful::GracefulShutdown;
+use tokio::net::TcpListener;
+use tokio::signal::unix::{SignalKind, signal};
+
+use crate::answer::{self, Body};
+use crate::auth::Tokens;
+use crate::cargo::{self, Cargo};
+use crate::fail::Fail;
+use crate::store::Store;
+use crate::upstream::Upstream;
+
+/// How long a stop waits for answers under way.
+const GRACE: Duration = Duration::from_secs(20);
+
+pub(crate) struct Config {
+    pub(crate) listen: SocketAddr,
+    pub(crate) dir: PathBuf,
+    pub(crate) url: Option<String>,
+    pub(crate) tokens: Option<PathBuf>,
+    pub(crate) cargo: cargo::Config,
+}
+
+struct Server {
+    url: String,
+    tokens: Option<Tokens>,
+    cargo: Cargo,
+}
+
+pub(crate) async fn run(config: Config) -> Result<(), String> {
+    let tokens = config.tokens.as_deref().map(Tokens::read).transpose()?;
+    if tokens.is_none() && !config.listen.ip().is_loopback() {
+        return Err(format!("{} can be reached from outside: --tokens must say who may ask", config.listen));
+    }
+    if config.url.is_none() && config.listen.ip().is_unspecified() {
+        return Err(format!("{} is no address a client can use: --url must say which one is", config.listen));
+    }
+    let store = Store::open(&config.dir).map_err(|error| format!("{}: {error}", config.dir.display()))?;
+    let cargo = Cargo::new(config.cargo, Arc::new(store), Arc::new(Upstream::new()?))?;
+    // Before the line that says it listens: who reads that line may send the signal at once.
+    let stop = |kind| signal(kind).map_err(|error| format!("signals: {error}"));
+    let (mut terminate, mut interrupt) = (stop(SignalKind::terminate())?, stop(SignalKind::interrupt())?);
+    let listener = TcpListener::bind(config.listen).await.map_err(|error| format!("{}: {error}", config.listen))?;
+    let address = listener.local_addr().map_err(|error| error.to_string())?;
+    let url = config.url.map_or_else(|| format!("http://{address}"), |url| url.trim_end_matches('/').to_owned());
+    println!("listening on http://{address}");
+
+    let server = Arc::new(Server { url, tokens, cargo });
+    let mut http = auto::Builder::new(TokioExecutor::new());
+    http.http1().timer(TokioTimer::new()).header_read_timeout(Duration::from_secs(30));
+    http.http2().timer(TokioTimer::new());
+    let open = GracefulShutdown::new();
+    loop {
+        let stream = tokio::select! {
+            accepted = listener.accept() => match accepted {
+                Ok((stream, _)) => stream,
+                // Out of file descriptors, or a client already gone: the next one may do better.
+                Err(error) => {
+                    eprintln!("muztazh: accept: {error}");
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                    continue;
+                }
+            },
+            _ = terminate.recv() => break,
+            _ = interrupt.recv() => break,
+        };
+        let _ = stream.set_nodelay(true);
+        let server = Arc::clone(&server);
+        let service = service_fn(move |request| {
+            let server = Arc::clone(&server);
+            async move { Ok::<_, Infallible>(server.answer(request).await) }
+        });
+        let connection = open.watch(http.serve_connection(TokioIo::new(stream), service).into_owned());
+        tokio::spawn(async move {
+            // A client that hangs up is no news.
+            let _ = connection.await;
+        });
+    }
+    drop(listener);
+    let _ = tokio::time::timeout(GRACE, open.shutdown()).await;
+    Ok(())
+}
+
+impl Server {
+    async fn answer(&self, request: Request<Incoming>) -> Response<Body> {
+        let start = Instant::now();
+        let (method, path) = (request.method().clone(), request.uri().path().to_owned());
+        let who = request.headers().get(header::AUTHORIZATION).and_then(|v| v.to_str().ok());
+        let client = match &self.tokens {
+            None => Some("anyone"),
+            Some(tokens) => who.and_then(|header| tokens.client(header)),
+        };
+        let response = match client {
+            _ if path == "/healthz" => answer::text(StatusCode::OK, "ok\n".to_owned()),
+            None => refuse(),
+            Some(_) if method != Method::GET && method != Method::HEAD => {
+                let mut response = answer::text(StatusCode::METHOD_NOT_ALLOWED, "only GET and HEAD\n".to_owned());
+                response.headers_mut().insert(header::ALLOW, HeaderValue::from_static("GET, HEAD"));
+                response
+            }
+            Some(_) => self.file(&request, &path).await.unwrap_or_else(|fail| {
+                if !matches!(fail, Fail::Missing) {
+                    eprintln!("muztazh: {path}: {fail}");
+                }
+                answer::text(fail.status(), format!("{fail}\n"))
+            }),
+        };
+        if path != "/healthz" {
+            let cache = response.headers().get("x-cache").and_then(|v| v.to_str().ok()).unwrap_or("-");
+            let (status, ms) = (response.status().as_u16(), start.elapsed().as_millis());
+            // The path as Debug: a client must not write lines of its own into the log.
+            println!("{method} {path:?} {status} {cache} {ms} ms {}", client.unwrap_or("-"));
+        }
+        response
+    }
+
+    async fn file(&self, request: &Request<Incoming>, path: &str) -> Result<Response<Body>, Fail> {
+        let path = path.strip_prefix("/cargo/").ok_or(Fail::Missing)?;
+        if path == "index/config.json" {
+            let config = Cargo::config(&self.url, self.tokens.is_some());
+            let mut response = answer::text(StatusCode::OK, config);
+            response.headers_mut().insert(header::CONTENT_TYPE, HeaderValue::from_static("application/json"));
+            return Ok(response);
+        }
+        let found = self.cargo.get(path).await?;
+        answer::file(request.method(), request.headers(), found, self.tokens.is_none()).await
+    }
+}
+
+/// Asks for a token in the way each client understands: cargo reads its own scheme, the rest `Basic`.
+fn refuse() -> Response<Body> {
+    let mut response = answer::text(StatusCode::UNAUTHORIZED, "a token is needed\n".to_owned());
+    response.headers_mut().append(header::WWW_AUTHENTICATE, HeaderValue::from_static("Cargo"));
+    response.headers_mut().append(header::WWW_AUTHENTICATE, HeaderValue::from_static("Basic realm=\"muztazh\""));
+    response
+}

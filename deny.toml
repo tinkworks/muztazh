@@ -7,7 +7,7 @@ yanked = "deny"
 [licenses]
 # The tool's own crates are FSL-1.1-ALv2 and `publish = false`: not checked.
 private = { ignore = true }
-allow = ["Apache-2.0", "MIT", "Unicode-3.0"]
+allow = ["Apache-2.0", "BSD-3-Clause", "CDLA-Permissive-2.0", "ISC", "MIT", "Unicode-3.0"]
 unused-allowed-license = "allow"
 
 [bans]

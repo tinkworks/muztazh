@@ -5,16 +5,34 @@ Fetches packages from public registries once, checks them, and serves them to ev
 ## Rules
 
 - Work on a branch and open a pull request. Never push to `main`.
-- A check answers in under a second. Work grows with the change or the named target, never with the
-  size of the repository.
-- Never report success for work that didn't happen: no match, no input or an unreadable file is an
-  error with its own exit code.
+- Never send or keep a file that wasn't checked against what its registry publishes.
+- An upstream that doesn't answer is a 502, never a 404: a client must not conclude that a package is gone.
+- Nothing a client sends picks the host that is asked. A name becomes a path only after a check of every byte.
+- A format is done when its real client works against it in a test, with the second fetch from the cache.
+- Never print a token, nor the line of a file that may hold one.
 - A new dependency needs a reason: `default-features = false`, only the features used, one version
   of every crate (`deny.toml`).
 - No `unsafe`.
-- Unit tests live in the module. `tests/cli.rs` runs the built binary. Tests write only under
+- Unit tests live in the module. `tests/cli.rs` and a file for each format run the built binary. Tests write only under
   `CARGO_TARGET_TMPDIR`.
 - A number in the README names the machine, the date and the command that reproduces it.
+
+## Map
+
+- `src/main.rs`: the command line.
+- `src/serve.rs`: the listener, who may ask, the log, and which format a path belongs to.
+- `src/cargo.rs`: crates: the sparse index and the crate files.
+- `src/store.rs`: files on disk. A blob has its name only when it is whole, hashed and synced.
+- `src/flight.rs`: one fetch for all who ask at the same time.
+- `src/upstream.rs`: requests to registries.
+- `src/answer.rs`: a file as an HTTP answer: ranges, conditions, how long it may be kept.
+- `src/auth.rs`: tokens, in the three ways clients send them.
+- `tests/support/`: a fake registry that counts what it is asked, and a running muztazh.
+- `docs/design.md`: the design, what is decided, and what is not built yet.
+
+## Next
+
+The order in `docs/design.md`.
 
 ## Validate
 
