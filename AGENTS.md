@@ -28,7 +28,7 @@ Fetches packages from public registries once, checks them, and serves them to ev
 - `src/answer.rs`: a file as an HTTP answer: ranges, conditions, how long it may be kept.
 - `src/auth.rs`: tokens, in the three ways clients send them.
 - `tests/support/`: a fake registry that counts what it is asked, and a running muztazh.
-- `docs/design.md`: the design, and what the owner has still to decide.
+- `docs/design.md`: the design, what is decided, and what is not built yet.
 
 ## Next
 

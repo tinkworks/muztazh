@@ -1,16 +1,17 @@
 # Design
 
-Status: **proposed on 2026-12-28, waiting for the owner.** The crates format exists as a local prototype. Nothing is
-deployed, and no repository, account or cloud resource has been made.
+Status: **approved on 2026-12-29.** The crates format exists as a local prototype. Nothing is deployed, and of what
+follows, the object store, the edge token check, the client setup command and the hold on new versions are not built.
 
-## The recommendation
+## The design
 
-One Rust program on one Fly machine in `iad`, with its files on a Fly volume, and CloudFront in front of it for
-everyone outside Fly. mek and grotz reach it over Fly's private network, where traffic within a region is free. Every
-request needs a token. Formats come one at a time: crates, Maven, plain downloads for Bazel, Python, npm, Go.
+One Rust program on a Fly machine in `iad`, with its files in Cloudflare R2, and CloudFront in front of it for
+everyone outside Fly. CloudFront is the only AWS service used. mek and grotz reach the program over Fly's private
+network, where traffic within a region is free. Every request needs a token. Formats come one at a time: crates,
+Maven, plain downloads for Bazel, Python, npm, Go.
 
-S3 is not in the first version. It becomes the store when the kept files pass about 50 GB (see [Where files
-live](#where-files-live)).
+It serves CI, builders and developers' machines, for every repository under active development. If it is down, builds
+use the public registries.
 
 ## Who needs what
 
@@ -20,6 +21,8 @@ Read from both repositories on 2026-12-28.
 | --- | --- | --- |
 | mek's jobs | A fetch phase with the network on, then the command runs offline. What it fetched is packed and kept in a bucket for each repository, so a changed lockfile downloads everything again | crates, Maven and Bazel's downloads close by. No secret may be on the job's machine |
 | mek's boxes | `--net registries` allows 13 package hosts through mek's own proxy | One host in place of 13, later |
+| GitHub Actions | Each run downloads from the public registries, or restores a cache kept for its repository | One cache for all repositories, through CloudFront |
+| Developers' machines | From the public registries | The same, with a token for each machine |
 | grotz | Nothing: its actions have no network. Whoever builds on it (a laptop, CI, mek) fetches first, with Bazel | Bazel's downloads: crates, Maven files, archives, toolchains |
 
 Crates come first because both need them most. The three projects grotz's README measures (rust-build, mek, waaagh)
@@ -34,8 +37,8 @@ for *packages* and doesn't replace it.
 ```
 laptop, GitHub runner ──> CloudFront ──┐
                                        ├──> muztazh on Fly (iad) ──> crates.io, Maven Central, ...
-mek's jobs, grotz's builds in iad ─────┘    volume: blobs by SHA-256
-         (private network)
+mek's jobs, grotz's builds in iad ─────┘         │
+         (private network)                       └──> R2: blobs by SHA-256
 ```
 
 - **Files that never change** (a crate, a jar, a wheel) are kept under their SHA-256 and sent with
@@ -74,6 +77,27 @@ package is gone.
   server.** So the token has to be checked at the edge, by a CloudFront Function with the hashes in its key-value
   store. Until that exists, answers to a token are marked `private`, which CloudFront doesn't cache.
 - **mek's jobs hold no secret.** `mek job` adds the token from outside the command, as it does for grotz's key.
+- **Pull requests from forks get no token**, because GitHub gives them no secrets. They use the public registries.
+
+### When muztazh is down
+
+Bazel can try the public address after a rewritten one. cargo, Gradle, npm and uv ask only the address in their
+configuration. So `muztazh setup` will ask `/healthz` first, and write a client's configuration only if it gets an
+answer; otherwise the client keeps the public registries. A build that has started when muztazh goes down still fails.
+Lockfiles hold checksums, so it doesn't matter to a locked build which of the two a file came from.
+
+### New versions are held for 3 days
+
+A version is hidden until 3 days after it was published, because most malicious releases are found within days.
+
+- The index is where it is hidden: a client that resolves versions then picks an older one. Each line of crates.io's
+  index has the time (`pubtime`). npm, PyPI and Go's proxy have one too. Maven's metadata has none for each version, so
+  the `Last-Modified` of the version's `.pom` has to do. To be tested.
+- A list of names and versions is let through at once: urgent fixes, and packages of our own.
+- A lockfile that already names a held version fails, with an answer that names the version and when it is let through.
+  It must not look like a missing package.
+- It guards updates made through muztazh, and isn't a wall: a build that uses the public registries isn't held.
+- An unknown publishing time counts as held only if muztazh first saw the version less than 3 days ago.
 
 ### Private and public names
 
@@ -106,15 +130,16 @@ so the server will take a list of its own addresses and answer with the one that
 
 ### Where files live
 
-| | Fly volume | S3 behind CloudFront |
-| --- | --- | --- |
-| Price of keeping a GB | higher | about a sixth |
-| To mek and grotz in `iad` | free, same region | through CloudFront, billed past its free allowance |
-| If the machine is lost | the cache is empty and fills again | files stay, and can be served while Fly is down |
-| Work to build | done | signing, a second path for files, private access |
+In R2. Its transfer out is free, so a file that CloudFront doesn't hold costs only Fly's transfer. Files outlive the
+machine, and a second machine can use the same store. The other choices were a Fly volume (nothing to build, but
+one machine's disk, and several times the price for a GB) and S3 (a second AWS service).
 
-A cache can always be filled again, so the volume's weakness costs time, not data. simee's whole Android
-repository cache was 5.9 GB packed, so 20 GB is a sensible start.
+The machine's disk stays as a small cache of files used lately, which is what the prototype has now. A file is hashed
+before it is stored, and again when it comes back from R2. If R2 doesn't answer, the file is fetched from upstream.
+
+### Cost
+
+There is an alarm on the month's expected cost, and no limit that turns clients away.
 
 ### Language
 
@@ -135,7 +160,7 @@ in it would be shared.
 
 1. Crates (prototype done), and Bazel's use of them.
 2. Maven: Central, Google, the Gradle plugin portal; sending while fetching.
-3. Plain downloads from a list of hosts, for Bazel's archives and toolchains.
-4. Python, npm, Go.
-
-Before the first deploy: a size limit that drops the files used longest ago, the edge token check, and metrics.
+3. What the first deploy needs: R2, a size limit on the machine's disk, the edge token check, the hold on new
+   versions, `muztazh setup`, metrics and the cost alarm.
+4. Plain downloads from a list of hosts, for Bazel's archives and toolchains.
+5. Python, npm, Go.
