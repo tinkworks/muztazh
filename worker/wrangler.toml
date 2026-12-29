@@ -1,0 +1,37 @@
+# How the Worker is put on Cloudflare: README.md, "On Cloudflare". `cargo run -p muztazh-worker-build` makes `main`.
+name = "muztazh"
+main = "../target/cloudflare/worker.js"
+no_bundle = true
+compatibility_date = "2026-12-01"
+# Only at the address that its route names.
+workers_dev = false
+preview_urls = false
+
+[[rules]]
+type = "ESModule"
+globs = ["**/*.js"]
+
+# The files, the indexes and the list of tokens.
+[[r2_buckets]]
+binding = "FILES"
+bucket_name = "muztazh"
+
+# One for each file that is being fetched, and for each index.
+[[durable_objects.bindings]]
+name = "ONE"
+class_name = "One"
+
+[[migrations]]
+tag = "v1"
+new_sqlite_classes = ["One"]
+
+# Cloudflare's cache is behind the check of the token: only what `Packages` answers goes into it.
+[cache]
+enabled = false
+
+[exports.Packages]
+type = "worker"
+cache = { enabled = true }
+
+[observability]
+enabled = true

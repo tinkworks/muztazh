@@ -1,10 +1,15 @@
 //! What every format's tests need: a fake registry that counts what it is asked, a running muztazh, and plain requests.
 
+pub(crate) mod r2;
+pub(crate) mod worker;
+#[path = "crates.rs"]
+pub(crate) mod world;
+
 use std::collections::HashMap;
 use std::io::{BufRead as _, BufReader, Read as _, Write as _};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+use std::process::Child;
 use std::sync::{Arc, Condvar, Mutex};
 
 /// An empty directory of this test's own.
@@ -63,7 +68,8 @@ impl Registry {
         self.put_with(path, bytes, "");
     }
 
-    /// `headers` are whole lines, each with its line end. With a `location` the answer is a redirect.
+    /// `headers` are whole lines, each with its line end. With a `location` the answer is a redirect. With `no-length` it
+    /// doesn't say how long it is, and a `content-length` is said in place of the true one.
     pub(crate) fn put_with(&self, path: &str, bytes: impl Into<Vec<u8>>, headers: &str) {
         self.state.0.lock().unwrap().files.insert(path.to_owned(), (bytes.into(), headers.to_owned()));
     }
@@ -110,7 +116,9 @@ impl Registry {
                     write!(stream, "HTTP/1.1 304 Same\r\n{close}etag: {etag}\r\n\r\n")
                 } else {
                     let half = bytes.len() / 2;
-                    write!(stream, "HTTP/1.1 200 OK\r\n{close}{own}etag: {etag}\r\ncontent-length: {}\r\n\r\n", bytes.len())
+                    let said = own.starts_with("no-length:") || own.starts_with("content-length:");
+                    let length = if said { String::new() } else { format!("content-length: {}\r\n", bytes.len()) };
+                    write!(stream, "HTTP/1.1 200 OK\r\n{close}{own}etag: {etag}\r\n{length}\r\n")
                         .and_then(|()| stream.write_all(&bytes[..half]))
                         .and_then(|()| {
                             let state = self.state.1.wait_while(self.state.0.lock().unwrap(), |s| s.mood == Mood::Pauses).unwrap();
@@ -136,7 +144,7 @@ fn head(stream: &TcpStream) -> Option<(String, HashMap<String, String>)> {
     Some((path, headers))
 }
 
-/// The server, or the Worker in front of it.
+/// The Worker, running.
 pub(crate) struct Muztazh {
     pub(crate) child: Child,
     pub(crate) address: SocketAddr,
@@ -150,23 +158,6 @@ impl Drop for Muztazh {
 }
 
 impl Muztazh {
-    pub(crate) fn start(dir: &Path, args: &[&str]) -> Muztazh {
-        let mut child = Command::new(env!("CARGO_BIN_EXE_muztazh"))
-            .args(["serve", "--listen", "127.0.0.1:0", "--dir"])
-            .arg(dir)
-            .args(args)
-            .stdout(Stdio::piped())
-            .spawn()
-            .expect("run muztazh");
-        let mut out = BufReader::new(child.stdout.take().expect("its output"));
-        let mut line = String::new();
-        out.read_line(&mut line).expect("its first line");
-        let address = line.trim().strip_prefix("listening on http://").expect("an address").parse().expect("an address");
-        // Read on, or its log fills the pipe and it stands still.
-        std::thread::spawn(move || std::io::copy(&mut out, &mut std::io::sink()));
-        Muztazh { child, address }
-    }
-
     pub(crate) fn get(&self, path: &str, headers: &[(&str, &str)]) -> Answer {
         self.ask("GET", path, headers)
     }
@@ -231,9 +222,4 @@ impl Answer {
     pub(crate) fn header(&self, name: &str) -> &str {
         self.headers.get(name).map_or("", String::as_str)
     }
-}
-
-/// How many files are kept, unfinished ones too.
-pub(crate) fn files_in(dir: &Path) -> usize {
-    std::fs::read_dir(dir).map_or(0, |entries| entries.flatten().map(|e| if e.path().is_dir() { files_in(&e.path()) } else { 1 }).sum())
 }

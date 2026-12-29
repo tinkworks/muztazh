@@ -13,7 +13,7 @@ failure-output = "immediate-final"
 filter = "test(/^gradle_/)"
 slow-timeout = { period = "30s", terminate-after = 4 }
 
-# Each has the Worker compiled first, and one waits for 15 seconds besides.
+# Each has the Worker compiled first, and some wait for 10 seconds besides.
 [[profile.default.overrides]]
-filter = "binary(edge)"
+filter = "binary(crates) | binary(maven) | binary(tokens)"
 slow-timeout = { period = "30s", terminate-after = 4 }

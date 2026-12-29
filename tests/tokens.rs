@@ -1,0 +1,215 @@
+//! Tokens: given out and withdrawn on the command line, and asked for by the Worker.
+
+#[expect(dead_code, reason = "some of it is for the formats' tests")]
+mod support;
+
+use std::path::Path;
+use std::time::{Duration, Instant};
+
+use support::scratch;
+use support::worker::{Worker, add, token};
+use support::world::{ASK_INDEX, World, sha256, world};
+
+const CONFIG: &str = "/cargo/index/config.json";
+
+fn status(worker: &Worker, path: &str, token: &str) -> u16 {
+    worker.muztazh.get(path, &[("authorization", token)]).status
+}
+
+/// Puts the file of tokens where the Worker reads it.
+fn publish(world: &World, worker: &Worker) {
+    worker.r2.put("tokens", std::fs::read(world.dir.join("tokens")).unwrap());
+}
+
+#[test]
+fn without_a_good_token_nothing_is_said_and_no_registry_is_asked() {
+    let world = world("tokens-nobody");
+    let worker = world.worker(&[]);
+    assert_eq!(worker.muztazh.get("/healthz", &[]).body, b"ok\n");
+    let file = world.ask_file();
+    for path in [CONFIG, ASK_INDEX, &file, "/", "/tokens"] {
+        for headers in [vec![], vec![("authorization", "Bearer mzt_wrong")], vec![("authorization", "x y z")], vec![("authorization", "")]]
+        {
+            let answer = worker.muztazh.get(path, &headers);
+            assert_eq!((answer.status, answer.header("cache-control")), (401, "no-store"), "{path} {headers:?}");
+            assert_ne!(answer.header("www-authenticate"), "");
+        }
+        // The hash, which is in the list, is no token.
+        assert_eq!(status(&worker, path, &sha256(worker.token.as_bytes())), 401);
+    }
+    assert_eq!((world.registry.asked_at_all(), worker.r2.keys("")), (0, vec!["tokens".to_owned()]));
+    // As cargo sends it, and as others do.
+    assert_eq!(status(&worker, &file, &worker.token), 200);
+    assert_eq!(status(&worker, &file, &format!("Bearer {}", worker.token)), 200);
+}
+
+#[test]
+fn a_token_is_given_out_and_withdrawn_within_10_seconds() {
+    let world = world("tokens-live");
+    let worker = world.worker(&[]);
+    assert_eq!(status(&worker, CONFIG, &worker.token), 200);
+    let tokens = world.dir.join("tokens");
+    let laptop = add(&tokens, "a-laptop");
+    assert!(laptop.starts_with("mzt_") && laptop.len() == 68);
+    let text = std::fs::read_to_string(&tokens).unwrap();
+    assert!(text.contains("a-laptop ") && !text.contains(&laptop) && !text.contains(&laptop[4..]));
+    assert!(token(&tokens, &["remove", "ci"]).status.success());
+    publish(&world, &worker);
+    let start = Instant::now();
+    while status(&worker, CONFIG, &laptop) != 200 || status(&worker, CONFIG, &worker.token) != 401 {
+        assert!(start.elapsed() < Duration::from_secs(11));
+        std::thread::park_timeout(Duration::from_millis(50));
+    }
+    // The last one too.
+    assert!(token(&tokens, &["remove", "a-laptop"]).status.success());
+    publish(&world, &worker);
+    let start = Instant::now();
+    while status(&worker, CONFIG, &laptop) != 401 {
+        assert!(start.elapsed() < Duration::from_secs(11));
+        std::thread::park_timeout(Duration::from_millis(50));
+    }
+}
+
+/// After a quiet time, which is when a Worker has an old list and many requests come at once.
+#[test]
+fn after_10_seconds_no_request_finds_an_old_list_of_tokens() {
+    let world = world("tokens-quiet");
+    let worker = world.worker(&[]);
+    assert_eq!(status(&worker, CONFIG, &worker.token), 200);
+    let tokens = world.dir.join("tokens");
+    assert!(token(&tokens, &["remove", "ci"]).status.success());
+    let other = add(&tokens, "other");
+    publish(&world, &worker);
+    #[expect(clippy::disallowed_methods, reason = "the 10 seconds are what is promised, and asking meanwhile would end the quiet")]
+    std::thread::sleep(Duration::from_secs(10));
+    std::thread::scope(|scope| {
+        for _ in 0..6 {
+            scope.spawn(|| assert_eq!(status(&worker, CONFIG, &other), 200));
+            scope.spawn(|| assert_eq!(status(&worker, CONFIG, &worker.token), 401));
+        }
+    });
+}
+
+#[test]
+fn without_a_list_nobody_gets_a_wrong_answer() {
+    let world = world("tokens-no-list");
+    let known = world.worker(&[]);
+    assert_eq!(status(&known, CONFIG, &known.token), 200);
+    // Longer ago than a list is used without asking.
+    #[expect(clippy::disallowed_methods, reason = "only time makes a list old")]
+    std::thread::sleep(Duration::from_secs(5));
+    for trouble in ["down", "gone", "broken"] {
+        let new = World { dir: world.dir.join(trouble), registry: world.registry.clone(), file: world.file.clone() }.worker(&[]);
+        for worker in [&known, &new] {
+            match trouble {
+                "down" => worker.r2.down(true),
+                "gone" => {
+                    worker.r2.down(false);
+                    worker.r2.take("tokens");
+                }
+                _ => worker.r2.put("tokens", "oops"),
+            }
+        }
+        // One that had a list goes on with it. One that never had any can't tell a good token from a wrong one.
+        assert_eq!((status(&known, CONFIG, &known.token), status(&known, CONFIG, "mzt_wrong")), (200, 401), "{trouble}");
+        let answer = new.muztazh.get(CONFIG, &[("authorization", &new.token)]);
+        assert_eq!((answer.status, answer.header("cache-control")), (503, "no-store"), "{trouble}");
+    }
+}
+
+#[test]
+fn r2_that_hangs_holds_up_nobody_who_has_a_list() {
+    let world = world("tokens-hang");
+    let worker = world.worker(&[]);
+    assert_eq!(status(&worker, CONFIG, &worker.token), 200);
+    #[expect(clippy::disallowed_methods, reason = "only time makes a list old")]
+    std::thread::sleep(Duration::from_secs(5));
+    worker.r2.hold(true);
+    let start = Instant::now();
+    for _ in 0..5 {
+        assert_eq!(status(&worker, CONFIG, &worker.token), 200);
+    }
+    assert!(start.elapsed() < Duration::from_secs(5), "{:?}", start.elapsed());
+}
+
+#[test]
+fn a_token_whose_last_day_is_over_says_so() {
+    let world = world("tokens-ended");
+    let worker = world.worker(&[]);
+    let tokens = world.dir.join("tokens");
+    let text = std::fs::read_to_string(&tokens).unwrap();
+    let (rest, _day) = text.trim_end().rsplit_once(' ').unwrap();
+    std::fs::write(&tokens, format!("{rest} 2020-02-29\n")).unwrap();
+    let listed = token(&tokens, &["list"]);
+    assert_eq!(String::from_utf8_lossy(&listed.stdout), "ci 2020-02-29 ended\n");
+    publish(&world, &worker);
+    let answer = worker.get(CONFIG);
+    assert_eq!((answer.status, answer.body.as_slice()), (401, b"the token of ci was good until 2020-02-29\n".as_slice()));
+}
+
+#[test]
+fn one_name_has_one_token() {
+    let file = scratch("tokens-names").join("tokens");
+    add(&file, "ci");
+    for (args, why) in [
+        (vec!["add", "ci"], "has a token already"),
+        (vec!["add", "two words"], "is no name"),
+        (vec!["add", "x", "--days", "0"], "0"),
+        (vec!["remove", "c"], "has no token"),
+    ] {
+        let out = token(&file, &args);
+        let error = String::from_utf8_lossy(&out.stderr);
+        assert!(!out.status.success() && out.stdout.is_empty() && error.contains(why), "{args:?}: {error}");
+    }
+    let text = std::fs::read_to_string(&file).unwrap();
+    assert_eq!(text.lines().count(), 1);
+    std::fs::write(&file, format!("{text}oops\n")).unwrap();
+    let out = token(&file, &["add", "another"]);
+    assert!(!out.status.success() && out.stdout.is_empty(), "a broken file is not made longer");
+}
+
+#[test]
+fn a_changed_token_file_keeps_its_mode_and_nothing_is_written_through_a_link() {
+    use std::os::unix::fs::{PermissionsExt as _, symlink};
+    let dir = scratch("tokens-link");
+    let (file, link, victim) = (dir.join("tokens"), dir.join("link"), dir.join("victim"));
+    add(&file, "a");
+    let mode = |path: &Path| std::fs::metadata(path).unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode(&file), 0o600);
+    std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o640)).unwrap();
+    // A link where the new file is written first: what it names is left alone.
+    std::fs::write(&victim, "mine").unwrap();
+    symlink(&victim, dir.join("tokens.new")).unwrap();
+    add(&file, "b");
+    assert!(token(&file, &["remove", "a"]).status.success());
+    assert_eq!(std::fs::read_to_string(&victim).unwrap(), "mine");
+    assert_eq!(mode(&file), 0o640);
+    let text = std::fs::read_to_string(&file).unwrap();
+    assert!(text.starts_with("b ") && text.lines().count() == 1, "{text}");
+    // The file by another name: refused, with the file's own.
+    symlink(&file, &link).unwrap();
+    for args in [["remove", "b"], ["add", "c"]] {
+        let out = token(&link, &args);
+        let error = String::from_utf8_lossy(&out.stderr);
+        assert!(!out.status.success() && out.stdout.is_empty() && error.contains(file.to_str().unwrap()), "{error}");
+    }
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), text);
+    std::fs::remove_file(&link).unwrap();
+    symlink(dir.join("missing"), &link).unwrap();
+    assert!(!token(&link, &["add", "c"]).status.success());
+}
+
+#[test]
+fn changes_at_once_are_all_made() {
+    let file = scratch("tokens-at-once").join("tokens");
+    add(&file, "old");
+    std::thread::scope(|scope| {
+        let file = &file;
+        for at in 0..8 {
+            scope.spawn(move || add(file, &format!("ci-{at}")));
+        }
+        scope.spawn(move || assert!(token(file, &["remove", "old"]).status.success()));
+    });
+    let text = std::fs::read_to_string(&file).unwrap();
+    assert!(text.lines().count() == 8 && !text.contains("old"), "{text}");
+}

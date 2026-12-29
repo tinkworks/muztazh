@@ -1,16 +1,21 @@
-//! A registry of crates with one crate in it, cargo as a client of muztazh, and tokens.
+//! A registry of crates with one crate in it, muztazh in front of it, and cargo as its client.
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
+use muztazh_tokens::date;
 use sha2::{Digest as _, Sha256};
 
+use crate::support::worker::Worker;
 use crate::support::{Muztazh, Registry, scratch};
 
 pub(crate) const INDEX: &str = "/index/ti/ny/tiny-crate";
 pub(crate) const FILE: &str = "/files/tiny-crate/tiny-crate-1.0.0.crate";
 pub(crate) const ASK_INDEX: &str = "/cargo/index/ti/ny/tiny-crate";
-pub(crate) const ASK_FILE: &str = "/cargo/crates/tiny-crate/tiny-crate-1.0.0.crate";
+/// As Bazel asks. cargo names the hash too: `World::ask_file`.
+pub(crate) const ASK_VERSION: &str = "/cargo/crates/tiny-crate/tiny-crate-1.0.0.crate";
+/// Where R2 has the index file.
+pub(crate) const KEPT_INDEX: &str = "cargo/index/ti/ny/tiny-crate";
 
 pub(crate) fn sha256(bytes: &[u8]) -> String {
     format!("{:x}", Sha256::digest(bytes))
@@ -56,6 +61,21 @@ pub(crate) fn world(name: &str) -> World {
     World { dir, registry, file }
 }
 
+/// A day counted from today, as `2026-12-29`.
+pub(crate) fn day_of(day: i64) -> String {
+    let today = date::of(std::time::SystemTime::UNIX_EPOCH.elapsed().unwrap().as_secs());
+    date::write(today.checked_add_signed(day).unwrap())
+}
+
+/// As `index`, with the day on which each version was published, counted from today.
+pub(crate) fn index_of(versions: &[(&str, &[u8], i64)]) -> String {
+    let line = |(version, file, day): &(&str, &[u8], i64)| {
+        let day = day_of(*day);
+        index(&[(version, file)]).replace("}\n", &format!(",\"pubtime\":\"{day}T00:00:00Z\"}}\n"))
+    };
+    versions.iter().map(line).collect()
+}
+
 pub(crate) fn index(versions: &[(&str, &[u8])]) -> String {
     let line = |(version, file): &(&str, &[u8])| {
         format!(
@@ -66,12 +86,21 @@ pub(crate) fn index(versions: &[(&str, &[u8])]) -> String {
     versions.iter().map(line).collect()
 }
 
+/// Where a file of that crate is, for who has its hash from the index.
+pub(crate) fn ask_file(version: &str, file: &[u8]) -> String {
+    format!("/cargo/files/tiny-crate/{version}/{}", sha256(file))
+}
+
 impl World {
-    pub(crate) fn muztazh(&self, args: &[&str]) -> Muztazh {
+    pub(crate) fn ask_file(&self) -> String {
+        ask_file("1.0.0", &self.file)
+    }
+
+    pub(crate) fn worker(&self, settings: &[(&str, &str)]) -> Worker {
         let (index, files) = (format!("{}/index", self.registry.url), format!("{}/files", self.registry.url));
-        let mut all = vec!["--cargo-index", &index, "--cargo-files", &files];
-        all.extend(args);
-        Muztazh::start(&self.dir.join("store"), &all)
+        let mut all = vec![("CARGO_INDEX", index.as_str()), ("CARGO_FILES", files.as_str())];
+        all.extend(settings);
+        Worker::start(&self.dir, &all)
     }
 
     /// A project that uses the crate, and a cargo home that knows only muztazh's address.
@@ -93,15 +122,4 @@ impl World {
         std::fs::write(app.join("src/main.rs"), "fn main() { assert_eq!(tiny_crate::ANSWER, 42); }\n").unwrap();
         (home, app)
     }
-}
-
-pub(crate) fn token(file: &Path, args: &[&str]) -> Output {
-    Command::new(env!("CARGO_BIN_EXE_muztazh")).arg("token").args(args).arg("--tokens").arg(file).output().expect("run muztazh")
-}
-
-/// Makes a token that has to work.
-pub(crate) fn add(file: &Path, name: &str) -> String {
-    let out = token(file, &["add", name]);
-    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
-    String::from_utf8(out.stdout).expect("text").trim().to_owned()
 }

@@ -1,4 +1,4 @@
-//! Packs the Worker in `edge/`: WebAssembly, and the JavaScript that Cloudflare needs around it, all of it generated.
+//! Packs the Worker in `worker/`: WebAssembly, and the JavaScript that Cloudflare needs around it, all of it generated.
 
 use std::fs::File;
 use std::path::{Path, PathBuf};
@@ -9,12 +9,14 @@ use wasm_bindgen_cli_support::Bindgen;
 /// What Cloudflare starts.
 pub const MAIN: &str = "worker.js";
 /// All the files, in the directory that `build` was given.
-pub const FILES: [&str; 3] = [MAIN, "edge.js", "edge_bg.wasm"];
+pub const FILES: [&str; 3] = [MAIN, "muztazh.js", "muztazh_bg.wasm"];
 
 const MAIN_TEXT: &str = "\
-import { answer, initSync } from \"./edge.js\";
-import module from \"./edge_bg.wasm\";
+import { answer, initSync, One, packages } from \"./muztazh.js\";
+import module from \"./muztazh_bg.wasm\";
 initSync({ module });
+export { One };
+export const Packages = { fetch: packages };
 export default { fetch: answer };
 ";
 
@@ -28,18 +30,18 @@ pub fn build(target: &Path, out: &Path) -> Result<(), String> {
     let (root, wasm) = (repository(), "wasm32-unknown-unknown");
     let failed = |error: std::io::Error| format!("{}: {error}", target.display());
     std::fs::create_dir_all(target).map_err(failed)?;
-    let lock = File::create(target.join("edge.lock")).map_err(failed)?;
+    let lock = File::create(target.join("worker.lock")).map_err(failed)?;
     lock.lock().map_err(failed)?;
     let cargo = std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
-    let args = ["build", "--locked", "--quiet", "--package", "muztazh-edge", "--profile", "edge", "--target", wasm];
+    let args = ["build", "--locked", "--quiet", "--package", "muztazh-worker", "--profile", "worker", "--target", wasm];
     let status = Command::new(cargo).args(args).arg("--target-dir").arg(target).current_dir(&root).status();
     let status = status.map_err(|error| format!("cargo: {error}"))?;
     if !status.success() {
         return Err(format!("cargo: {status}"));
     }
     let bound = Bindgen::new()
-        .input_path(target.join(wasm).join("edge/muztazh_edge.wasm"))
-        .out_name("edge")
+        .input_path(target.join(wasm).join("worker/muztazh_worker.wasm"))
+        .out_name("muztazh")
         .web(true)
         .and_then(|bindgen| bindgen.typescript(false).generate(out));
     bound.map_err(|error| format!("wasm-bindgen: {error:#}"))?;
