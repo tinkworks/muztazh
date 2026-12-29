@@ -409,7 +409,9 @@ fn a_large_file_is_sent_while_it_arrives_and_its_end_only_when_it_is_right() {
     assert!(got_right.body == large.as_bytes(), "{} bytes", got_right.body.len());
     assert!(got_wrong.body.len() <= large.len() - (64 << 10), "{} bytes", got_wrong.body.len());
     assert_eq!(got_wrong.header("content-length"), large.len().to_string());
-    assert_eq!(get(&muztazh, "central", right).header("x-cache"), "hit");
+    // A `miss` still, if the fetch hasn't quite ended, but not another one.
+    assert!(get(&muztazh, "central", right).body == large.as_bytes());
+    assert_eq!(world.central.asked(&format!("/{right}")), 1);
     assert_eq!(get(&muztazh, "central", wrong).status, 502);
 }
 
@@ -430,5 +432,6 @@ fn a_plugins_large_file_is_sent_while_it_arrives() {
     let answer = begun.end();
     assert!(answer.status == 200 && answer.body == large, "{} bytes", answer.body.len());
     assert_eq!(part.end().body, &large[..10]);
-    assert_eq!(get(&muztazh, "gradle-plugins", &path).header("x-cache"), "hit");
+    assert!(get(&muztazh, "gradle-plugins", &path).body == large);
+    assert_eq!(world.plugin_files.asked_at_all(), 1);
 }
