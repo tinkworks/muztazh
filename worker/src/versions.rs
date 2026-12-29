@@ -19,6 +19,9 @@ pub(crate) const STAGED: f64 = 30.0 * DAY;
 const MAX_LINES: usize = 40;
 /// How many kinds of version in one line, but for releases.
 const MAX_KINDS: usize = 4;
+/// In how many of the highest lines more than one kind of early version is looked at. With this the first ends are 95 at
+/// most, so that there are dates left to ask for.
+const MANY_KINDS: usize = 5;
 /// About how many versions' dates are asked for, for one list.
 const MAX_ASKED: usize = 120;
 /// How many at a time, where only a few of them are likely to be new.
@@ -117,8 +120,8 @@ fn kind(version: &str) -> String {
     if matches!(&word[..], "final" | "ga" | "release") { String::new() } else { word }
 }
 
-/// The last version of each line of releases, and the last of each kind in it: a release may follow while there is an early
-/// version of the one after it. The highest first.
+/// The last version of each line of releases, and the last release in it: one may follow while there is an early version of
+/// the one after it. In the highest lines, the last of each kind. The highest first.
 fn ends(versions: &[&str]) -> Vec<usize> {
     let (mut ends, mut lines, mut kinds) = (Vec::new(), 0, Vec::new());
     let mut last = None;
@@ -132,7 +135,8 @@ fn ends(versions: &[&str]) -> Vec<usize> {
             break;
         }
         let kind = kind(version);
-        if !kinds.contains(&kind) && (kinds.len() < MAX_KINDS || kind.is_empty()) {
+        let max = if lines > MANY_KINDS { 1 } else { MAX_KINDS };
+        if !kinds.contains(&kind) && (kinds.len() < max || kind.is_empty()) {
             ends.push(at);
             kinds.push(kind);
         }
@@ -354,6 +358,18 @@ mod tests {
         assert_eq!(found(&many, 100.0, true), (String::new(), MAX_ASKED));
         let many: Vec<_> = many.iter().map(|(version, _)| (*version, 100.0)).collect();
         assert_eq!(found(&many, 100.0, true).1, MAX_ASKED);
+    }
+
+    /// As the Android Gradle plugin's: over 40 lines, each with every kind.
+    #[test]
+    fn a_long_list_leaves_dates_to_ask_for() {
+        let kinds = ["0-a1", "0-b1", "0-c1", "0-d1", "0-e1", "0", "1-a1"];
+        let old: Vec<_> = (0..49).flat_map(|line| kinds.map(|kind| format!("1.{line}.{kind}"))).collect();
+        let mut all: Vec<_> = old.iter().map(|version| (&version[..], 50.0)).collect();
+        all.extend([("1.49.0-a1", 99.0), ("1.49.0-a2", 99.0)]);
+        let names = list(&all.iter().map(|(version, _)| *version).collect::<Vec<_>>());
+        assert_eq!(ends(&versions(&names)).len(), 1 + 4 * MAX_KINDS + 35 * 2);
+        assert_eq!(found(&all, 99.0, false).0, "1.49.0-a2:99 1.49.0-a1:99");
     }
 
     #[test]
