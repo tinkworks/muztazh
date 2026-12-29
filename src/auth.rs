@@ -3,6 +3,8 @@
 //! changes, so a token is given out or withdrawn without a restart.
 
 use std::collections::HashMap;
+use std::io::{self, Write as _};
+use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt as _, fchown};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, PoisonError, RwLock};
 use std::time::Duration;
@@ -54,7 +56,10 @@ impl Keys {
         }
         match text.as_ref().map_err(Clone::clone).and_then(|text| Tokens::parse(text)) {
             Ok(tokens) => *self.tokens.write().unwrap_or_else(PoisonError::into_inner) = Arc::new(tokens),
-            Err(error) => eprintln!("muztazh: {}: {error}; the tokens read before stay", self.path.display()),
+            // Not `eprintln!`, which panics when nobody reads the log: later withdrawals would go unseen.
+            Err(error) => {
+                let _ = writeln!(io::stderr(), "muztazh: {}: {error}; the tokens read before stay", self.path.display());
+            }
         }
         *last = Some(text);
     }
@@ -170,25 +175,49 @@ pub(crate) fn list(path: &Path) -> Result<Vec<(String, String, bool)>, String> {
 }
 
 /// Replaces the file in one go, one program at a time: of two changes at once, one could bring back what the other took.
+/// The new one has the old one's owner and mode, or a server that runs as another user couldn't read it, and would go on
+/// with the tokens it had.
 fn edit(path: &Path, change: impl FnOnce(&str) -> Result<String, String>) -> Result<(), String> {
-    use std::io::Write as _;
-    use std::os::unix::fs::OpenOptionsExt as _;
-    let failed = |error: std::io::Error| format!("{}: {error}", path.display());
+    let failed = |error: io::Error| format!("{}: {error}", path.display());
+    // The file itself, not a link to it: the server may know it by another name.
+    let path = &match std::fs::canonicalize(path) {
+        // A link to nowhere is there, and a mistake.
+        Err(error) if error.kind() == io::ErrorKind::NotFound && std::fs::symlink_metadata(path).is_err() => path.to_owned(),
+        path => path.map_err(failed)?,
+    };
     let dir = path.parent().filter(|dir| !dir.as_os_str().is_empty()).unwrap_or(Path::new("."));
-    let lock = std::fs::File::open(dir).map_err(failed)?;
-    lock.lock().map_err(failed)?;
-    let text = match std::fs::read_to_string(path) {
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => String::new(),
-        text => text.map_err(failed)?,
+    let dir = std::fs::File::open(dir).map_err(failed)?;
+    dir.lock().map_err(failed)?;
+    let (text, old) = match std::fs::read_to_string(path) {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => (String::new(), None),
+        text => (text.map_err(failed)?, Some(std::fs::metadata(path).map_err(failed)?)),
     };
     // A broken file is mended by hand, not made longer.
     Tokens::parse(&text).map_err(|error| format!("{}: {error}", path.display()))?;
     let text = change(&text)?;
     let mut new = path.as_os_str().to_owned();
     new.push(".new");
-    let mut file = std::fs::OpenOptions::new().write(true).create(true).truncate(true).mode(0o600).open(&new).map_err(failed)?;
-    file.write_all(text.as_bytes()).and_then(|()| file.sync_all()).map_err(failed)?;
-    std::fs::rename(&new, path).map_err(failed)
+    let replaced = write_like(Path::new(&new), &text, old.as_ref()).and_then(|()| std::fs::rename(&new, path));
+    if let Err(error) = replaced {
+        let _ = std::fs::remove_file(&new);
+        return Err(format!("nothing is changed: {}", failed(error)));
+    }
+    // Or a power cut could bring the old one back.
+    dir.sync_all().map_err(failed)
+}
+
+/// Writes a file that whoever can read `old` can read too, and nobody else.
+fn write_like(path: &Path, text: &str, old: Option<&std::fs::Metadata>) -> io::Result<()> {
+    let mut file = std::fs::OpenOptions::new().write(true).create(true).truncate(true).mode(0o600).open(path)?;
+    file.write_all(text.as_bytes())?;
+    if let Some(old) = old {
+        let new = file.metadata()?;
+        if (new.uid(), new.gid()) != (old.uid(), old.gid()) {
+            fchown(&file, Some(old.uid()), Some(old.gid()))?;
+        }
+        file.set_permissions(old.permissions())?;
+    }
+    file.sync_all()
 }
 
 /// RFC 4648 base64, with its padding.

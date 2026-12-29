@@ -134,7 +134,7 @@ impl Server {
             let cache = response.headers().get("x-cache").and_then(|v| v.to_str().ok()).unwrap_or("-");
             let (status, ms) = (response.status().as_u16(), start.elapsed().as_millis());
             // The path as Debug: a client must not write lines of its own into the log.
-            println!("{method} {path:?} {status} {cache} {ms} ms {}", client.unwrap_or("-"));
+            println!("{method} {path:?} {status} {cache} {ms} ms {}", asker(&who));
         }
         response
     }
@@ -154,6 +154,15 @@ impl Server {
         }
         let found = self.cargo.get(path, whole).await?;
         answer::file(request.method(), request.headers(), found, self.keys.is_none()).await
+    }
+}
+
+/// Who asked, for the log.
+fn asker(who: &Who<'_>) -> String {
+    match who {
+        Who::Client(name) => (*name).to_owned(),
+        Who::Ended(name, _) => format!("{name} (ended)"),
+        Who::Unknown => "-".to_owned(),
     }
 }
 
