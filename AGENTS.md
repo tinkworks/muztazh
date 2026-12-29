@@ -6,7 +6,8 @@ Fetches packages from public registries once, checks them, and serves them to ev
 
 - Work on a branch and open a pull request. Never push to `main`.
 - Never send or keep a file that wasn't checked against what its registry publishes.
-- An upstream that doesn't answer is a 502, never a 404: a client must not conclude that a package is gone.
+- An upstream that doesn't answer is a 502, never a 404: a client must not conclude that a package is gone. Only a 404
+  that upstream itself gave is repeated, for as long as an index would be.
 - Nothing a client sends picks the host that is asked. A name becomes a path only after a check of every byte.
 - A format is done when its real client works against it in a test, with the second fetch from the cache.
 - Never print a token, nor the line of a file that may hold one.
@@ -22,11 +23,14 @@ Fetches packages from public registries once, checks them, and serves them to ev
 - `src/main.rs`: the command line.
 - `src/serve.rs`: the listener, who may ask, the log, and which format a path belongs to.
 - `src/cargo.rs`: crates: the sparse index and the crate files.
+- `src/maven.rs`: Maven repositories: lists of versions, files and their checksums, and what isn't there.
+- `src/rest.rs`: how long an upstream is waited for, and left alone after a failure.
 - `src/store.rs`: files on disk. A blob has its name only when it is whole, hashed and synced.
 - `src/flight.rs`: one fetch for all who ask at the same time.
 - `src/upstream.rs`: requests to registries.
 - `src/answer.rs`: a file as an HTTP answer: ranges, conditions, how long it may be kept.
 - `src/auth.rs`: tokens, in the three ways clients send them.
+- `clients/`: what a client is given to use muztazh. The tests use the same files.
 - `tests/support/`: a fake registry that counts what it is asked, and a running muztazh.
 - `docs/design.md`: the design, what is decided, and what is not built yet.
 
@@ -39,6 +43,8 @@ The order in `docs/design.md`.
 ```bash
 cargo fmt --check && cargo lint && cargo t
 ```
+
+The Maven tests need Gradle 9 on the `PATH`, or its path in `$GRADLE`.
 
 CI also runs `cargo deny`, repo-rules (`repo-rules.toml`), lock-rules, `cargo shear`, actionlint, zizmor,
 shellcheck and typos. `ci` is the one check to require. `ci/tools.txt` and `ci/tools.sha256` pin repo-rules and

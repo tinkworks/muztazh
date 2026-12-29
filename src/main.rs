@@ -5,6 +5,8 @@ mod auth;
 mod cargo;
 mod fail;
 mod flight;
+mod maven;
+mod rest;
 mod serve;
 mod store;
 mod upstream;
@@ -55,21 +57,27 @@ struct Serve {
     /// The crate files, as `<this>/NAME/NAME-VERSION.crate`
     #[arg(long, default_value = "https://static.crates.io/crates")]
     cargo_files: String,
+    /// Maven Central
+    #[arg(long, default_value = "https://repo.maven.apache.org/maven2")]
+    maven_central: String,
+    /// Google's Maven repository
+    #[arg(long, default_value = "https://dl.google.com/dl/android/maven2")]
+    maven_google: String,
+    /// The Gradle plugin portal
+    #[arg(long, default_value = "https://plugins.gradle.org/m2")]
+    maven_plugins: String,
 }
 
 fn main() -> ExitCode {
     let Command::Serve(args) = Cli::parse().command;
+    let (ttl, stale) = (Duration::from_secs(args.index_ttl), Duration::from_secs(args.stale_limit));
     let config = serve::Config {
         listen: args.listen,
         dir: args.dir,
         url: args.url,
         tokens: args.tokens,
-        cargo: cargo::Config {
-            index: args.cargo_index,
-            files: args.cargo_files,
-            ttl: Duration::from_secs(args.index_ttl),
-            stale: Duration::from_secs(args.stale_limit),
-        },
+        cargo: cargo::Config { index: args.cargo_index, files: args.cargo_files, ttl, stale },
+        maven: maven::Config { central: args.maven_central, google: args.maven_google, plugins: args.maven_plugins, ttl, stale },
     };
     let runtime = match tokio::runtime::Builder::new_multi_thread().enable_all().build() {
         Ok(runtime) => runtime,

@@ -2,7 +2,7 @@
 
 Fetches packages from public registries once, checks them, and serves them to every build.
 
-A prototype. It serves Rust crates; Maven, Bazel's downloads, Python, npm and Go are planned, in that order
+A prototype. It serves Rust crates and Maven repositories; Bazel's other downloads, Python, npm and Go are planned
 ([docs/design.md](docs/design.md)). It is not deployed anywhere.
 
 ## Try it
@@ -27,13 +27,30 @@ credential-provider = "cargo:token"
 The log has a line for each request, with where the answer came from: `miss` (fetched now), `hit` (it was here),
 `checked` (upstream says it is current) or `stale` (upstream doesn't answer). Answers carry the same word in `x-cache`.
 
+## With Gradle
+
+```bash
+cp clients/muztazh.init.gradle ~/.gradle/init.d/
+export MUZTAZH_URL=http://127.0.0.1:8080
+```
+
+Maven Central, Google's repository and the plugin portal now come through muztazh, for every build, whichever way it
+names them. Other repositories are left alone. `MUZTAZH_TOKEN` is sent if it is set. A plugin that `settings.gradle`
+itself uses still comes from the portal directly, unless its `pluginManagement` lists repositories.
+
+For anything else, the addresses are `/maven/central/`, `/maven/google/` and `/maven/gradle-plugins/`.
+
 ## With Bazel
 
-`bazel fetch --downloader_config=muztazh.cfg` sends crate downloads here, with this file:
+`bazel fetch --downloader_config=muztazh.cfg` sends downloads of crates and Maven files here, with this file:
 
 ```
 rewrite static.crates.io/crates/([^/]+)/([^/]+)/download http://127.0.0.1:8080/cargo/crates/$1/$1-$2.crate
 rewrite static.crates.io/crates/([^/]+)/([^/]+\.crate) http://127.0.0.1:8080/cargo/crates/$1/$2
+rewrite repo1?.maven(?:.apache)?.org/maven2/(.*) http://127.0.0.1:8080/maven/central/$1
+rewrite maven.google.com/(.*) http://127.0.0.1:8080/maven/google/$1
+rewrite dl.google.com/dl/android/maven2/(.*) http://127.0.0.1:8080/maven/google/$1
+rewrite plugins.gradle.org/m2/(.*) http://127.0.0.1:8080/maven/gradle-plugins/$1
 ```
 
 ## With tokens
@@ -48,9 +65,11 @@ cargo sends its token from `CARGO_REGISTRIES_MUZTAZH_TOKEN` or `cargo login --re
 
 ## What it promises
 
-- A file whose SHA-256 isn't the index's is never sent or kept, nor is one that was cut off: the answer is a 502.
+- A file whose checksum isn't the one its registry publishes is never sent or kept, nor is one that was cut off or has
+  no published checksum: the answer is a 502.
 - Requests for the same file at the same time are one request upstream.
-- While upstream is down, what is here is still served: a crate file always, an index for at most 7 days after its last check (`--stale-limit`).
+- While upstream is down, what is here is still served: a package file always, an index for at most 7 days after its last check (`--stale-limit`).
+  "No such file" from a Maven repository is kept like an index, because builds ask one repository after another.
 
 ## Limits
 

@@ -1,0 +1,48 @@
+// Sends Gradle's requests for Maven Central, Google's repository and the plugin portal through muztazh.
+//
+// Copy it to ~/.gradle/init.d/, and set MUZTAZH_URL, and MUZTAZH_TOKEN if the server asks for one. Without
+// MUZTAZH_URL it does nothing. Builds, their lock files and their verification metadata don't change.
+
+def base = System.getenv('MUZTAZH_URL')?.replaceAll('/+$', '')
+def token = System.getenv('MUZTAZH_TOKEN')
+if (!base) return
+
+def here = [
+    'https://repo.maven.apache.org/maven2': 'central',
+    'https://repo1.maven.org/maven2': 'central',
+    'https://dl.google.com/dl/android/maven2': 'google',
+    'https://maven.google.com': 'google',
+    'https://plugins.gradle.org/m2': 'gradle-plugins',
+]
+
+def swap = { repositories ->
+    // `all` also sees the repositories a build adds later.
+    repositories.withType(MavenArtifactRepository).all { repository ->
+        def name = here[repository.url.toString().replaceAll('/+$', '')]
+        if (!name) return
+        repository.url = "$base/maven/$name/".toURI()
+        repository.allowInsecureProtocol = base.startsWith('http://')
+        if (token) {
+            repository.credentials(PasswordCredentials) {
+                username = 'muztazh'
+                password = token
+            }
+            // Without this Gradle asks once without the token first.
+            repository.authentication { basic(BasicAuthentication) }
+        }
+    }
+}
+
+beforeSettings { settings ->
+    swap(settings.buildscript.repositories)
+    swap(settings.pluginManagement.repositories)
+    swap(settings.dependencyResolutionManagement.repositories)
+}
+settingsEvaluated { settings ->
+    // With an empty list Gradle uses the plugin portal, which can't be seen, or swapped, here.
+    if (settings.pluginManagement.repositories.isEmpty()) settings.pluginManagement.repositories.gradlePluginPortal()
+}
+allprojects { project ->
+    swap(project.buildscript.repositories)
+    swap(project.repositories)
+}

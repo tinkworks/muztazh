@@ -1,5 +1,5 @@
-//! Asking a registry. Only the addresses in the configuration are asked, and a redirect is an error: nothing a client
-//! sends, or an upstream answers, picks another host.
+//! Asking a registry. Only the addresses in the configuration are asked, and a redirect is never followed here: nothing a
+//! client sends, or an upstream answers, picks another host.
 
 use std::time::Duration;
 
@@ -16,8 +16,25 @@ use tokio::time::timeout;
 use crate::fail::Fail;
 use crate::store::{Incoming, Store};
 
-/// The longest wait for a connection, for an answer's head, and between two pieces of its body.
+/// The longest wait between two pieces of a body.
 const STEP: Duration = Duration::from_secs(20);
+/// The longest wait for an answer's head, connecting included. Two tries have to fit in the 30 s that clients wait.
+const HEAD: Duration = Duration::from_secs(12);
+/// The same when there is something here to answer with instead.
+const HEAD_WITH_COPY: Duration = Duration::from_secs(5);
+
+/// How much, and how long, an answer may be waited for.
+#[derive(Clone, Copy)]
+pub(crate) struct Limits {
+    bytes: u64,
+    head: Duration,
+}
+
+impl Limits {
+    pub(crate) fn new(bytes: u64, with_copy: bool) -> Limits {
+        Limits { bytes, head: if with_copy { HEAD_WITH_COPY } else { HEAD } }
+    }
+}
 
 /// Registries ask automated clients to name themselves.
 const AGENT: &str = concat!("package-proxy/", env!("CARGO_PKG_VERSION"));
@@ -40,7 +57,11 @@ pub(crate) enum Got {
         file: Box<Incoming>,
         etag: Option<String>,
         last_modified: Option<String>,
+        /// The SHA-1 that Maven Central's answers name in a header.
+        sha1: Option<String>,
     },
+    /// Upstream says it is at this address.
+    Moved(String),
 }
 
 /// `https`, or plain `http` to this machine for tests.
@@ -63,7 +84,7 @@ impl Upstream {
     pub(crate) fn new() -> Result<Upstream, String> {
         let mut http = HttpConnector::new();
         http.enforce_http(false);
-        http.set_connect_timeout(Some(STEP));
+        http.set_connect_timeout(Some(HEAD));
         let https = hyper_rustls::HttpsConnectorBuilder::new()
             .with_provider_and_webpki_roots(ring())
             .map_err(|error| error.to_string())?
@@ -75,16 +96,16 @@ impl Upstream {
         Ok(Upstream { client })
     }
 
-    /// Fetches `url` into the store's unfinished files, at most `max` bytes. Tries twice: a kept connection that the
+    /// Fetches `url` into the store's unfinished files, within `limits`. Tries twice: a kept connection that the
     /// other side just closed is no answer about the file.
-    pub(crate) async fn get(&self, url: &str, known: &Known<'_>, max: u64, store: &Store) -> Result<Got, Fail> {
-        match self.once(url, known, max, store).await {
-            Err(Fail::Upstream(_)) => self.once(url, known, max, store).await,
+    pub(crate) async fn get(&self, url: &str, known: &Known<'_>, limits: Limits, store: &Store) -> Result<Got, Fail> {
+        match self.once(url, known, limits, store).await {
+            Err(Fail::Upstream(_)) => self.once(url, known, limits, store).await,
             other => other,
         }
     }
 
-    async fn once(&self, url: &str, known: &Known<'_>, max: u64, store: &Store) -> Result<Got, Fail> {
+    async fn once(&self, url: &str, known: &Known<'_>, limits: Limits, store: &Store) -> Result<Got, Fail> {
         let mut request = Request::get(url).header(header::USER_AGENT, AGENT);
         if let Some(etag) = known.etag {
             request = request.header(header::IF_NONE_MATCH, etag);
@@ -92,13 +113,17 @@ impl Upstream {
             request = request.header(header::IF_MODIFIED_SINCE, at);
         }
         let request = request.body(Empty::new()).map_err(|error| Fail::Internal(error.to_string()))?;
-        let response = timeout(STEP, self.client.request(request))
+        let response = timeout(limits.head, self.client.request(request))
             .await
-            .map_err(|_| Fail::Upstream(format!("{url}: no answer in {} s", STEP.as_secs())))?
+            .map_err(|_| Fail::Upstream(format!("{url}: no answer in {} s", limits.head.as_secs())))?
             .map_err(|error| Fail::Upstream(format!("{url}: {error}")))?;
         match response.status() {
-            StatusCode::OK => receive(url, response, max, store).await,
+            StatusCode::OK => receive(url, response, limits.bytes, store).await,
             StatusCode::NOT_MODIFIED if known.etag.is_some() || known.last_modified.is_some() => Ok(Got::Same),
+            status if status.is_redirection() && response.headers().contains_key(header::LOCATION) => {
+                let to = response.headers().get(header::LOCATION).and_then(|v| v.to_str().ok()).unwrap_or("");
+                Ok(Got::Moved(to.to_owned()))
+            }
             // 451: taken down. To a client it isn't there either.
             StatusCode::NOT_FOUND | StatusCode::GONE | StatusCode::UNAVAILABLE_FOR_LEGAL_REASONS => Err(Fail::Missing),
             other => Err(Fail::Upstream(format!("{url}: {other}"))),
@@ -107,8 +132,9 @@ impl Upstream {
 }
 
 async fn receive(url: &str, response: Response<Body>, max: u64, store: &Store) -> Result<Got, Fail> {
-    let text = |name| response.headers().get(name).and_then(|v| v.to_str().ok()).map(str::to_owned);
+    let text = |name: header::HeaderName| response.headers().get(name).and_then(|v| v.to_str().ok()).map(str::to_owned);
     let (etag, last_modified) = (text(header::ETAG), text(header::LAST_MODIFIED));
+    let sha1 = text(header::HeaderName::from_static("x-checksum-sha1"));
     let mut body = response.into_body();
     let mut file = store.incoming().await?;
     let mut length = 0_u64;
@@ -127,7 +153,7 @@ async fn receive(url: &str, response: Response<Body>, max: u64, store: &Store) -
             file.write(bytes).await?;
         }
     }
-    Ok(Got::File { file: Box::new(file), etag, last_modified })
+    Ok(Got::File { file: Box::new(file), etag, last_modified, sha1 })
 }
 
 #[cfg(test)]

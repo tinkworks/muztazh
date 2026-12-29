@@ -5,8 +5,7 @@
 //! is the index's, and found again by that hash.
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 
 use serde::Deserialize;
 use tokio::time::timeout;
@@ -14,23 +13,14 @@ use tokio::time::timeout;
 use crate::answer::{Found, Source};
 use crate::fail::Fail;
 use crate::flight::Flights;
+use crate::rest::{Rest, WAIT_FILE, now, wait};
 use crate::store::{Record, Store, is_sha256};
-use crate::upstream::{Got, Known, Upstream, check_base};
+use crate::upstream::{Got, Known, Limits, Upstream, check_base};
 
 /// The largest index file taken. crates.io's largest are a few MB.
 const MAX_INDEX: u64 = 64 << 20;
 /// The largest crate file taken. crates.io's own limit is far lower.
 const MAX_CRATE: u64 = 512 << 20;
-/// Seconds without asking an upstream that just failed about an index that is here: a build asks for hundreds, and
-/// would wait for each.
-const REST: u64 = 30;
-/// The longest an index is waited for when there is a copy to answer with, and when there is none. cargo gives up
-/// after 30 s.
-const WAIT_WITH_COPY: Duration = Duration::from_secs(5);
-const WAIT: Duration = Duration::from_secs(25);
-/// The longest a crate file may take: one that trickles in must not hold up all who ask for it for ever.
-const WAIT_FILE: Duration = Duration::from_secs(600);
-
 pub(crate) struct Config {
     pub(crate) index: String,
     pub(crate) files: String,
@@ -51,8 +41,8 @@ struct Inner {
     stale: u64,
     store: Arc<Store>,
     upstream: Arc<Upstream>,
-    /// Until when, in seconds since 1970, the index upstream isn't asked.
-    resting: AtomicU64,
+    /// For the index upstream.
+    rest: Rest,
 }
 
 /// A line of an index file, as far as it is read here.
@@ -61,10 +51,6 @@ struct Version {
     name: String,
     vers: String,
     cksum: String,
-}
-
-fn now() -> u64 {
-    SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs())
 }
 
 /// Whether crates.io could have a crate of this name: it becomes a path here and part of a URL.
@@ -124,7 +110,7 @@ impl Cargo {
             stale: config.stale.as_secs(),
             store,
             upstream,
-            resting: AtomicU64::new(0),
+            rest: Rest::default(),
         };
         Ok(Cargo { inner: Arc::new(inner), indexes: Flights::new(), files: Flights::new() })
     }
@@ -179,7 +165,7 @@ impl Cargo {
     /// A version that isn't in it may be newer, so upstream is asked before the answer is no.
     async fn checksum(&self, name: &str, version: &str) -> Result<String, Fail> {
         let lower = name.to_ascii_lowercase();
-        if let Some(record) = self.inner.store.record(&key(&lower)).await?
+        if let Some(record) = self.inner.store.record::<Record>(&key(&lower)).await?
             && let Some(sha256) = self.inner.find(&record, name, version).await?
         {
             return Ok(sha256);
@@ -196,7 +182,7 @@ impl Cargo {
     async fn record(&self, lower: &str, now_please: bool) -> Result<(Record, Source), Fail> {
         let key = key(lower);
         if !now_please
-            && let Some(record) = self.inner.store.record(&key).await?
+            && let Some(record) = self.inner.store.record::<Record>(&key).await?
             && now().saturating_sub(record.checked) < self.inner.ttl
             && self.inner.store.blob(&record.sha256).await?.is_some()
         {
@@ -228,10 +214,11 @@ impl Inner {
         if self.store.blob(sha256).await?.is_some() {
             return Ok(());
         }
-        let get = self.upstream.get(url, &Known::default(), MAX_CRATE, &self.store);
+        let get = self.upstream.get(url, &Known::default(), Limits::new(MAX_CRATE, false), &self.store);
         let late = |_| Fail::Upstream(format!("{url}: not all of it came in {} s", WAIT_FILE.as_secs()));
         match timeout(WAIT_FILE, get).await.map_err(late)?? {
             Got::Same => Err(Fail::Upstream(format!("{url}: not modified, though nothing was named"))),
+            Got::Moved(to) => Err(Fail::Upstream(format!("{url}: sent on to {to}"))),
             Got::File { file, .. } => match self.store.keep(*file, Some(sha256)).await {
                 Err(Fail::Mismatch(why)) => Err(Fail::Mismatch(format!("{url}: {why}"))),
                 other => other.map(|_| ()),
@@ -241,24 +228,24 @@ impl Inner {
 
     async fn fetch_index(&self, key: &str, lower: &str) -> Result<(Record, Source), Fail> {
         // A record without its blob is no copy.
-        let kept = match self.store.record(key).await? {
+        let kept = match self.store.record::<Record>(key).await? {
             Some(record) if self.store.blob(&record.sha256).await?.is_some() => Some(record),
             _ => None,
         };
         let usable = kept.clone().filter(|r| now().saturating_sub(r.checked) < self.stale);
         if let Some(record) = &usable
-            && now() < self.resting.load(Ordering::Relaxed)
+            && self.rest.on()
         {
             return Ok((record.clone(), Source::Stale));
         }
-        let wait = if usable.is_some() { WAIT_WITH_COPY } else { WAIT };
+        let wait = wait(usable.is_some());
         let late = |_| Fail::Upstream(format!("the index of {lower}: no answer in {} s", wait.as_secs()));
         let fail = match timeout(wait, self.ask_index(key, lower, kept)).await.map_err(late).flatten() {
             Err(fail @ (Fail::Upstream(_) | Fail::Internal(_))) => fail,
             other => return other,
         };
         if matches!(fail, Fail::Upstream(_)) {
-            self.resting.store(now() + REST, Ordering::Relaxed);
+            self.rest.begin();
         }
         let Some(record) = usable else { return Err(fail) };
         eprintln!("muztazh: {fail}");
@@ -271,12 +258,13 @@ impl Inner {
             .as_ref()
             .map_or_else(Known::default, |record| Known { etag: record.etag.as_deref(), last_modified: record.last_modified.as_deref() });
         let checked = now();
-        let (record, source) = match self.upstream.get(&url, &known, MAX_INDEX, &self.store).await? {
+        let (record, source) = match self.upstream.get(&url, &known, Limits::new(MAX_INDEX, false), &self.store).await? {
             Got::Same => {
                 let record = kept.ok_or_else(|| Fail::Upstream(format!("{url}: not modified, though nothing was named")))?;
                 (Record { checked, ..record }, Source::Checked)
             }
-            Got::File { mut file, etag, last_modified } => {
+            Got::Moved(to) => return Err(Fail::Upstream(format!("{url}: sent on to {to}"))),
+            Got::File { mut file, etag, last_modified, .. } => {
                 versions(&file.read().await?, lower).map_err(|why| Fail::Upstream(format!("{url}: not an index file: {why}")))?;
                 let sha256 = self.store.keep(*file, None).await?;
                 (Record { sha256, etag, last_modified, checked }, Source::Miss)
