@@ -39,15 +39,15 @@ impl Keys {
     pub(crate) async fn follow(&self) {
         let mut last = None;
         loop {
-            self.look(&mut last);
+            self.take(read(&self.path), &mut last);
             tokio::time::sleep(LOOK).await;
         }
     }
 
-    /// Reads the file again. While it is gone or broken the last tokens stay, and the log says so: one slip in it must
-    /// not stop every build. A file without a line is no mistake here: the last one was withdrawn.
-    fn look(&self, last: &mut Option<Result<String, String>>) {
-        let text = read(&self.path);
+    /// Takes the file's text, if it is another than `last`. While it is gone or broken the last tokens stay, and the log
+    /// says so: one slip in it must not stop every build. A file without a line is no mistake here: the last one was
+    /// withdrawn.
+    fn take(&self, text: Result<String, String>, last: &mut Option<Result<String, String>>) {
         // Only once for each change.
         if last.as_ref() == Some(&text) {
             return;
@@ -247,16 +247,11 @@ mod tests {
 
     #[test]
     fn a_slip_in_the_file_stops_nobody_and_an_empty_one_all() {
-        let path = std::env::temp_dir().join(format!("muztazh-tokens-{}", std::process::id()));
         let line = |name: &str| format!("{name} {} 2027-01-01\n", hex(&Sha256::digest(name)));
-        std::fs::write(&path, line("a")).unwrap();
-        let (keys, mut last) = (Keys::open(path.clone()).unwrap(), None);
+        let tokens = Tokens::parse(&line("a")).unwrap();
+        let (keys, mut last) = (Keys { path: PathBuf::new(), tokens: RwLock::new(Arc::new(tokens)) }, None);
         let mut now = |text: Option<String>| {
-            match text {
-                Some(text) => std::fs::write(&path, text).unwrap(),
-                None => std::fs::remove_file(&path).unwrap(),
-            }
-            keys.look(&mut last);
+            keys.take(text.ok_or_else(|| "gone".to_owned()), &mut last);
             ["a", "b"].map(|token| matches!(keys.tokens().who(token, 0), Who::Client(_)))
         };
         assert_eq!(now(Some(line("a") + &line("b"))), [true, true]);
@@ -264,7 +259,6 @@ mod tests {
         assert_eq!(now(None), [true, true]);
         assert_eq!(now(Some(line("b"))), [false, true]);
         assert_eq!(now(Some(String::new())), [false, false]);
-        std::fs::remove_file(&path).unwrap();
     }
 
     #[test]
