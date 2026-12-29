@@ -129,5 +129,5 @@ pub(crate) fn add(file: &Path, name: &str) -> String {
 pub(crate) fn setup(client: &str, home: &Path, url: &str, token: &str) -> Output {
     let mut command = Command::new(env!("CARGO_BIN_EXE_muztazh"));
     command.args(["setup", client, "--home"]).arg(home).env("MUZTAZH_URL", url).env("MUZTAZH_TOKEN", token);
-    command.output().expect("run muztazh")
+    command.env_remove("GITHUB_ACTIONS").output().expect("run muztazh")
 }

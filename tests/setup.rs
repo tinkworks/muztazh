@@ -4,7 +4,8 @@
 mod support;
 
 use std::path::Path;
-use std::process::Output;
+use std::process::{Command, Output};
+use std::time::{Duration, Instant};
 
 use support::Registry;
 use support::worker::{Worker, setup};
@@ -81,6 +82,134 @@ fn a_client_isnt_sent_to_what_doesnt_answer_as_muztazh_does() {
     assert!(!home.join("init.d/muztazh.init.gradle").exists());
 }
 
+/// A stranger's pull request gets neither of the two.
+#[test]
+fn without_a_token_a_client_is_put_back_whatever_the_address() {
+    let world = world("setup-stranger");
+    let worker = world.worker(&[]);
+    for (client, file) in [("cargo", "config.toml"), ("gradle", "init.d/muztazh.init.gradle")] {
+        let home = world.dir.join(client);
+        for address in ["", "not an address"] {
+            passed(&setup(client, &home, &url(&worker), &worker.token));
+            assert_ne!(std::fs::read_to_string(home.join(file)).unwrap(), "");
+            let out = setup(client, &home, address, "");
+            passed(&out);
+            assert!(said(&out).contains("no token in MUZTAZH_TOKEN"), "{}", said(&out));
+            assert_eq!(std::fs::read_to_string(home.join(file)).unwrap_or_default(), "");
+        }
+    }
+}
+
+/// Each server is one that takes the place of muztazh, or of a part of it.
+#[test]
+fn the_token_goes_nowhere_else_and_nothing_waits_for_long() {
+    let world = world("setup-elsewhere");
+    let home = world.dir.join("home");
+    let elsewhere = Registry::start();
+    elsewhere.put("/healthz", "ok\n");
+    elsewhere.put("/cargo/index/config.json", "{}");
+    let to = |path: &str| format!("location: {}{path}\r\n", elsewhere.url);
+    let (moved, half, login) = (Registry::start(), Registry::start(), Registry::start());
+    moved.put_with("/healthz", "", &to("/healthz"));
+    for server in [&half, &login] {
+        server.put("/healthz", "ok\n");
+    }
+    half.put_with("/cargo/index/config.json", "", &to("/cargo/index/config.json"));
+    login.put("/cargo/index/config.json", "<html>Log in</html>");
+    let hangs = Registry::start();
+    hangs.hold(true);
+    for server in [&moved, &half, &login, &hangs] {
+        let start = Instant::now();
+        let out = setup("cargo", &home, &server.url, "mzt_x");
+        passed(&out);
+        assert!(said(&out).contains("uses the public registries: ") && !said(&out).contains("mzt_x"), "{}", said(&out));
+        assert!(start.elapsed() < Duration::from_secs(15), "{:?}", start.elapsed());
+    }
+    hangs.hold(false);
+    assert_eq!(elsewhere.asked_at_all(), 0);
+}
+
+/// Nobody reads a line on the standard error of a job that passes.
+#[test]
+fn github_shows_that_a_job_does_without_it() {
+    let world = world("setup-github");
+    let worker = world.worker(&[]);
+    // It is there, but can't read its list.
+    worker.r2.down(true);
+    let run = |token: &str| {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_muztazh"));
+        command.args(["setup", "cargo"]).env("CARGO_HOME", world.dir.join("cargo"));
+        command.env("MUZTAZH_URL", url(&worker)).env("MUZTAZH_TOKEN", token).env("GITHUB_ACTIONS", "true").output().unwrap()
+    };
+    let out = String::from_utf8(run("mzt_x").stdout).unwrap();
+    assert!(out.starts_with("::warning::cargo uses the public registries") && out.trim_end().ends_with("can't check tokens now"), "{out}");
+    // For a stranger's pull request it is as it should be.
+    assert_eq!(run("").stdout, b"");
+}
+
+#[test]
+fn a_client_is_set_up_where_it_reads() {
+    let world = world("setup-homes");
+    let worker = world.worker(&[]);
+    // A proxy in the environment isn't asked for what is on this machine.
+    let proxy = Registry::start();
+    let run = |client: &str, homes: &[(&str, &Path)]| {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_muztazh"));
+        command.args(["setup", client]).env_remove("CARGO_HOME").env_remove("GRADLE_USER_HOME").env("HOME", world.dir.join("nobody"));
+        for name in ["HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY"] {
+            command.env(name, &proxy.url);
+        }
+        command.env("MUZTAZH_URL", url(&worker)).env("MUZTAZH_TOKEN", &worker.token).envs(homes.iter().copied());
+        passed(&command.output().unwrap());
+    };
+    let (user, own) = (world.dir.join("user"), world.dir.join("own"));
+    std::fs::create_dir_all(&user).unwrap();
+    for (client, variable, by_default, file) in
+        [("cargo", "CARGO_HOME", ".cargo", "config.toml"), ("gradle", "GRADLE_USER_HOME", ".gradle", "init.d/muztazh.init.gradle")]
+    {
+        run(client, &[("HOME", &user), (variable, Path::new(""))]);
+        assert!(user.join(by_default).join(file).exists(), "{client}");
+        run(client, &[("HOME", &user), (variable, &own)]);
+        assert!(own.join(file).exists(), "{client}");
+    }
+    assert_eq!(proxy.asked_at_all(), 0);
+    // cargo still reads the old name, and that one alone if both are there.
+    let old = world.dir.join("old");
+    std::fs::create_dir_all(&old).unwrap();
+    std::fs::write(old.join("config"), "[build]\n").unwrap();
+    run("cargo", &[("CARGO_HOME", &old)]);
+    assert!(std::fs::read_to_string(old.join("config")).unwrap().contains("[source.crates-io]") && !old.join("config.toml").exists());
+}
+
+#[test]
+fn the_file_stays_what_it_was_but_for_its_text() {
+    use std::os::unix::fs::{PermissionsExt as _, symlink};
+    let world = world("setup-file");
+    let worker = world.worker(&[]);
+    let (home, dotfiles) = (world.dir.join("home"), world.dir.join("dotfiles"));
+    for dir in [&home, &dotfiles] {
+        std::fs::create_dir_all(dir).unwrap();
+    }
+    let (link, file) = (home.join("config.toml"), dotfiles.join("cargo.toml"));
+    symlink(&file, &link).unwrap();
+    // What a link names may be about to come, as on a disk that isn't there yet.
+    let out = setup("cargo", &home, &url(&worker), &worker.token);
+    assert!(!out.status.success() && link.is_symlink() && !file.exists(), "{}", said(&out));
+    std::fs::write(&file, "[build]\njobs = 2\n").unwrap();
+    let mode = |mode: u32| std::fs::set_permissions(&file, std::fs::Permissions::from_mode(mode)).unwrap();
+    mode(0o400);
+    let out = setup("cargo", &home, &url(&worker), &worker.token);
+    assert!(!out.status.success() && said(&out).contains("read-only"), "{}", said(&out));
+    for own in [0o600, 0o644] {
+        mode(own);
+        for address in [url(&worker), nobody()] {
+            passed(&setup("cargo", &home, &address, &worker.token));
+            assert_eq!((link.is_symlink(), std::fs::metadata(&file).unwrap().permissions().mode() & 0o777), (true, own));
+            assert_eq!(config(&home).contains("muztazh"), address == url(&worker));
+        }
+    }
+}
+
 /// These don't get better by themselves, as an outage does.
 #[test]
 fn what_is_wrong_is_an_error_and_changes_nothing() {
@@ -93,13 +222,15 @@ fn what_is_wrong_is_an_error_and_changes_nothing() {
     let here = url(&worker);
     for (url, token, why) in [
         (here.as_str(), "mzt_wrong", "doesn't take the token"),
-        (&here, &worker.token, "config.toml:1: this replaces crates.io already"),
-        ("http://muztazh.example.com", &worker.token, "has to be as https://"),
-        ("", &worker.token, "has to be as https://"),
+        (&here, "mzt_wrong\n", "that no token has"),
+        (&here, &worker.token, "config.toml: it sets source.crates-io already"),
+        ("http://muztazh.example.com", &worker.token, "isn't an address like https://"),
+        ("https://user:mzt_x@muztazh.example.com", &worker.token, "isn't an address like https://"),
+        ("", &worker.token, "no address in MUZTAZH_URL"),
     ] {
         let out = setup("cargo", &home, url, token);
         assert!(!out.status.success() && said(&out).contains(why), "{}", said(&out));
-        assert!(!said(&out).contains(token), "a token is never printed");
+        assert!(!said(&out).contains(token) && !said(&out).contains("mzt_"), "a token is never printed: {}", said(&out));
         assert_eq!(config(&home), theirs);
     }
 }

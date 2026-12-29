@@ -3,6 +3,10 @@
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 
+use ureq::http::Uri;
+
+use crate::file;
+
 /// Gradle takes the addresses of its repositories from nothing but a script of its own, so this is one.
 const GRADLE: &str = r#"// Sends Gradle's requests for Maven Central, Google's repository and the plugin portal through muztazh.
 //
@@ -54,7 +58,8 @@ allprojects { project ->
 }
 "#;
 
-const BEGIN: &str = "# muztazh begin: written by `muztazh setup cargo`, which also takes it out";
+/// The first and the last line of what is written into cargo's configuration start with these.
+const BEGIN: &str = "# muztazh begin";
 const END: &str = "# muztazh end";
 
 /// A client that can be set up. Each is left on the public registries, or put back on them, while muztazh is down.
@@ -82,60 +87,66 @@ impl Client {
         set(own).or_else(|| Some(set("HOME")?.join(dir)))
     }
 
+    /// The file that says that it uses muztazh.
+    fn file(self, home: &Path) -> PathBuf {
+        match self {
+            // cargo reads the old name if both are there.
+            Client::Cargo => ["config", "config.toml"].map(|name| home.join(name)).into_iter().find(|path| path.is_file()),
+            Client::Gradle => None,
+        }
+        .unwrap_or_else(|| home.join(if matches!(self, Client::Cargo) { "config.toml" } else { "init.d/muztazh.init.gradle" }))
+    }
+
     /// Makes it use the muztazh at `url`. Returns the file that does it.
     pub(crate) fn turn_on(self, home: &Path, url: &str) -> Result<PathBuf, String> {
-        match self {
-            Client::Cargo => {
-                let path = home.join("config.toml");
-                let rest = without(&read(&path)?, &path)?;
-                if let Some(at) = rest.lines().position(is_in_the_way) {
-                    return Err(format!("{}:{}: this replaces crates.io already: take it out first", path.display(), at + 1));
-                }
-                let gap = if rest.is_empty() || rest.ends_with('\n') { "" } else { "\n" };
-                write(&path, &format!("{rest}{gap}{}", cargo(url)))?;
-                Ok(path)
-            }
-            Client::Gradle => {
-                let path = script(home);
-                write(&path, GRADLE)?;
-                Ok(path)
-            }
-        }
+        let path = self.file(home);
+        let dir = path.parent().unwrap_or(home);
+        std::fs::create_dir_all(dir).map_err(|error| format!("{}: {error}", dir.display()))?;
+        change(&path, |text| match self {
+            Client::Cargo => with(&without(text)?, url),
+            Client::Gradle => Ok(GRADLE.to_owned()),
+        })?;
+        Ok(path)
     }
 
     /// Makes it use the public registries, if it was set up here before. Returns the file that was changed.
     pub(crate) fn turn_off(self, home: &Path) -> Result<Option<PathBuf>, String> {
-        match self {
-            Client::Cargo => {
-                let path = home.join("config.toml");
-                let text = read(&path)?;
-                let rest = without(&text, &path)?;
-                if rest == text {
-                    return Ok(None);
-                }
-                write(&path, &rest)?;
-                Ok(Some(path))
-            }
-            Client::Gradle => {
-                let path = script(home);
-                match std::fs::remove_file(&path) {
-                    Ok(()) => Ok(Some(path)),
-                    Err(error) if error.kind() == ErrorKind::NotFound => Ok(None),
-                    Err(error) => Err(format!("{}: {error}", path.display())),
-                }
-            }
+        let path = self.file(home);
+        if !path.exists() {
+            return Ok(None);
         }
+        let mut is_changed = true;
+        match self {
+            Client::Cargo => change(&path, |text| {
+                let rest = without(text)?;
+                is_changed = rest != text;
+                Ok(rest)
+            })?,
+            Client::Gradle => std::fs::remove_file(&path).map_err(|error| format!("{}: {error}", path.display()))?,
+        }
+        Ok(is_changed.then_some(path))
     }
 }
 
-fn script(home: &Path) -> PathBuf {
-    home.join("init.d/muztazh.init.gradle")
+/// Changes a user's own file, or makes it. If it is a link, what it names is changed.
+fn change(path: &Path, how: impl FnOnce(&str) -> Result<String, String>) -> Result<(), String> {
+    let failed = |why: String| format!("{}: {why}", path.display());
+    let real = match std::fs::canonicalize(path) {
+        Ok(real) => real,
+        Err(error) if error.kind() == ErrorKind::NotFound && !path.is_symlink() => path.to_owned(),
+        Err(error) => return Err(failed(error.to_string())),
+    };
+    if std::fs::metadata(&real).is_ok_and(|file| file.permissions().readonly()) {
+        return Err(failed("it is read-only".to_owned()));
+    }
+    let mut why = None;
+    file::edit(&real, |text| how(text).inspect_err(|error| why = Some(failed(error.clone())))).map_err(|error| why.unwrap_or(error))
 }
 
 /// What sends cargo to muztazh. The token isn't in it: cargo asks for it each time, from the environment.
 fn cargo(url: &str) -> String {
     format!(
-        "{BEGIN}\n\
+        "{BEGIN}: written by `muztazh setup cargo`, which takes all of it out again\n\
          [source.crates-io]\n\
          replace-with = \"muztazh\"\n\
          [registries.muztazh]\n\
@@ -145,67 +156,75 @@ fn cargo(url: &str) -> String {
     )
 }
 
-/// Whether a line of cargo's configuration already says where crates.io's crates come from, or what muztazh is.
-fn is_in_the_way(line: &str) -> bool {
-    let line: String = line.chars().filter(|c| !c.is_whitespace() && !matches!(c, '"' | '\'')).collect();
-    ["[source.crates-io", "source.crates-io.", "[registries.muztazh", "registries.muztazh.", "[source.muztazh"]
-        .iter()
-        .any(|start| line.starts_with(start))
-}
-
-/// A configuration without what was put there from here.
-fn without(text: &str, path: &Path) -> Result<String, String> {
-    let Some((before, rest)) = text.split_once(BEGIN) else { return Ok(text.to_owned()) };
-    let Some((_, after)) = rest.split_once(&format!("{END}\n")) else {
-        return Err(format!("{}: `{BEGIN}` has no `{END}` after it", path.display()));
-    };
-    Ok(format!("{before}{after}"))
-}
-
-fn read(path: &Path) -> Result<String, String> {
-    match std::fs::read_to_string(path) {
-        Err(error) if error.kind() == ErrorKind::NotFound => Ok(String::new()),
-        read => read.map_err(|error| format!("{}: {error}", path.display())),
-    }
-}
-
-/// Whole or not at all: a client may read the file now. A link stays one.
-fn write(path: &Path, text: &str) -> Result<(), String> {
-    let path = &std::fs::canonicalize(path).unwrap_or_else(|_| path.to_owned());
-    let new = path.with_added_extension(format!("muztazh-{}", std::process::id()));
-    let done = (|| {
-        std::fs::create_dir_all(path.parent().unwrap_or(path))?;
-        std::fs::write(&new, text)?;
-        if let Ok(old) = std::fs::metadata(path) {
-            std::fs::set_permissions(&new, old.permissions())?;
-        }
-        std::fs::rename(&new, path)
-    })();
-    done.map_err(|error: std::io::Error| {
-        // It may not be there.
-        let _ = std::fs::remove_file(&new);
-        format!("{}: {error}", path.display())
+/// cargo's configuration, or what is wrong with it. Never a line of it: it may have a token.
+fn parsed(text: &str) -> Result<toml::Table, String> {
+    text.trim_start_matches('\u{feff}').parse().map_err(|error: toml::de::Error| {
+        let line = error.span().and_then(|at| text.get(..at.start)).map(|before| before.matches('\n').count() + 1);
+        line.map_or("it isn't valid TOML".to_owned(), |line| format!("line {line} isn't valid TOML"))
     })
 }
 
+/// A configuration with what sends cargo to muztazh at its end.
+fn with(text: &str, url: &str) -> Result<String, String> {
+    let now = parsed(text)?;
+    for (table, name) in [("source", "crates-io"), ("source", "muztazh"), ("registries", "muztazh")] {
+        if now.get(table).and_then(|table| table.get(name)).is_some() {
+            return Err(format!("it sets {table}.{name} already: take that out first"));
+        }
+    }
+    let gap = if text.is_empty() || text.ends_with('\n') { "" } else { "\n" };
+    let new = format!("{text}{gap}{}", cargo(url));
+    // `source = { mine = … }` can't be added to further down.
+    parsed(&new).map_err(|_| "nothing can be added to its `source` or `registries`: write them as [source.NAME]".to_owned())?;
+    Ok(new)
+}
+
+/// A configuration without what was put there from here. An editor may have changed how its lines end.
+fn without(text: &str) -> Result<String, String> {
+    let (mut rest, mut is_ours) = (String::new(), false);
+    for line in text.split_inclusive('\n') {
+        if line.starts_with(BEGIN) {
+            is_ours = true;
+        } else if is_ours {
+            is_ours = !line.starts_with(END);
+        } else {
+            rest.push_str(line);
+        }
+    }
+    if is_ours { Err(format!("a line `{BEGIN}` has no `{END}` after it")) } else { Ok(rest) }
+}
+
 /// An address that can stand in a configuration, without a slash at its end. Tokens go there, so only this machine may be
-/// asked in the clear.
+/// asked in the clear. What is wrong is said without the address: somebody may have put a token into it.
 pub(crate) fn address(url: &str) -> Result<&str, String> {
+    if url.is_empty() {
+        return Err("no address in MUZTAZH_URL".to_owned());
+    }
     let url = url.trim_end_matches('/');
-    let is_good = |rest: &str| {
-        !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b':' | b'/' | b'_' | b'[' | b']'))
-    };
-    let is_here = |rest: &str| {
-        let host = rest.split('/').next().unwrap_or_default();
-        let host = host.rsplit_once(':').filter(|(_, port)| !port.contains(']')).map_or(host, |(host, _)| host);
-        matches!(host, "127.0.0.1" | "localhost" | "[::1]")
-    };
-    let fits = match url.split_once("://") {
-        Some(("https", rest)) => is_good(rest),
-        Some(("http", rest)) => is_good(rest) && is_here(rest),
-        _ => false,
-    };
-    if fits { Ok(url) } else { Err(format!("MUZTAZH_URL is {url:?}, and has to be as https://muztazh.example.com")) }
+    let is_plain = |b: u8| b.is_ascii_alphanumeric() || b".-:/_[]".contains(&b);
+    let parsed = url.parse::<Uri>().ok().filter(|_| url.bytes().all(is_plain));
+    let fits = parsed.is_some_and(|parsed| {
+        let host = parsed.host().unwrap_or_default();
+        // A port that is none is only missing in `port_u16`.
+        let has_port = parsed.authority().is_some_and(|all| all.as_str() != host);
+        !host.is_empty()
+            && has_port == parsed.port_u16().is_some()
+            && match parsed.scheme_str() {
+                Some("https") => true,
+                Some("http") => matches!(host, "127.0.0.1" | "localhost" | "[::1]"),
+                _ => false,
+            }
+    });
+    if fits { Ok(url) } else { Err("MUZTAZH_URL isn't an address like https://muztazh.example.com".to_owned()) }
+}
+
+/// A token as a client can send it. The clients read it from the same place, so nothing is cut off here.
+pub(crate) fn token(token: &str) -> Result<&str, String> {
+    if token.bytes().all(|b| b.is_ascii_graphic()) {
+        Ok(token)
+    } else {
+        Err("the token in MUZTAZH_TOKEN has a space, a line end or another character that no token has".to_owned())
+    }
 }
 
 #[cfg(test)]
@@ -226,30 +245,65 @@ mod tests {
             "http://localhost@example.com",
             "ftp://localhost",
             "https://a\"b",
+            "https:///x",
+            "https://a:b:c",
+            "https://a:99999",
+            "https://a:",
+            "https://user:mzt_x@a.example.com",
+            "mzt_x",
             "https://a\nb",
         ] {
-            assert!(address(bad).is_err(), "{bad}");
+            let why = address(bad).unwrap_err();
+            assert!(why.contains("MUZTAZH_URL") && !why.contains("mzt_x"), "{bad}: {why}");
+        }
+    }
+
+    #[test]
+    fn a_token_is_one_that_can_be_sent() {
+        assert_eq!(token("mzt_0a"), Ok("mzt_0a"));
+        for bad in ["mzt_x\n", " mzt_x", "mzt_é", "a b"] {
+            assert!(!token(bad).unwrap_err().contains("mzt_x"));
         }
     }
 
     #[test]
     fn what_is_put_into_a_configuration_can_be_taken_out() {
-        let path = Path::new("config.toml");
-        for own in ["", "[build]\njobs = 2\n"] {
-            let both = format!("{own}{}", cargo("https://a.example.com"));
-            assert_eq!(without(&both, path).unwrap(), own);
-            assert_eq!(without(&format!("{both}[net]\n"), path).unwrap(), format!("{own}[net]\n"));
+        let url = "https://a.example.com";
+        for own in ["", "[build]\njobs = 2\n", "\u{feff}[build]\r\njobs = 2\r\n", "[registries.muztazh-old]\nindex = 'x'\n"] {
+            let both = with(own, url).unwrap();
+            assert_eq!(without(&both).unwrap(), own);
+            assert_eq!(without(&format!("{both}[net]\n")).unwrap(), format!("{own}[net]\n"));
+            // What an editor may do to it.
+            assert_eq!(without(&both.replace('\n', "\r\n")).unwrap(), own.replace('\n', "\r\n"));
+            assert_eq!(without(both.trim_end()).unwrap(), own);
         }
-        assert!(without(&format!("{BEGIN}\n[net]\n"), path).is_err());
+        assert!(without(&format!("{BEGIN}\n[net]\n")).is_err());
     }
 
+    /// cargo couldn't read its configuration any more, and nothing would work.
     #[test]
-    fn another_source_of_crates_is_in_the_way() {
-        for line in ["[source.crates-io]", " [ source.\"crates-io\" ] # x", "source.crates-io.replace-with = 'x'", "[registries.muztazh]"] {
-            assert!(is_in_the_way(line), "{line}");
+    fn a_configuration_is_never_broken() {
+        for taken in [
+            "[source.crates-io]\nreplace-with = 'x'",
+            " [ source.\"crates-io\" ] # x",
+            "source.crates-io.replace-with = 'x'",
+            "[source]\ncrates-io = { replace-with = 'x' }",
+            "[source]\ncrates-io.replace-with = 'x'",
+            "[source.muztazh]",
+            "[registries.muztazh]",
+            "[registries]\nmuztazh = { index = 'x' }",
+            "[registries]\nmuztazh.index = 'x'",
+        ] {
+            assert!(with(taken, "https://a").unwrap_err().contains("already"), "{taken}");
         }
-        for line in ["", "# [source.crates-io]", "[source.mine]", "[registries.mine]", "[source.crates]"] {
-            assert!(!is_in_the_way(line), "{line}");
+        for closed in ["source = { mine = { directory = '/x' } }", "registries = { corp = { index = 'x' } }"] {
+            assert!(with(closed, "https://a").unwrap_err().contains("write them as"), "{closed}");
+        }
+        assert_eq!(with("[a]\ntoken = 'mzt_x' 'y'\n", "https://a").unwrap_err(), "line 2 isn't valid TOML");
+        for fine in
+            ["# [source.crates-io]", "[source.mine]\ndirectory = '/x'", "[registries.mine]", "[source]", "source.mine.directory = 'x'"]
+        {
+            assert!(with(fine, "https://a").is_ok(), "{fine}");
         }
     }
 }

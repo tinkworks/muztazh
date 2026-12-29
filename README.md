@@ -78,13 +78,18 @@ muztazh setup gradle
 
 `setup` asks first whether muztazh answers. If it doesn't, or there is no token, as in a pull request from a fork, the
 client stays on the public registries, or is put back on them, and that isn't a failure. A token that isn't good is
-one. So run it at the start of a CI job, and on your own machine once, and again in an outage and after it. A client
+one, and so is an address that can't be one. On GitHub, a job that has a token and does without muztazh gets a warning
+on its page. So run it at the start of a CI job, and on your own machine once, and again in an outage and after it. A client
 that is set up asks only muztazh, and needs `MUZTAZH_TOKEN` each time.
 
 ### With cargo
 
 `setup` puts a block into `~/.cargo/config.toml`, between two lines that say so, and leaves the rest as it is. cargo now
-gets everything it would take from crates.io through muztazh. Lockfiles don't change.
+gets everything it would take from crates.io through muztazh. Lockfiles don't change. If the file says something else
+about crates.io already, that is an error, and the file isn't changed. It needs cargo 1.74 or later.
+
+What asks crates.io itself has to name it now: `cargo publish --registry crates-io`, and so for `search`, `info`,
+`login` and `owner`.
 
 ### With Gradle
 
@@ -143,6 +148,8 @@ doesn't answer).
 - A file that its registry sends more slowly than about 2.5 MB a second, over the first two minutes, may never get into
   R2. Clients still get it, each from its registry.
 - No file is over 2 GB.
+- `muztazh setup` trusts the certificates that browsers trust, and not a company's own. Behind a proxy that reads
+  everything, it leaves each client on the public registries.
 
 ## License
 

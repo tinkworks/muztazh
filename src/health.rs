@@ -19,15 +19,26 @@ pub(crate) enum Health {
 /// Asks whether it is there, and then for something small that needs a token. An error if it doesn't take the token:
 /// that doesn't get better by itself, as an outage does.
 pub(crate) fn ask(url: &str, token: &str) -> Result<Health, String> {
-    let config = Agent::config_builder().timeout_global(Some(WAIT)).max_redirects(0).http_status_as_error(false);
+    let mut config = Agent::config_builder().timeout_global(Some(WAIT)).max_redirects(0).http_status_as_error(false);
+    if url.starts_with("http://") {
+        // It is on this machine. A proxy would get the token in the clear.
+        config = config.proxy(None);
+    }
     let agent = config.build().new_agent();
     // The page of a network that wants a login first is a 200 too.
     if let Err(why) = tried(&agent, &format!("{url}/healthz"), None, |status, body| status == 200 && body == "ok\n") {
         return Ok(Health::Down(why));
     }
-    let is_answer = |status, body: &str| status == 401 || status == 200 && body.starts_with('{');
+    let is_answer = |status, body: &str| match status {
+        200 => body.starts_with('{'),
+        401 => true,
+        // It has no list of tokens now.
+        503 => body.starts_with("muztazh"),
+        _ => false,
+    };
     match tried(&agent, &format!("{url}/cargo/index/config.json"), Some(token), is_answer) {
         Ok(401) => Err(format!("{url} doesn't take the token in MUZTAZH_TOKEN")),
+        Ok(503) => Ok(Health::Down(format!("{url} can't check tokens now"))),
         Ok(_) => Ok(Health::Well),
         Err(why) => Ok(Health::Down(why)),
     }

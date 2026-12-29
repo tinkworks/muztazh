@@ -23,6 +23,8 @@ publish.workspace = true
 [dependencies]
 clap = { version = "4", default-features = false, features = ["std", "derive", "help", "usage", "error-context"] }
 muztazh-tokens = { path = "tokens" }
+# cargo's configuration has many ways to say the same, and must be one that cargo can read after a change too.
+toml = { version = "1", default-features = false, features = ["std", "parse", "serde"] }
 # `muztazh setup` asks whether muztazh answers.
 ureq = { version = "3", default-features = false, features = ["rustls"] }
 
