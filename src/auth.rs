@@ -208,7 +208,13 @@ fn edit(path: &Path, change: impl FnOnce(&str) -> Result<String, String>) -> Res
 
 /// Writes a file that whoever can read `old` can read too, and nobody else.
 fn write_like(path: &Path, text: &str, old: Option<&std::fs::Metadata>) -> io::Result<()> {
-    let mut file = std::fs::OpenOptions::new().write(true).create(true).truncate(true).mode(0o600).open(path)?;
+    // What a stopped run left, or a link that someone put there to have another file overwritten, and given away.
+    match std::fs::remove_file(path) {
+        Err(error) if error.kind() != io::ErrorKind::NotFound => return Err(error),
+        _ => {}
+    }
+    // `create_new` follows no link.
+    let mut file = std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(path)?;
     file.write_all(text.as_bytes())?;
     if let Some(old) = old {
         let new = file.metadata()?;

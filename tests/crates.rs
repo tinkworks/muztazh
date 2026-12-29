@@ -524,8 +524,16 @@ fn a_changed_token_file_stays_readable_and_the_one_that_a_link_names() {
     let text = std::fs::read_to_string(&file).unwrap();
     assert!(text.starts_with("b ") && text.lines().count() == 1, "{text}");
     assert_eq!(mode(&file), 0o640);
+    // A link where the new file is written first: what it names is left alone.
+    let victim = dir.join("victim");
+    std::fs::write(&victim, "mine").unwrap();
+    symlink(&victim, dir.join("tokens.new")).unwrap();
+    add(&file, "c");
+    assert_eq!(std::fs::read_to_string(&victim).unwrap(), "mine");
+    assert_eq!(std::fs::read_to_string(&file).unwrap().lines().count(), 2);
+    assert!(!std::fs::symlink_metadata(&file).unwrap().is_symlink());
     symlink(dir.join("missing"), &nowhere).unwrap();
-    assert!(!token(&nowhere, &["add", "c"]).status.success());
+    assert!(!token(&nowhere, &["add", "d"]).status.success());
 }
 
 #[test]
