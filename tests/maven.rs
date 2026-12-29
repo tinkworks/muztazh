@@ -421,10 +421,14 @@ fn a_plugins_large_file_is_sent_while_it_arrives() {
     world.put_plugin("hello-1.0.jar", &large);
     world.plugin_files.mood(Mood::Pauses);
     let path = format!("{PLUGIN}/hello-1.0.jar");
-    let mut begun = muztazh.begin("GET", &format!("/maven/gradle-plugins/{path}"), &[]);
+    let ask = format!("/maven/gradle-plugins/{path}");
+    let mut part = muztazh.begin("GET", &ask, &[("range", "bytes=0-9")]);
+    let mut begun = muztazh.begin("GET", &ask, &[]);
     begun.wait_for(200_000);
+    assert!(part.is_silent());
     world.plugin_files.mood(Mood::Well);
     let answer = begun.end();
     assert!(answer.status == 200 && answer.body == large, "{} bytes", answer.body.len());
+    assert_eq!(part.end().body, &large[..10]);
     assert_eq!(get(&muztazh, "gradle-plugins", &path).header("x-cache"), "hit");
 }

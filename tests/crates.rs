@@ -369,12 +369,11 @@ fn a_large_file_reaches_all_who_ask_while_it_arrives() {
     let (world, muztazh, large) = halfway("arriving");
     let mut first = muztazh.begin("GET", ASK_FILE, &[]);
     first.wait_for(200_000);
-    let mut second = muztazh.begin("GET", ASK_FILE, &[]);
-    second.wait_for(200_000);
     let mut part = muztazh.begin("GET", ASK_FILE, &[("range", "bytes=0-9")]);
     let mut head = muztazh.begin("HEAD", ASK_FILE, &[]);
-    // Longer than a file is waited for before it is sent while it arrives.
-    std::thread::sleep(std::time::Duration::from_millis(2500));
+    // One that asked for the whole after them has some of it by now.
+    let mut second = muztazh.begin("GET", ASK_FILE, &[]);
+    second.wait_for(200_000);
     assert!(part.is_silent() && head.is_silent());
     world.registry.mood(Mood::Well);
     for begun in [first, second] {
