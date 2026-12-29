@@ -92,7 +92,6 @@ const GZIP: &str = "application/gzip";
 async fn crate_index(env: &Env, head: bool, name: &str, found: Current) -> Result<Response, Fail> {
     let Current { kept: found, seconds, source } = found;
     let hold = Hold::now(env).await?.filter(|hold| found.note(NEWEST).is_none_or(|newest| hold.is_new(&newest)));
-<<<<<<< HEAD
     let etag = found.etag().trim_end_matches('"').to_owned();
     let Some(hold) = hold else { return Ok(kept(&found, "text/plain", &for_now(&seconds), &source)?) };
     let mut text = content(&with_content(env, head, &index_key(name), found).await?).await?;
@@ -137,18 +136,6 @@ async fn maven_list(env: &Env, head: bool, list: &maven::Asked, kind: &str, foun
     let etag = format!("{}-{}\"", found.etag().trim_end_matches('"'), &sha256(&too_new.join(" "))[..16]);
     let text = less(&with_content(env, head, &list.key(), found).await?, &too_new).await?;
     Ok(changed(text.as_bytes(), head, &etag, kind, &for_now(&seconds), &source)?)
-=======
-    let Some(hold) = hold else { return Ok(kept(&found, "text/plain", &for_now(&seconds), &source)?) };
-    // With its content, which a `HEAD` didn't ask for.
-    let gone = || Fail::Internal(format!("the index of {name} is gone from R2"));
-    let found = if head { env.files().get(&index_key(name)).await?.ok_or_else(gone)? } else { found };
-    let mut text = content(&found).await?;
-    let marked = cargo::mark(&mut text, |name, version, published| hold.has("cargo", name, version, published));
-    let marked = marked.map_err(|why| Fail::Internal(format!("the index of {name} in R2: {why}")))?;
-    // With others marked it is another file.
-    let etag = format!("{}-{}\"", found.etag().trim_end_matches('"'), &sha256(&marked.join(" "))[..16]);
-    Ok(changed(&text, head, &etag, &for_now(&seconds), &source)?)
->>>>>>> origin/main
 }
 
 async fn in_repositories(env: &Env, head: bool, mut asked: maven::Asked) -> Result<Response, Fail> {

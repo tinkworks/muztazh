@@ -15,11 +15,7 @@ use crate::asked::Asked;
 use crate::cargo;
 use crate::cloudflare::{DigestStream, Env, FixedLengthStream, within};
 use crate::fail::{Fail, said};
-<<<<<<< HEAD
 use crate::hold::{self, Hold};
-=======
-use crate::hold::Hold;
->>>>>>> origin/main
 use crate::maven::{self, Repo, Sum, plugin_file};
 use crate::packages::line_of;
 use crate::upstream::{self, Got, Known, body, length};
@@ -88,7 +84,6 @@ async fn not_held(env: &Env, name: &str, version: &str, sha256: &str) -> Result<
     }
 }
 
-<<<<<<< HEAD
 /// Refuses a file of Maven's that is too new, by the time its registry gives for it.
 async fn old_enough(hold: Option<&Hold>, asked: &maven::Asked, response: &Response) -> Result<(), Fail> {
     let Some(hold) = hold else { return Ok(()) };
@@ -139,8 +134,6 @@ fn plugin_files(env: &Env) -> Result<String, Fail> {
     env.base("MAVEN_PLUGIN_FILES", "https://plugins-artifacts.gradle.org")
 }
 
-=======
->>>>>>> origin/main
 /// A file whose SHA-256 is known before.
 async fn known<T, F: Future<Output = Result<T, Fail>>>(
     url: &str,

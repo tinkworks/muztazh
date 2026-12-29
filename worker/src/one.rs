@@ -39,7 +39,6 @@ const REST: f64 = 30_000.0;
 /// How many seconds old "no such file" and "sent on" may get while upstream is down: the file may have been published
 /// since.
 const DAY: f64 = 24.0 * 3600.0;
-<<<<<<< HEAD
 /// How many lines of releases in a list of versions are looked at, from its end, and about how many versions in all. One
 /// that is new and isn't seen stays in the list, and its files are held.
 const MAX_LINES: usize = 40;
@@ -47,9 +46,6 @@ const MAX_ASKED: usize = 80;
 const MAX_NOTE: usize = 4_000;
 /// Under this name R2 has beside an index when its newest version was published, and beside a list of Maven's the versions
 /// that were new then.
-=======
-/// Under this name R2 has beside an index when its newest version was published.
->>>>>>> origin/main
 pub(crate) const NEWEST: &str = "newest";
 /// Under this name an object keeps its note.
 const NOTE: &str = "note";
@@ -269,7 +265,6 @@ impl Inner {
         let key = &maven.key();
         let got = match maven.kind {
             Kind::File => return self.file(asked, key, coming).await,
-<<<<<<< HEAD
             Kind::Metadata => {
                 let url = &maven.url(&self.env)?;
                 self.index(url, key, MAX_INDEX, async |text| self.new_ones(maven, wrong(url, maven::check(text))?).await).await?
@@ -279,12 +274,6 @@ impl Inner {
                 let check =
                     async |text: &[u8]| wrong(url, sum.read(text).map(|_| Some(String::new())).ok_or_else(|| "not a checksum".to_owned()));
                 self.index(url, key, MAX_SUM, check).await?
-=======
-            Kind::Metadata => self.index(&maven.url(&self.env)?, key, MAX_INDEX, maven::check).await?,
-            Kind::Sum(sum) => {
-                let check = |text: &[u8]| sum.read(text).map(|_| None).ok_or_else(|| "not a checksum".to_owned());
-                self.index(&maven.url(&self.env)?, key, MAX_SUM, check).await?
->>>>>>> origin/main
             }
             // Worked out from the list here.
             Kind::MetadataSum(_) => return Err(Fail::Missing),
@@ -295,7 +284,6 @@ impl Inner {
         }
     }
 
-<<<<<<< HEAD
     /// The versions in a list that are so new that they may be held, each with when it was published: `1.1=2026-12-28T10:00:00Z`.
     /// Asked for only when the list has changed since: it doesn't have these times itself.
     async fn new_ones(&self, list: &maven::Asked, text: &str) -> Result<Option<String>, Fail> {
@@ -332,20 +320,12 @@ impl Inner {
     /// Fetches what changes, if it isn't the copy here. `check` returns what is noted as `NEWEST` beside it; without that
     /// note, as from a time when nothing was held, a copy is fetched again. Returns where upstream sends on to instead, if
     /// it does.
-=======
-    /// Fetches what changes, if it isn't the copy here. `check` says when the newest of what it lists was published.
-    /// Returns where upstream sends on to instead, if it does.
->>>>>>> origin/main
     async fn index(
         &self,
         url: &str,
         key: &str,
         max: u32,
-<<<<<<< HEAD
         check: impl AsyncFn(&[u8]) -> Result<Option<String>, Fail>,
-=======
-        check: impl Fn(&[u8]) -> Result<Option<String>, String>,
->>>>>>> origin/main
     ) -> Result<Result<Source, String>, Fail> {
         let (files, check) = (&self.env.files(), &check);
         let known = there(files, key)
@@ -359,11 +339,7 @@ impl Inner {
                 Got::File(response) => response,
             };
             let bytes = body(url, &response, max).await?;
-<<<<<<< HEAD
             let newest = check(&bytes).await?;
-=======
-            let newest = check(&bytes).map_err(|why| Fail::Upstream(format!("{url}: {why}")))?;
->>>>>>> origin/main
             let notes = Object::new();
             if let Some(newest) = newest {
                 Reflect::set(&notes, &NEWEST.into(), &newest.into())?;

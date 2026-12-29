@@ -6,18 +6,11 @@ use std::rc::Rc;
 
 use js_sys::Date;
 use muztazh_tokens::words;
-<<<<<<< HEAD
 use web_sys::{Response, console};
 
 use crate::cloudflare::{Env, now, within};
 use crate::fail::{Fail, said};
 use crate::maven;
-=======
-use web_sys::console;
-
-use crate::cloudflare::{Env, now, within};
-use crate::fail::{Fail, said};
->>>>>>> origin/main
 
 /// Where R2 has the list. No path that a client asks for is under this name.
 const LIST: &str = "let-through";
@@ -28,11 +21,7 @@ const WAIT: u32 = 3_000;
 /// Seconds a version is held.
 const HOLD: f64 = 3.0 * 24.0 * 3600.0;
 
-<<<<<<< HEAD
 /// Lines `FORMAT NAME VERSION`, as `cargo serde 1.0.230` and `maven org.slf4j:slf4j-api 2.1.0`. A name may end with `*`, and a version may be `*`.
-=======
-/// Lines `FORMAT NAME VERSION`, as `cargo serde 1.0.230`. A name may end with `*`, and a version may be `*`.
->>>>>>> origin/main
 #[derive(Default)]
 struct Through(Vec<[String; 3]>);
 
@@ -44,13 +33,9 @@ impl Through {
             match words(line)[..] {
                 [] => {}
                 // `*` alone would be every package there is.
-<<<<<<< HEAD
                 [format, name, version]
                     if matches!(format, "cargo" | "maven") && name != "*" && (version == "*" || !version.contains('*')) =>
                 {
-=======
-                [format, name, version] if format == "cargo" && name != "*" && (version == "*" || !version.contains('*')) => {
->>>>>>> origin/main
                     all.push([format, name, version].map(str::to_owned));
                 }
                 _ => bad.push(at + 1),
@@ -99,7 +84,6 @@ impl Hold {
         published.is_some_and(|published| self.is_new(published)) && !self.through.has(format, name, version)
     }
 
-<<<<<<< HEAD
     /// Refuses a version of Maven's that was published then.
     pub(crate) fn check(&self, asked: &maven::Asked, published: Option<&str>) -> Result<(), Fail> {
         match (asked.package(), published) {
@@ -108,8 +92,6 @@ impl Hold {
         }
     }
 
-=======
->>>>>>> origin/main
     pub(crate) fn refusal(&self, name: &str, version: &str, published: &str) -> Fail {
         let until = time(Date::parse(published) + self.milliseconds);
         Fail::Held(format!(
@@ -124,7 +106,9 @@ pub(crate) fn is_time(text: &str) -> bool {
         && text.bytes().zip(*b"0000-00-00T00:00:00").all(|(b, form)| if form == b'0' { b.is_ascii_digit() } else { b == form });
     let part = |from: usize| text.get(from..from + 2).and_then(|part| part.parse::<u8>().ok()).unwrap_or(u8::MAX);
     let more = text.get(19..).and_then(|end| end.strip_suffix('Z'));
-    let fraction = |more: &str| more.is_empty() || more.strip_prefix('.').is_some_and(|more| !more.is_empty() && more.bytes().all(|b| b.is_ascii_digit()));
+    let fraction = |more: &str| {
+        more.is_empty() || more.strip_prefix('.').is_some_and(|more| !more.is_empty() && more.bytes().all(|b| b.is_ascii_digit()))
+    };
     form && more.is_some_and(fraction)
         && (1..=12).contains(&part(5))
         && (1..=31).contains(&part(8))
@@ -138,15 +122,12 @@ fn is_after(published: &str, after: &str) -> bool {
     is_time(published) && published.get(..19) > after.get(..19)
 }
 
-<<<<<<< HEAD
 /// When a file was published, by its registry's `Last-Modified`.
 pub(crate) fn published(response: &Response) -> Result<Option<String>, Fail> {
     let at = response.headers().get("last-modified")?.map(|at| Date::parse(&at));
     Ok(at.filter(|at| at.is_finite()).map(time))
 }
 
-=======
->>>>>>> origin/main
 fn time(milliseconds: f64) -> String {
     let date = Date::new(&milliseconds.into());
     if date.get_time().is_nan() {
@@ -174,11 +155,7 @@ async fn through(env: &Env) -> Rc<Through> {
         Ok(Some(Ok(text))) => {
             let (through, bad) = Through::read(&text);
             if !bad.is_empty() {
-<<<<<<< HEAD
                 console::error_1(&format!("{LIST}: not `FORMAT NAME VERSION`: lines {bad:?}").into());
-=======
-                console::error_1(&format!("{LIST}: not `cargo NAME VERSION`: lines {bad:?}").into());
->>>>>>> origin/main
             }
             let through = Rc::new(through);
             THROUGH.set(Some((Rc::clone(&through), at)));
@@ -199,17 +176,11 @@ mod tests {
 
     #[test]
     fn a_list_lets_through_what_it_names_and_nothing_else() {
-<<<<<<< HEAD
         let (list, bad) = Through::read(
             "# ours\ncargo our-* *\n\ncargo serde 1.0.2 # urgent\ncargo x\ncargo * *\nnpm a 1\ncargo x 1.0.*\nmaven org.ours:* *\n",
         );
         assert_eq!(bad, [5, 6, 7, 8]);
         assert!(list.has("maven", "org.ours:x", "1") && !list.has("maven", "org.ours.not:x", "1"));
-=======
-        let (list, bad) =
-            Through::read("# ours\ncargo our-* *\n\ncargo serde 1.0.2 # urgent\ncargo x\ncargo * *\nnpm a 1\ncargo x 1.0.*\n");
-        assert_eq!(bad, [5, 6, 7, 8]);
->>>>>>> origin/main
         for (name, version) in [("our-crate", "9.0.0"), ("our-", "1.0.0"), ("serde", "1.0.2")] {
             assert!(list.has("cargo", name, version), "{name}");
         }
