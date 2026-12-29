@@ -1,7 +1,8 @@
 # Design
 
-Status: **approved on 2026-12-29.** The crates format exists as a local prototype. Nothing is deployed, and of what
-follows, the object store, the edge token check, the client setup command and the hold on new versions are not built.
+Status: **approved on 2026-12-29.** The crates and Maven formats exist as a prototype. Nothing is deployed, and of
+what follows, the object store, the edge token check, `muztazh setup` for all but Gradle and the hold on new versions
+are not built.
 
 ## The design
 
@@ -55,7 +56,7 @@ mek's jobs, grotz's builds in iad ─────┘         │
 | Format | What the file is checked against |
 | --- | --- |
 | Crates | `cksum` in the index |
-| Maven | the `.sha512`, `.sha256` or `.sha1` beside the file. Maven Central has no `.sha256` for older files (junit 4.13.2: 404), so SHA-1 is all there is for those |
+| Maven | for a plugin's files, the SHA-256 in the address that the plugin portal sends on to. For the rest, the SHA-1 in the header of Maven Central's answer, or else the first of `.sha1`, `.sha256` and `.sha512` beside the file. SHA-1 is the one that every file has (junit 4.13.2 has no `.sha256`). It finds a damaged file; against a forged one, a build needs hashes of its own, as in Gradle's `verification-metadata.xml` |
 | npm | `dist.integrity` in the package's document |
 | Python | the hash in the simple API |
 | Go | the sum database. `go` checks it too, and its requests to the database go through here |
@@ -65,7 +66,8 @@ mek's jobs, grotz's builds in iad ─────┘         │
 
 Files that are here keep being served. An index past its 5 minutes is served as it was, for at most 7 days, marked
 `x-cache: stale`. A file or index that isn't here is a 502, never a 404: a client must not conclude that a
-package is gone.
+package is gone. The one exception is a 404 that a Maven repository gave less than a day ago: builds ask one repository
+after another, so without it one that is down would stop them all.
 
 ### Who may ask
 
@@ -83,9 +85,10 @@ package is gone.
 ### When muztazh is down
 
 Bazel can try the public address after a rewritten one. cargo, Gradle, npm and uv ask only the address in their
-configuration. So `muztazh setup` will ask `/healthz` first, and write a client's configuration only if it gets an
-answer; otherwise the client keeps the public registries. A build that has started when muztazh goes down still fails.
-Lockfiles hold checksums, so it doesn't matter to a locked build which of the two a file came from.
+configuration. So `muztazh setup` will ask `/healthz` first, and turn a client's configuration on only if it gets an
+answer (not built: `setup gradle` asks nothing, and `MUZTAZH_URL` turns it on); otherwise the client keeps the public
+registries. A build that has started when muztazh goes down still fails. Lockfiles hold checksums, so it doesn't
+matter to a locked build which of the two a file came from.
 
 ### New versions are held for 3 days
 
@@ -117,12 +120,12 @@ A private package name must never be looked up on a public registry, where a str
 | --- | --- |
 | cargo | `~/.cargo/config.toml`: `source.crates-io.replace-with`. Lockfiles don't change (tested) |
 | Bazel | `--downloader_config=FILE` with a `rewrite` line or two for each host (README; tested by hand); the token from `~/.netrc` or `--credential_helper` (not tested) |
-| Gradle | an init script in `~/.gradle/init.d` that replaces the repositories' addresses |
+| Gradle | `muztazh setup gradle` writes an init script into `~/.gradle/init.d` that replaces the repositories' addresses (tested) |
 | uv | `UV_DEFAULT_INDEX`, and `~/.netrc`. Its lockfile records the index's address: to be tested before promising no change |
 | npm | `registry=` in `~/.npmrc` |
 | Go | `GOPROXY`, and `~/.netrc` |
 
-Only cargo's and Bazel's rows have been tried.
+Only cargo's, Bazel's and Gradle's rows have been tried.
 
 `config.json` tells cargo one address for the files. Through `mek job` the address is another than through CloudFront,
 so the server will take a list of its own addresses and answer with the one that was asked. Not built.
@@ -160,7 +163,7 @@ in it would be shared.
 ## Order
 
 1. Crates (prototype done), and Bazel's use of them.
-2. Maven: Central, Google, the Gradle plugin portal; sending while fetching.
+2. Maven: Central, Google, the Gradle plugin portal (prototype done); then sending while fetching.
 3. What the first deploy needs: R2, a size limit on the machine's disk, the edge token check, the hold on new
    versions, `muztazh setup`, metrics and the cost alarm.
 4. Plain downloads from a list of hosts, for Bazel's archives and toolchains.

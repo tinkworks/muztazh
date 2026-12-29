@@ -27,7 +27,8 @@ pub(crate) enum Mood {
 }
 
 struct State {
-    files: HashMap<String, Vec<u8>>,
+    /// The content, and header lines of the file's own.
+    files: HashMap<String, (Vec<u8>, String)>,
     asked: Vec<String>,
     mood: Mood,
     held: bool,
@@ -57,7 +58,12 @@ impl Registry {
     }
 
     pub(crate) fn put(&self, path: &str, bytes: impl Into<Vec<u8>>) {
-        self.state.0.lock().unwrap().files.insert(path.to_owned(), bytes.into());
+        self.put_with(path, bytes, "");
+    }
+
+    /// `headers` are whole lines, each with its line end. With a `location` the answer is a redirect.
+    pub(crate) fn put_with(&self, path: &str, bytes: impl Into<Vec<u8>>, headers: &str) {
+        self.state.0.lock().unwrap().files.insert(path.to_owned(), (bytes.into(), headers.to_owned()));
     }
 
     pub(crate) fn mood(&self, mood: Mood) {
@@ -92,13 +98,16 @@ impl Registry {
         let _ = match found {
             _ if mood == Mood::Down => write!(stream, "HTTP/1.1 503 Down\r\n{close}content-length: 0\r\n\r\n"),
             None => write!(stream, "HTTP/1.1 404 No\r\n{close}content-length: 0\r\n\r\n"),
-            Some(bytes) => {
+            Some((_, own)) if own.starts_with("location:") => {
+                write!(stream, "HTTP/1.1 303 There\r\n{close}{own}content-length: 0\r\n\r\n")
+            }
+            Some((bytes, own)) => {
                 let etag = format!("\"{}-{:?}\"", bytes.len(), bytes.iter().map(|b| u32::from(*b)).sum::<u32>());
                 if headers.get("if-none-match") == Some(&etag) {
                     write!(stream, "HTTP/1.1 304 Same\r\n{close}etag: {etag}\r\n\r\n")
                 } else {
                     let sent = if mood == Mood::CutsOff { bytes.len() / 2 } else { bytes.len() };
-                    write!(stream, "HTTP/1.1 200 OK\r\n{close}etag: {etag}\r\ncontent-length: {}\r\n\r\n", bytes.len())
+                    write!(stream, "HTTP/1.1 200 OK\r\n{close}{own}etag: {etag}\r\ncontent-length: {}\r\n\r\n", bytes.len())
                         .and_then(|()| stream.write_all(&bytes[..sent]))
                 }
             }

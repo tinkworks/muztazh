@@ -5,8 +5,9 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
-use sha2::{Digest as _, Sha256};
+use sha2::{Digest, Sha256};
 use tokio::fs::File;
 use tokio::io::AsyncWriteExt as _;
 
@@ -56,6 +57,12 @@ impl Incoming {
         self.file.flush().await?;
         tokio::fs::read(&self.path).await
     }
+
+    /// Another hash of all that was written, for a registry that publishes no SHA-256.
+    pub(crate) async fn digest<D: Digest + Send + 'static>(&mut self) -> io::Result<String> {
+        self.file.flush().await?;
+        digest::<D>(File::open(&self.path).await?).await
+    }
 }
 
 /// Whether `text` is a SHA-256 as this program writes it. A blob's name always is: it becomes a path.
@@ -69,6 +76,18 @@ pub(crate) fn hex(bytes: &[u8]) -> String {
         let _ = write!(text, "{b:02x}");
         text
     })
+}
+
+pub(crate) async fn digest<D: Digest + Send + 'static>(mut file: File) -> io::Result<String> {
+    use tokio::io::AsyncReadExt as _;
+    let (mut hash, mut piece) = (D::new(), vec![0; 256 << 10]);
+    loop {
+        let read = file.read(&mut piece).await?;
+        if read == 0 {
+            return Ok(hex(&hash.finalize()));
+        }
+        hash.update(&piece[..read]);
+    }
 }
 
 impl Store {
@@ -87,12 +106,15 @@ impl Store {
     }
 
     fn blob_path(&self, sha256: &str) -> PathBuf {
-        debug_assert!(is_sha256(sha256));
         self.dir.join("blobs").join(sha256.get(..2).unwrap_or("xx")).join(sha256)
     }
 
     /// The blob and its length, if it is here.
     pub(crate) async fn blob(&self, sha256: &str) -> io::Result<Option<(File, u64)>> {
+        // From a broken record, perhaps.
+        if !is_sha256(sha256) {
+            return Ok(None);
+        }
         match File::open(self.blob_path(sha256)).await {
             Ok(file) => {
                 let length = file.metadata().await?.len();
@@ -100,6 +122,22 @@ impl Store {
             }
             Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
             Err(error) => Err(error),
+        }
+    }
+
+    /// A small blob's content. One that the disk damaged is taken away: it isn't here, and is fetched again.
+    pub(crate) async fn read(&self, sha256: &str) -> io::Result<Option<Vec<u8>>> {
+        use tokio::io::AsyncReadExt as _;
+        let Some((mut file, _)) = self.blob(sha256).await? else { return Ok(None) };
+        let mut content = Vec::new();
+        file.read_to_end(&mut content).await?;
+        if hex(&Sha256::digest(&content)) == sha256 {
+            return Ok(Some(content));
+        }
+        eprintln!("muztazh: {sha256} is damaged");
+        match tokio::fs::remove_file(self.blob_path(sha256)).await {
+            Err(error) if error.kind() != io::ErrorKind::NotFound => Err(error),
+            _ => Ok(None),
         }
     }
 
@@ -137,22 +175,15 @@ impl Store {
     }
 
     /// The record, if there is one that can be read: a broken one is fetched again.
-    pub(crate) async fn record(&self, key: &str) -> io::Result<Option<Record>> {
+    pub(crate) async fn record<R: DeserializeOwned>(&self, key: &str) -> io::Result<Option<R>> {
         match tokio::fs::read(self.record_path(key)).await {
-            Ok(text) => Ok(serde_json::from_slice::<Record>(&text).ok().filter(|r| is_sha256(&r.sha256))),
+            Ok(text) => Ok(serde_json::from_slice(&text).ok()),
             Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
             Err(error) => Err(error),
         }
     }
 
-    pub(crate) async fn forget(&self, key: &str) -> io::Result<()> {
-        match tokio::fs::remove_file(self.record_path(key)).await {
-            Err(error) if error.kind() != io::ErrorKind::NotFound => Err(error),
-            _ => Ok(()),
-        }
-    }
-
-    pub(crate) async fn set_record(&self, key: &str, record: &Record) -> io::Result<()> {
+    pub(crate) async fn set_record<R: Serialize>(&self, key: &str, record: &R) -> io::Result<()> {
         let path = self.record_path(key);
         if let Some(parent) = path.parent() {
             tokio::fs::create_dir_all(parent).await?;

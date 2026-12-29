@@ -20,6 +20,7 @@ use crate::answer::{self, Body};
 use crate::auth::Tokens;
 use crate::cargo::{self, Cargo};
 use crate::fail::Fail;
+use crate::maven::{self, Maven};
 use crate::store::Store;
 use crate::upstream::Upstream;
 
@@ -32,12 +33,14 @@ pub(crate) struct Config {
     pub(crate) url: Option<String>,
     pub(crate) tokens: Option<PathBuf>,
     pub(crate) cargo: cargo::Config,
+    pub(crate) maven: maven::Config,
 }
 
 struct Server {
     url: String,
     tokens: Option<Tokens>,
     cargo: Cargo,
+    maven: Maven,
 }
 
 pub(crate) async fn run(config: Config) -> Result<(), String> {
@@ -49,7 +52,9 @@ pub(crate) async fn run(config: Config) -> Result<(), String> {
         return Err(format!("{} is no address a client can use: --url must say which one is", config.listen));
     }
     let store = Store::open(&config.dir).map_err(|error| format!("{}: {error}", config.dir.display()))?;
-    let cargo = Cargo::new(config.cargo, Arc::new(store), Arc::new(Upstream::new()?))?;
+    let (store, upstream) = (Arc::new(store), Arc::new(Upstream::new()?));
+    let cargo = Cargo::new(config.cargo, Arc::clone(&store), Arc::clone(&upstream))?;
+    let maven = Maven::new(config.maven, store, upstream)?;
     // Before the line that says it listens: who reads that line may send the signal at once.
     let stop = |kind| signal(kind).map_err(|error| format!("signals: {error}"));
     let (mut terminate, mut interrupt) = (stop(SignalKind::terminate())?, stop(SignalKind::interrupt())?);
@@ -58,7 +63,7 @@ pub(crate) async fn run(config: Config) -> Result<(), String> {
     let url = config.url.map_or_else(|| format!("http://{address}"), |url| url.trim_end_matches('/').to_owned());
     println!("listening on http://{address}");
 
-    let server = Arc::new(Server { url, tokens, cargo });
+    let server = Arc::new(Server { url, tokens, cargo, maven });
     let mut http = auto::Builder::new(TokioExecutor::new());
     http.http1().timer(TokioTimer::new()).header_read_timeout(Duration::from_secs(30));
     http.http2().timer(TokioTimer::new());
@@ -128,6 +133,10 @@ impl Server {
     }
 
     async fn file(&self, request: &Request<Incoming>, path: &str) -> Result<Response<Body>, Fail> {
+        if let Some(path) = path.strip_prefix("/maven/") {
+            let found = self.maven.get(path).await?;
+            return answer::file(request.method(), request.headers(), found, self.tokens.is_none()).await;
+        }
         let path = path.strip_prefix("/cargo/").ok_or(Fail::Missing)?;
         if path == "index/config.json" {
             let config = Cargo::config(&self.url, self.tokens.is_some());

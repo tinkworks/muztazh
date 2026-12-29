@@ -5,7 +5,10 @@ mod auth;
 mod cargo;
 mod fail;
 mod flight;
+mod maven;
+mod rest;
 mod serve;
+mod setup;
 mod store;
 mod upstream;
 
@@ -26,7 +29,28 @@ struct Cli {
 #[derive(Subcommand)]
 enum Command {
     /// Serve packages until told to stop
-    Serve(Serve),
+    Serve(Box<Serve>),
+    /// Make a client on this machine use muztazh
+    #[command(subcommand)]
+    Setup(Setup),
+}
+
+#[derive(Subcommand)]
+enum Setup {
+    /// Write an init script that sends Gradle to `$MUZTAZH_URL`, with `$MUZTAZH_TOKEN` if it is set
+    Gradle {
+        /// Gradle's directory [default: `$GRADLE_USER_HOME`, or `~/.gradle`]
+        #[arg(long)]
+        home: Option<PathBuf>,
+    },
+}
+
+fn set_up(client: Setup) -> Result<(), String> {
+    let Setup::Gradle { home } = client;
+    let home = home.or_else(setup::gradle_home).ok_or("no home directory: name Gradle's with --home")?;
+    let path = setup::gradle(&home).map_err(|error| format!("{}: {error}", home.display()))?;
+    println!("wrote {}", path.display());
+    Ok(())
 }
 
 #[derive(Args)]
@@ -55,20 +79,39 @@ struct Serve {
     /// The crate files, as `<this>/NAME/NAME-VERSION.crate`
     #[arg(long, default_value = "https://static.crates.io/crates")]
     cargo_files: String,
+    /// Maven Central
+    #[arg(long, default_value = "https://repo.maven.apache.org/maven2")]
+    maven_central: String,
+    /// Google's Maven repository
+    #[arg(long, default_value = "https://dl.google.com/dl/android/maven2")]
+    maven_google: String,
+    /// The Gradle plugin portal
+    #[arg(long, default_value = "https://plugins.gradle.org/m2")]
+    maven_plugins: String,
+    /// Where the Gradle plugin portal keeps the files of plugins
+    #[arg(long, default_value = "https://plugins-artifacts.gradle.org")]
+    maven_plugin_files: String,
 }
 
 fn main() -> ExitCode {
-    let Command::Serve(args) = Cli::parse().command;
+    let args = match Cli::parse().command {
+        Command::Serve(args) => args,
+        Command::Setup(client) => return ended(set_up(client)),
+    };
+    let (ttl, stale) = (Duration::from_secs(args.index_ttl), Duration::from_secs(args.stale_limit));
     let config = serve::Config {
         listen: args.listen,
         dir: args.dir,
         url: args.url,
         tokens: args.tokens,
-        cargo: cargo::Config {
-            index: args.cargo_index,
-            files: args.cargo_files,
-            ttl: Duration::from_secs(args.index_ttl),
-            stale: Duration::from_secs(args.stale_limit),
+        cargo: cargo::Config { index: args.cargo_index, files: args.cargo_files, ttl, stale },
+        maven: maven::Config {
+            central: args.maven_central,
+            google: args.maven_google,
+            plugins: args.maven_plugins,
+            plugin_files: args.maven_plugin_files,
+            ttl,
+            stale,
         },
     };
     let runtime = match tokio::runtime::Builder::new_multi_thread().enable_all().build() {
@@ -78,7 +121,11 @@ fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    match runtime.block_on(serve::run(config)) {
+    ended(runtime.block_on(serve::run(config)))
+}
+
+fn ended(result: Result<(), String>) -> ExitCode {
+    match result {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
             eprintln!("muztazh: {error}");
