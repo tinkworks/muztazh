@@ -16,6 +16,7 @@ mod maven;
 mod one;
 mod packages;
 mod upstream;
+mod versions;
 
 use std::cell::RefCell;
 use std::rc::Rc;

@@ -15,6 +15,7 @@ use crate::hold::Hold;
 use crate::maven::{self, Kind, Repo, Sum};
 use crate::one::{MAX_INDEX, NEWEST, file_key, index_key};
 use crate::upstream::{length, read};
+use crate::versions::{noted, versions, without};
 
 /// What came of looking for something.
 enum Found<T> {
@@ -115,7 +116,7 @@ async fn held_in(env: &Env, list: &maven::Asked, found: &Kept) -> Result<Vec<Str
     let (Some(new), Some((name, _)), Some(hold)) = (found.note(NEWEST), list.package(), Hold::now(env).await?) else {
         return Ok(Vec::new());
     };
-    let too_new = new.split(' ').filter_map(|one| one.split_once('=')).filter(|(version, at)| hold.has("maven", &name, version, Some(at)));
+    let too_new = noted(&new).filter(|(version, at)| hold.has("maven", &name, version, Some(at)));
     Ok(too_new.map(|(version, _)| version.to_owned()).collect())
 }
 
@@ -123,7 +124,7 @@ async fn held_in(env: &Env, list: &maven::Asked, found: &Kept) -> Result<Vec<Str
 async fn less(found: &Kept, held: &[String]) -> Result<String, Fail> {
     let text = content(found).await?;
     let text = maven::check(&text).map_err(|why| Fail::Internal(format!("in R2: {why}")))?;
-    Ok(maven::without(text, |version| held.iter().any(|held| held == version)))
+    Ok(without(text, |version| held.iter().any(|held| held == version)))
 }
 
 async fn maven_list(env: &Env, head: bool, list: &maven::Asked, kind: &str, found: Current) -> Result<Response, Fail> {
@@ -347,4 +348,34 @@ pub(crate) async fn line_of(env: &Env, name: &str, version: &str, query: &str) -
         None if said.source == "stale" => Err(Fail::Upstream(format!("{name} {version} isn't in the index kept here"))),
         None => Err(Fail::Missing),
     }
+}
+
+/// When a file's version was published, by what was noted with the list it is in. `None` if it isn't new, or there is no
+/// list. A version that isn't in its list yet is held: nobody knows how new it is.
+pub(crate) async fn listed(env: &Env, file: &maven::Asked) -> Result<Option<String>, Fail> {
+    let (Some(list), Some((name, version))) = (file.list(), file.package()) else { return Ok(None) };
+    let mut old = false;
+    for query in ["", "?now"] {
+        let said = match see_to(env, &Asked::Maven(list.clone()), query).await {
+            Err(Fail::Missing) => return Ok(None),
+            said => said?,
+        };
+        if said.is != Is::Here {
+            return Ok(None);
+        }
+        old = said.source == "stale";
+        let Some(kept) = env.files().get(&list.key()).await? else { continue };
+        let text = content(&kept).await?;
+        let text = maven::check(&text).map_err(|why| Fail::Internal(format!("{} in R2: {why}", list.key())))?;
+        if versions(text).contains(&version) {
+            let note = kept.note(NEWEST).unwrap_or_default();
+            return Ok(noted(&note).find(|(new, _)| *new == version).map(|(_, at)| at.to_owned()));
+        }
+    }
+    if old {
+        return Err(Fail::Upstream(format!("{name} {version} isn't in the list of versions kept here")));
+    }
+    Err(Fail::Held(format!(
+        "{name} {version} isn't in its list of versions yet, so nobody knows how new it is. muztazh holds new versions"
+    )))
 }

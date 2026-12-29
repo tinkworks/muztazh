@@ -59,7 +59,8 @@ maven org.slf4j:slf4j-api 2.1.0
 ```
 
 A name may end with `*`, and a version may be `*`. Anyone can publish a crate whose name starts with `our-`, so name
-each of your own if you can. The list is the object `let-through` in the bucket:
+each of your own if you can. A Gradle plugin is two packages, and needs a line for each: its marker,
+`ID:ID.gradle.plugin`, and what that names. The list is the object `let-through` in the bucket:
 
 ```bash
 wrangler r2 object put muztazh/let-through --remote --file FILE

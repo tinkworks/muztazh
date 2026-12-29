@@ -111,7 +111,13 @@ pub(crate) async fn get<T, F: Future<Output = Result<T, Fail>>>(
     }
 }
 
-async fn once<T, F: Future<Output = Result<T, Fail>>>(url: &str, known: &Known, limit: u32, with: impl Fn(Got) -> F) -> Result<T, Fail> {
+/// As `get`, but only one try.
+pub(crate) async fn once<T, F: Future<Output = Result<T, Fail>>>(
+    url: &str,
+    known: &Known,
+    limit: u32,
+    with: impl Fn(Got) -> F,
+) -> Result<T, Fail> {
     let (headers, how, stop) = (Headers::new()?, RequestInit::new(), AbortController::new()?);
     headers.set("user-agent", AGENT)?;
     // What is hashed, and how long it is said to be, is the file itself.

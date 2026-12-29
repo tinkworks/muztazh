@@ -5,7 +5,7 @@ use std::cell::RefCell;
 use std::rc::Rc;
 
 use js_sys::Date;
-use muztazh_tokens::words;
+use muztazh_tokens::{date, words};
 use web_sys::{Response, console};
 
 use crate::cloudflare::{Env, now, within};
@@ -84,12 +84,22 @@ impl Hold {
         published.is_some_and(|published| self.is_new(published)) && !self.through.has(format, name, version)
     }
 
+    /// Whether the list lets a version of Maven's through.
+    pub(crate) fn lets_through(&self, asked: &maven::Asked) -> bool {
+        asked.package().is_some_and(|(name, version)| self.through.has("maven", &name, version))
+    }
+
     /// Refuses a version of Maven's that was published then.
     pub(crate) fn check(&self, asked: &maven::Asked, published: Option<&str>) -> Result<(), Fail> {
         match (asked.package(), published) {
             (Some((name, version)), Some(at)) if self.has("maven", &name, version, published) => Err(self.refusal(&name, version, at)),
             _ => Ok(()),
         }
+    }
+
+    /// Whether something at this time was within the days that versions are held.
+    pub(crate) fn is_recent(&self, milliseconds: f64) -> bool {
+        now() - milliseconds < self.milliseconds
     }
 
     pub(crate) fn refusal(&self, name: &str, version: &str, published: &str) -> Fail {
@@ -100,21 +110,22 @@ impl Hold {
     }
 }
 
-/// Whether this is a time in UTC, as `2026-12-08T22:29:31Z`: these sort as the times do.
+/// Seconds since 1970, if this is a time in UTC, as `2026-12-08T22:29:31Z`: these sort as the times do.
+#[expect(clippy::cast_precision_loss, reason = "a year has 4 digits")]
+pub(crate) fn seconds(text: &str) -> Option<f64> {
+    let form = text.bytes().zip(*b"0000-00-00T00:00:00").all(|(b, form)| if form == b'0' { b.is_ascii_digit() } else { b == form });
+    let more = text.get(19..)?.strip_suffix('Z')?;
+    let digits = |more: &str| !more.is_empty() && more.bytes().all(|b| b.is_ascii_digit());
+    if !form || !(more.is_empty() || more.strip_prefix('.').is_some_and(digits)) {
+        return None;
+    }
+    let part = |from: usize, max: u64| text[from..from + 2].parse::<u64>().ok().filter(|part| *part < max);
+    let (hours, minutes, seconds) = (part(11, 24)?, part(14, 60)?, part(17, 60)?);
+    Some((((date::read(&text[..10])? * 24 + hours) * 60 + minutes) * 60 + seconds) as f64)
+}
+
 pub(crate) fn is_time(text: &str) -> bool {
-    let form = text.len() >= 20
-        && text.bytes().zip(*b"0000-00-00T00:00:00").all(|(b, form)| if form == b'0' { b.is_ascii_digit() } else { b == form });
-    let part = |from: usize| text.get(from..from + 2).and_then(|part| part.parse::<u8>().ok()).unwrap_or(u8::MAX);
-    let more = text.get(19..).and_then(|end| end.strip_suffix('Z'));
-    let fraction = |more: &str| {
-        more.is_empty() || more.strip_prefix('.').is_some_and(|more| !more.is_empty() && more.bytes().all(|b| b.is_ascii_digit()))
-    };
-    form && more.is_some_and(fraction)
-        && (1..=12).contains(&part(5))
-        && (1..=31).contains(&part(8))
-        && part(11) < 24
-        && part(14) < 60
-        && part(17) < 60
+    seconds(text).is_some()
 }
 
 /// To the second. What isn't a time is after nothing.
@@ -128,7 +139,7 @@ pub(crate) fn published(response: &Response) -> Result<Option<String>, Fail> {
     Ok(at.filter(|at| at.is_finite()).map(time))
 }
 
-fn time(milliseconds: f64) -> String {
+pub(crate) fn time(milliseconds: f64) -> String {
     let date = Date::new(&milliseconds.into());
     if date.get_time().is_nan() {
         // What JavaScript reads as no time would make it throw here.
@@ -192,6 +203,7 @@ mod tests {
 
     #[test]
     fn times_are_compared_to_the_second() {
+        assert_eq!((seconds("1970-01-01T00:00:00Z"), seconds("2026-12-29T13:02:03.9Z")), (Some(0.0), Some(1_798_549_323.0)));
         let after = "2026-12-26T10:00:00Z";
         for (published, new) in [
             ("2026-12-26T10:00:01Z", true),
@@ -202,6 +214,7 @@ mod tests {
             ("yesterday", false),
             ("unknown-but-as-long-Z", false),
             ("9999-99-99T00:00:00Z", false),
+            ("2027-02-31T00:00:00Z", false),
             ("2027-01-01T24:00:00Z", false),
             ("2027-01-01T00:00:00+Z", false),
             ("2027-01-01T00:00:00.Z", false),

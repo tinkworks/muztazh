@@ -3,6 +3,7 @@
 //! file itself never goes through here to a client.
 
 use std::cell::{Cell, RefCell};
+use std::collections::HashSet;
 use std::rc::Rc;
 
 use futures_util::future::{FutureExt as _, LocalBoxFuture, Shared, join_all};
@@ -16,10 +17,11 @@ use crate::asked::{Asked, Is};
 use crate::cargo::{self, index_path};
 use crate::cloudflare::{Bucket, Env, Kept, State, now, object, within};
 use crate::fail::{Fail, said};
-use crate::file::{Begun, MAX_SUM, Opened, in_header, open, published_at};
-use crate::hold::{Hold, is_time};
+use crate::file::{Begun, MAX_SUM, Opened, in_header, open, uploaded_at};
+use crate::hold::{self, Hold, seconds};
 use crate::maven::{self, Kind};
-use crate::upstream::{self, Got, Known, body, length};
+use crate::upstream::{self, Got, Known, body, length, read};
+use crate::versions::{self, TOGETHER};
 
 /// The largest index file or list of versions taken. crates.io's largest, `swc_core`'s, had 17 MB in December 2026. An
 /// instance has 128 MB, and an index is in it twice for each request that has it marked at the same time.
@@ -39,11 +41,8 @@ const REST: f64 = 30_000.0;
 /// How many seconds old "no such file" and "sent on" may get while upstream is down: the file may have been published
 /// since.
 const DAY: f64 = 24.0 * 3600.0;
-/// How many lines of releases in a list of versions are looked at, from its end, and about how many versions in all. One
-/// that is new and isn't seen stays in the list, and its files are held.
-const MAX_LINES: usize = 40;
+/// About how many versions' dates are asked for, for a list that is seen for the first time.
 const MAX_ASKED: usize = 80;
-const MAX_NOTE: usize = 4_000;
 /// Under this name R2 has beside an index when its newest version was published, and beside a list of Maven's the versions
 /// that were new then.
 pub(crate) const NEWEST: &str = "newest";
@@ -284,37 +283,66 @@ impl Inner {
         }
     }
 
-    /// The versions in a list that are so new that they may be held, each with when it was published: `1.1=2026-12-28T10:00:00Z`.
-    /// Asked for only when the list has changed since: it doesn't have these times itself.
+    /// The versions in a list that are so new that they may be held, each with when it was published. The list doesn't have
+    /// these times. But what wasn't in the copy here, checked a short time ago, is new, whatever the date of its files: they
+    /// may have been uploaded long before. Only without such a copy the dates of the files have to do.
     async fn new_ones(&self, list: &maven::Asked, text: &str) -> Result<Option<String>, Fail> {
         let Some(hold) = Hold::now(&self.env).await? else { return Ok(None) };
-        if maven::updated(text).is_some_and(|at| is_time(&at) && !hold.is_new(&at)) {
+        let (mut all, changed) = (versions::versions(text), versions::updated(text));
+        // The highest first, for the case that there is no room for all.
+        all.reverse();
+        let old = self.copy(&list.key()).await;
+        let old = old.as_ref().map(|(text, note)| (versions::versions(text), versions::noted(note).collect::<Vec<_>>()));
+        let known = old.iter().flat_map(|(_, noted)| noted).filter(|(version, at)| hold.is_new(at) && all.contains(version));
+        let known: Vec<(&str, &str)> = known.copied().collect();
+        let checked = self.note().await?.filter(|note| note.is == Is::Here).map(|note| note.checked);
+        if let Some((old, _)) = old.as_ref().filter(|_| checked.is_some_and(|at| hold.is_recent(at))) {
+            let at = changed.filter(|at| hold.is_new(at)).unwrap_or_else(|| hold::time(now()));
+            let old: HashSet<_> = old.iter().collect();
+            let new = all.iter().filter(|version| !old.contains(version)).map(|version| (*version, at.as_str()));
+            return Ok(Some(versions::note(new.chain(known))));
+        }
+        if changed.as_ref().is_some_and(|at| !hold.is_new(at)) {
             return Ok(Some(String::new()));
         }
-        let versions = maven::versions(text);
-        // One that is new may follow another that is.
-        let (mut look, mut new, mut asked) = (maven::ends(&versions), Vec::new(), 0);
-        look.reverse();
-        look.truncate(MAX_LINES);
-        while !look.is_empty() && asked < MAX_ASKED {
-            asked += look.len();
-            let dates = join_all(look.iter().map(async |at| match list.pom(versions[*at]) {
-                Some(pom) => published_at(&self.env, &pom).await,
+        all.reverse();
+        let uploads = self.uploads(list, &all, &hold).await?;
+        // Only there a file waits.
+        let changed = changed.as_deref().filter(|_| list.repo == maven::Repo::Central);
+        let mut new = versions::published(&uploads, changed);
+        new.retain(|(_, at)| hold.is_new(at));
+        new.sort_by_key(|(version, _)| std::cmp::Reverse(*version));
+        Ok(Some(versions::note(new.iter().map(|(version, at)| (all[*version], at.as_str())))))
+    }
+
+    /// When the last versions of each line of releases were uploaded: of the last one, and of the one before while they are
+    /// new or as new as the newest.
+    async fn uploads(&self, list: &maven::Asked, all: &[&str], hold: &Hold) -> Result<Vec<(usize, String)>, Fail> {
+        let (mut look, mut uploads) = (versions::ends(all), Vec::new());
+        while !look.is_empty() && uploads.len() < MAX_ASKED {
+            let dates = join_all(look.iter().map(async |at| match list.pom(all[*at]) {
+                Some(pom) => uploaded_at(&self.env, &pom).await,
                 None => Ok(None),
             }));
-            let mut next = Vec::new();
+            let mut found = Vec::new();
             for (at, date) in look.iter().zip(dates.await) {
-                if let Some(date) = date?.filter(|date| hold.is_new(date)) {
-                    new.push(format!("{}={date}", versions[*at]));
-                    next.extend(at.checked_sub(1));
-                }
+                found.extend(date?.map(|date| (*at, date)));
             }
-            look = next;
+            uploads.extend(found.iter().cloned());
+            let newest = uploads.iter().filter_map(|(_, at)| seconds(at)).fold(f64::NEG_INFINITY, f64::max);
+            let near = |at: &str| hold.is_new(at) || seconds(at).is_some_and(|at| newest - at < TOGETHER);
+            look = found.iter().filter(|(_, at)| near(at)).filter_map(|(at, _)| at.checked_sub(1)).collect();
+            look.retain(|at| uploads.iter().all(|(seen, _)| seen != at));
         }
-        // R2 has a few KB for notes.
-        let mut left = MAX_NOTE;
-        new.retain(|one| left.checked_sub(one.len() + 1).inspect(|less| left = *less).is_some());
-        Ok(Some(new.join(" ")))
+        Ok(uploads)
+    }
+
+    /// The copy here of a list of versions, and what was noted with it.
+    async fn copy(&self, key: &str) -> Option<(String, String)> {
+        let kept = within(WAIT_R2, self.env.files().get(key)).await.ok()??.ok()??;
+        let (content, note) = (kept.body()?, kept.note(NEWEST)?);
+        let text = within(WAIT_R2, read(&content, kept.size(), MAX_INDEX)).await.ok()??.ok()??;
+        Some((String::from_utf8(text).ok()?, note))
     }
 
     /// Fetches what changes, if it isn't the copy here. `check` returns what is noted as `NEWEST` beside it; without that

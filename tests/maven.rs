@@ -28,6 +28,12 @@ fn sha1(bytes: &str) -> String {
     format!("{:x}", Sha1::digest(bytes))
 }
 
+/// A day counted from today, as `2026-12-29`.
+fn day_text(day: i64) -> String {
+    let today = date::of(std::time::SystemTime::UNIX_EPOCH.elapsed().unwrap().as_secs());
+    date::write(today.checked_add_signed(day).unwrap())
+}
+
 /// A day counted from today, as `Last-Modified` has it.
 fn day_of(day: i64) -> String {
     let today = date::of(std::time::SystemTime::UNIX_EPOCH.elapsed().unwrap().as_secs());
@@ -248,6 +254,7 @@ fn a_file_is_checked_against_whichever_checksum_there_is() {
 fn a_list_of_versions_is_checked_when_due_and_its_checksum_fits_it() {
     let world = world("maven-list");
     let worker = world.worker(&[("INDEX_SECONDS", "0")]);
+    worker.r2.put("let-through", "maven org.example:tiny *\n");
     let first = get(&worker, "central", LIST);
     assert_eq!((first.status, first.header("x-cache")), (200, "miss"));
     assert_eq!(first.header("cache-control"), "private, max-age=0, must-revalidate");
@@ -682,20 +689,141 @@ fn new_versions_of_every_line_are_held_and_few_dates_are_asked_for() {
 #[test]
 fn a_list_isnt_kept_while_its_dates_cant_be_had() {
     let world = world("maven-no-dates");
-    let worker = world.worker(&[("INDEX_SECONDS", "0")]);
-    let first = get(&worker, "central", LIST);
-    assert_eq!((first.status, first.header("x-cache")), (200, "miss"));
     let pom = "/org/example/tiny/1.2/tiny-1.2.pom";
-    world.central.put_with(pom, "", "location: http://127.0.0.1:1/\r\n");
-    let newer = dated_list(&["1.0", "1.2"], 0);
-    world.central.put(&format!("/{LIST}"), newer.clone());
-    // Sent on to nowhere that is asked, or not there at all: then nobody can have it, or its file is refused.
-    assert_eq!(get(&worker, "central", LIST).body, newer.as_bytes());
+    let list = dated_list(&["1.0", "1.2"], 0);
+    world.central.put(&format!("/{LIST}"), list.clone());
     world.central.put_with(pom, "x", "content-length: no\r\n");
-    let newest = dated_list(&["1.0", "1.1", "1.2"], 0);
-    world.central.put(&format!("/{LIST}"), newest);
-    let stale = get(&worker, "central", LIST);
-    assert_eq!((stale.header("x-cache"), &stale.body[..]), ("stale", newer.as_bytes()));
+    let worker = world.worker(&[]);
+    assert_eq!(get(&worker, "central", LIST).status, 502);
+    // Tried twice with all of the list, and not twice more each time.
+    assert_eq!((world.central.asked(pom), worker.r2.keys("maven/").len()), (2, 0));
+    // Sent on to nowhere that is asked, or not there at all: then nobody can have it, or its file is refused.
+    world.central.put_with(pom, "", "location: http://127.0.0.1:1/\r\n");
+    assert_eq!(get(&worker, "central", LIST).body, list.as_bytes());
+}
+
+fn jar_of(version: &str) -> String {
+    format!("org/example/tiny/{version}/tiny-{version}.jar")
+}
+
+fn versions_in(answer: &Answer) -> Vec<String> {
+    let text = String::from_utf8(answer.body.clone()).unwrap();
+    let after = text.split("<version>").skip(1);
+    after.map(|part| part.split("</version>").next().unwrap().to_owned()).collect()
+}
+
+/// Apache's projects upload a version, vote on it for days, and then let it out: its files look old on its first day.
+#[test]
+fn a_version_that_waited_before_it_was_let_out_is_held_from_then() {
+    let world = world("maven-staged");
+    for (version, day) in [("1.0", -90), ("1.1", -20)] {
+        world.publish(version, day);
+    }
+    world.central.put(&format!("/{LIST}"), dated_list(&["1.0", "1.1"], -20));
+    let seen = world.worker(&[("INDEX_SECONDS", "0")]);
+    assert_eq!(versions_in(&get(&seen, "central", LIST)), ["1.0", "1.1"]);
+    world.publish("1.2", -6);
+    let list = dated_list(&["1.0", "1.1", "1.2"], -1);
+    // Its files may be there before the list names it.
+    assert_eq!(get(&seen, "central", &jar_of("1.2")).status, 403);
+    world.central.put(&format!("/{LIST}"), list);
+    // Whether the list was here before, or is seen for the first time, or not asked for at all.
+    let (first, never) = (world.worker(&[]), world.worker(&[]));
+    for worker in [&seen, &first] {
+        assert_eq!(versions_in(&get(worker, "central", LIST)), ["1.0", "1.1"]);
+    }
+    let until = day_text(2);
+    for worker in [&seen, &first, &never] {
+        let refused = get(worker, "central", &jar_of("1.2"));
+        let text = String::from_utf8(refused.body).unwrap();
+        assert!(refused.status == 403 && text.contains(&format!("lets this one through at {until}T00:00:00Z")), "{text}");
+        assert_eq!(get(worker, "central", &jar_of("1.1")).status, 200);
+    }
+    // What is older than any vote takes isn't looked up.
+    let alone = world.worker(&[]);
+    let asked = world.central.asked(&format!("/{LIST}"));
+    assert_eq!(get(&alone, "central", &jar_of("1.0")).status, 200);
+    assert_eq!(world.central.asked(&format!("/{LIST}")), asked);
+    let through = world.worker(&[]);
+    through.r2.put("let-through", "maven org.example:tiny 1.2\n");
+    assert_eq!(get(&through, "central", &jar_of("1.2")).status, 200);
+}
+
+/// Without its list a version can't be told from one of today.
+#[test]
+fn a_file_isnt_let_through_while_its_list_is_old() {
+    let world = world("maven-old-list");
+    world.publish("1.1", -6);
+    let worker = world.worker(&[("INDEX_SECONDS", "0")]);
+    assert_eq!(versions_in(&get(&worker, "central", LIST)), ["1.0"]);
+    world.central.put(&format!("/{LIST}"), "<html>Back soon</html>");
+    assert_eq!(get(&worker, "central", &jar_of("1.1")).status, 502);
+    world.central.put(&format!("/{LIST}"), dated_list(&["1.0", "1.1"], -6));
+    // New to the copy here, but its list hasn't changed for longer than versions are held.
+    let fresh = world.worker(&[]);
+    assert_eq!(get(&fresh, "central", &jar_of("1.1")).status, 200);
+}
+
+/// The plugin portal's lists are in the order of letters, where a release comes before its candidates.
+#[test]
+fn gradle_takes_an_older_version_in_whatever_order_the_list_is() {
+    let world = world("maven-letters");
+    for (version, day) in [("1.0.0", -90), ("2.0.0", -1), ("2.0.0-RC1", -40)] {
+        world.publish(version, day);
+    }
+    let list = dated_list(&["1.0.0", "2.0.0", "2.0.0-RC1"], -1).replace("<release>2.0.0-RC1", "<release>2.0.0");
+    world.central.put(&format!("/{LIST}"), list);
+    let worker = world.worker(&[]);
+    let (out, _) = world.gradle_with("app", &worker, "latest.release");
+    passed(&out);
+    assert!(world.dir.join("app/app/got/tiny-2.0.0-RC1.jar").exists());
+    let text = String::from_utf8(get(&worker, "central", LIST).body).unwrap();
+    assert!(text.contains("<release>1.0.0</release>"), "{text}");
+}
+
+/// A client asks with the etag it has, and must see that there is one version more.
+#[test]
+fn a_list_with_a_version_let_through_is_another_file() {
+    let world = world("maven-etag");
+    world.publish("1.1", 0);
+    world.central.put(&format!("/{LIST}"), dated_list(&["1.0", "1.1"], 0));
+    let worker = world.worker(&[("INDEX_SECONDS", "0")]);
+    let ask = format!("/maven/central/{LIST}");
+    let held = worker.get(&ask);
+    assert_eq!(versions_in(&held), ["1.0"]);
+    let same = ("if-none-match", held.header("etag"));
+    assert_eq!(worker.ask("GET", &ask, &[same]).status, 304);
+    worker.r2.put("let-through", "maven org.example:tiny 1.1\n");
+    let through = worker.ask("GET", &ask, &[same]);
+    assert_eq!((through.status, versions_in(&through).len()), (200, 2));
+}
+
+/// As from a time when nothing was held: upstream's "not modified" would leave it like that.
+#[test]
+fn a_list_without_its_note_is_fetched_again() {
+    let world = world("maven-no-note");
+    world.publish("1.1", 0);
+    world.central.put(&format!("/{LIST}"), dated_list(&["1.0", "1.1"], 0));
+    let worker = world.worker(&[("INDEX_SECONDS", "0")]);
+    assert_eq!(get(&worker, "central", LIST).header("x-cache"), "miss");
+    assert_eq!(get(&worker, "central", LIST).header("x-cache"), "checked");
+    worker.r2.forget(&format!("maven/central/{LIST}"), "newest");
+    let again = get(&worker, "central", LIST);
+    assert_eq!((again.header("x-cache"), versions_in(&again)), ("miss", vec!["1.0".to_owned()]));
+}
+
+#[test]
+fn dates_are_asked_for_only_so_often() {
+    let world = world("maven-many");
+    let many: Vec<_> = (0..200).map(|patch| format!("1.0.{patch}")).collect();
+    for version in &many {
+        world.publish(version, 0);
+    }
+    let many: Vec<_> = many.iter().map(String::as_str).collect();
+    world.central.put(&format!("/{LIST}"), dated_list(&many, 0));
+    let worker = world.worker(&[]);
+    assert_eq!(versions_in(&get(&worker, "central", LIST)).len(), 120);
+    assert_eq!(world.central.asked_at_all(), 81);
 }
 
 /// The portal sends on for a plugin's own files, and where it does they have their date.
@@ -708,6 +836,13 @@ fn a_plugin_of_today_is_held() {
     world.plugin_files.put_with(&path, jar, &format!("last-modified: {date}\r\n"));
     let worker = world.worker(&[]);
     assert_eq!(get(&worker, "gradle-plugins", &format!("{PLUGIN}/hello-1.0.jar")).status, 403);
+    // And the version isn't in the list of the plugin's own files, which the portal has too.
+    let (dir, _) = PLUGIN.rsplit_once('/').unwrap();
+    let pom = format!("/org.example.hello/hello/2.0/{:x}/hello-2.0.pom", Sha256::digest("a pom"));
+    world.plugins.put_with(&format!("/{dir}/2.0/hello-2.0.pom"), "", &format!("location: {}{pom}\r\n", world.plugin_files.url));
+    world.plugin_files.put_with(&pom, "a pom", &format!("last-modified: {date}\r\n"));
+    world.plugins.put(&format!("/{dir}/maven-metadata.xml"), dated_list(&["0.9", "2.0"], 0));
+    assert_eq!(versions_in(&get(&worker, "gradle-plugins", &format!("{dir}/maven-metadata.xml"))), ["0.9"]);
     // So is one that the portal sends on to Central for.
     world.publish("1.1", 0);
     let path = "org/example/tiny/1.1/tiny-1.1.jar";

@@ -13,12 +13,13 @@ use web_sys::{ReadableStream, ReadableStreamDefaultReader, Response, WritableStr
 
 use crate::asked::Asked;
 use crate::cargo;
-use crate::cloudflare::{DigestStream, Env, FixedLengthStream, within};
+use crate::cloudflare::{DigestStream, Env, FixedLengthStream, now, within};
 use crate::fail::{Fail, said};
-use crate::hold::{self, Hold};
+use crate::hold::{self, Hold, seconds};
 use crate::maven::{self, Repo, Sum, plugin_file};
-use crate::packages::line_of;
+use crate::packages::{line_of, listed};
 use crate::upstream::{self, Got, Known, body, length};
+use crate::versions::STAGED;
 
 /// The largest file taken.
 const MAX_FILE: f64 = 2.0 * 1024.0 * 1024.0 * 1024.0;
@@ -84,10 +85,18 @@ async fn not_held(env: &Env, name: &str, version: &str, sha256: &str) -> Result<
     }
 }
 
-/// Refuses a file of Maven's that is too new, by the time its registry gives for it.
-async fn old_enough(hold: Option<&Hold>, asked: &maven::Asked, response: &Response) -> Result<(), Fail> {
-    let Some(hold) = hold else { return Ok(()) };
-    let done = hold.check(asked, hold::published(response)?.as_deref());
+/// Refuses a file of Maven's that is too new. On Central it may have been uploaded long before it was let out, so there its
+/// version's list is asked too.
+async fn old_enough(env: &Env, hold: Option<&Hold>, asked: &maven::Asked, response: &Response) -> Result<(), Fail> {
+    let (Some(hold), Some(uploaded)) = (hold, hold::published(response)?) else { return Ok(()) };
+    let mut done = hold.check(asked, Some(&uploaded));
+    let may_be_staged = seconds(&uploaded).is_some_and(|at| now() / 1000.0 - at < STAGED);
+    if done.is_ok() && asked.repo == Repo::Central && may_be_staged && !hold.lets_through(asked) {
+        done = match listed(env, asked).await {
+            Ok(published) => hold.check(asked, published.as_deref()),
+            Err(fail) => Err(fail),
+        };
+    }
     if done.is_err() {
         drop_rest(response).await;
     }
@@ -102,11 +111,12 @@ async fn drop_rest(response: &Response) {
     }
 }
 
-/// When a file was published, or `None` if there is none, or its registry doesn't say.
-pub(crate) async fn published_at(env: &Env, asked: &maven::Asked) -> Result<Option<String>, Fail> {
+/// When a file was uploaded, or `None` if there is none, or its registry doesn't say.
+pub(crate) async fn uploaded_at(env: &Env, asked: &maven::Asked) -> Result<Option<String>, Fail> {
     let nothing = Known::default();
     let look = async |url: &str| {
-        let got = upstream::get(url, &nothing, WAIT_SUM, |got| async move {
+        // Once: whoever asks for a list's dates tries all of it again.
+        let got = upstream::once(url, &nothing, WAIT_SUM, |got| async move {
             let response = match got {
                 Got::Moved(to) => return Ok(Err(to)),
                 got => got.file(url)?,
@@ -168,7 +178,7 @@ async fn in_repository<T, F: Future<Output = Result<T, Fail>>>(
                 Got::Moved(to) => return Ok(Err(to)),
                 got => got.file(url)?,
             };
-            old_enough(hold.as_ref(), asked, &response).await?;
+            old_enough(env, hold.as_ref(), asked, &response).await?;
             coming();
             fits(url, &response)?;
             let (sum, hex) = published(url, &response).await?;
@@ -183,7 +193,7 @@ async fn in_repository<T, F: Future<Output = Result<T, Fail>>>(
     if asked.repo == Repo::Plugins {
         let files = plugin_files(env)?;
         if let Some(sha256) = plugin_file(&files, &asked.path, &to) {
-            let got = known(&to, sha256, coming, with, async |response| old_enough(hold.as_ref(), asked, response).await);
+            let got = known(&to, sha256, coming, with, async |response| old_enough(env, hold.as_ref(), asked, response).await);
             let got = got.await.map_err(|fail| match fail {
                 // The portal has just said that it is there.
                 Fail::Missing => Fail::Upstream(format!("{to}: not there, though the portal says so")),

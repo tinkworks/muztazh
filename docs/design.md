@@ -155,15 +155,24 @@ A version is let through 3 days after it was published, because most malicious r
   that the index doesn't name isn't given out, even if its registry still has it: it may have been taken back.
 - It guards updates made through muztazh, and isn't a wall: a build that uses the public registries isn't held.
 
-Maven's lists of versions don't say when each was published, so a file's `Last-Modified` does. Central, Google and the
-plugin portal give one that fits, for old files too (looked at on 2026-12-29).
+Maven's lists of versions don't say when each was published, and the date of a file, its `Last-Modified`, isn't enough.
+On Central it is the day of the upload, and many projects, Apache's among them, vote on an uploaded version for days
+before they let it out (looked at on 2026-12-29: up to 9 days). So:
 
-- **A file** is refused by the date in the answer that would bring it, so nothing more is asked for.
-- **A list** is given out without the versions that are held, and its checksums are of that. When it has changed in the
-  last 3 days, the date of the last version of each line of releases (`7.0`, `7.1`) is asked for, and of the one before
-  while they are new, for 40 lines at most. A new version that this misses stays in the list, and its files are refused.
-- A file without a date isn't held.
-- Gradle doesn't show the text of a refusal, only the address and `403`. muztazh itself answers 403 for nothing else.
+- **A version is new if it wasn't in the copy of its list here**, when that was checked within the last 3 days. It was
+  published when the list says that it changed.
+- **A list that is seen for the first time** has only the dates of files. Asked for are those of the last version of
+  each line of releases (`7.0`, `7.1`), and of the ones before while they are new: 40 lines and about 80 dates at
+  most, and none if the list hasn't changed for 3 days. If a list of Central's changed over 6 hours after the newest
+  upload, that version was let out then, and with it those uploaded up to 2 days earlier.
+- **A list is given out without the versions that are held**, and its checksums are of that. Where it names one of
+  them as the latest, it names the highest of the others.
+- **A file is refused** if it was uploaded in the last 3 days, by the date in the answer that would bring it. If it is
+  one of Central's from the last 30 days, its list is looked at too. A version that isn't in its list yet is held.
+
+What this misses: on the first look at a list, a version that waited before it was let out, if a newer one has been
+uploaded since. And a file without a date isn't held. Gradle doesn't show the text of a refusal, only the address and
+`403`; muztazh itself answers 403 for nothing else.
 
 To be built with the other formats: npm, PyPI and Go's proxy have a time for each version.
 
