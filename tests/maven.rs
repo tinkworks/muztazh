@@ -412,3 +412,19 @@ fn a_large_file_is_sent_while_it_arrives_and_its_end_only_when_it_is_right() {
     assert_eq!(get(&muztazh, "central", right).header("x-cache"), "hit");
     assert_eq!(get(&muztazh, "central", wrong).status, 502);
 }
+
+#[test]
+fn a_plugins_large_file_is_sent_while_it_arrives() {
+    let world = world("maven-large-plugin");
+    let muztazh = world.muztazh(&[]);
+    let large = b"a large plugin ".repeat(100_000);
+    world.put_plugin("hello-1.0.jar", &large);
+    world.plugin_files.mood(Mood::Pauses);
+    let path = format!("{PLUGIN}/hello-1.0.jar");
+    let mut begun = muztazh.begin("GET", &format!("/maven/gradle-plugins/{path}"), &[]);
+    begun.wait_for(200_000);
+    world.plugin_files.mood(Mood::Well);
+    let answer = begun.end();
+    assert!(answer.status == 200 && answer.body == large, "{} bytes", answer.body.len());
+    assert_eq!(get(&muztazh, "gradle-plugins", &path).header("x-cache"), "hit");
+}

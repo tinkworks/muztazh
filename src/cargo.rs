@@ -31,7 +31,6 @@ pub(crate) struct Config {
 
 pub(crate) struct Cargo {
     inner: Arc<Inner>,
-    indexes: Flights<(Record, Source)>,
     files: Flights<()>,
 }
 
@@ -44,6 +43,7 @@ struct Inner {
     upstream: Arc<Upstream>,
     /// For the index upstream.
     rest: Rest,
+    indexes: Flights<(Record, Source)>,
 }
 
 /// A line of an index file, as far as it is read here.
@@ -112,8 +112,9 @@ impl Cargo {
             store,
             upstream,
             rest: Rest::default(),
+            indexes: Flights::new(),
         };
-        Ok(Cargo { inner: Arc::new(inner), indexes: Flights::new(), files: Flights::new() })
+        Ok(Cargo { inner: Arc::new(inner), files: Flights::new() })
     }
 
     /// The index's `config.json`: crate files come from here too, and cargo must send its token with every request.
@@ -136,7 +137,7 @@ impl Cargo {
     }
 
     async fn index_file(&self, name: &str) -> Result<Found, Fail> {
-        let (record, source) = self.record(name, false).await?;
+        let (record, source) = self.inner.record(name, false).await?;
         let (file, length) = self.inner.blob(&record.sha256).await?;
         Ok(Found {
             content: Content::Here(file, length),
@@ -175,7 +176,9 @@ impl Cargo {
             let (file, length) = self.inner.blob(&sha256).await?;
             Content::Here(file, length)
         };
-        Ok(Found { content, etag: Some(format!("\"{sha256}\"")), content_type: "application/gzip", max_age: None, source })
+        // What is still arriving isn't sure to be the file with that hash.
+        let etag = matches!(content, Content::Here(..)).then(|| format!("\"{sha256}\""));
+        Ok(Found { content, etag, content_type: "application/gzip", max_age: None, source })
     }
 
     async fn fetch_crate(&self, name: &str, version: &str, sha256: &str, whole: bool) -> Result<Landing<()>, Fail> {
@@ -190,7 +193,7 @@ impl Cargo {
             if matches!(got, Err(Fail::Mismatch(_))) {
                 // The index here may be older than the file: a version can be deleted and published again. Here and
                 // not where the fetch is waited for, because nobody may be waiting.
-                let _ = inner.fetch_index(&key(&lower), &lower).await;
+                let _ = inner.record(&lower, true).await;
             }
             got
         };
@@ -210,39 +213,39 @@ impl Cargo {
     }
 
     async fn checksum_now(&self, name: &str, version: &str) -> Result<String, Fail> {
-        let (record, source) = self.record(&name.to_ascii_lowercase(), true).await?;
+        let (record, source) = self.inner.record(&name.to_ascii_lowercase(), true).await?;
         match self.inner.find(&record, name, version).await? {
             Some(sha256) => Ok(sha256),
             None if source == Source::Stale => Err(Fail::Upstream(format!("{name} {version} isn't in the index kept here"))),
             None => Err(Fail::Missing),
         }
     }
+}
 
+impl Inner {
     /// The record of a crate's index file, asking upstream when it is due, or when `now_please`.
-    async fn record(&self, lower: &str, now_please: bool) -> Result<(Record, Source), Fail> {
+    async fn record(self: &Arc<Self>, lower: &str, now_please: bool) -> Result<(Record, Source), Fail> {
         let key = key(lower);
-        let kept = self.inner.kept(&key).await?;
+        let kept = self.kept(&key).await?;
         let age = kept.as_ref().map(|record| now().saturating_sub(record.checked));
         if !now_please
-            && age.is_some_and(|age| age < self.inner.ttl)
+            && age.is_some_and(|age| age < self.ttl)
             && let Some(record) = kept
         {
             return Ok((record, Source::Hit));
         }
-        let (inner, lower) = (Arc::clone(&self.inner), lower.to_owned());
+        let (inner, lower) = (Arc::clone(self), lower.to_owned());
         let fetch = {
             let key = key.clone();
             async move { inner.fetch_index(&key, &lower).await }
         };
-        let Some(copy) = kept.filter(|_| age.is_some_and(|age| age < self.inner.stale)) else {
+        let Some(copy) = kept.filter(|_| age.is_some_and(|age| age < self.stale)) else {
             return self.indexes.run(&key, fetch).await;
         };
         let fetch = self.indexes.run(&key, fetch);
-        self.inner.rest.unless(&key, fetch).await.unwrap_or(Ok((copy, Source::Stale)))
+        self.rest.unless(&key, fetch).await.unwrap_or(Ok((copy, Source::Stale)))
     }
-}
 
-impl Inner {
     /// The record of an index file that is still here: without it, it is no copy.
     async fn kept(&self, key: &str) -> Result<Option<Record>, Fail> {
         let Some(record) = self.store.record::<Record>(key).await? else { return Ok(None) };

@@ -121,9 +121,9 @@ async fn receive(url: &str, response: Response<Body>, max: u64, store: &Store, t
     let text = |name: header::HeaderName| response.headers().get(name).and_then(|v| v.to_str().ok()).map(str::to_owned);
     let (etag, last_modified) = (text(header::ETAG), text(header::LAST_MODIFIED));
     let sha1 = text(header::HeaderName::from_static("x-checksum-sha1"));
-    // The HTTP library holds the body to it.
-    let promised = text(header::CONTENT_LENGTH).and_then(|text| text.parse::<u64>().ok()).filter(|length| *length <= max);
     let mut body = response.into_body();
+    // The length that the HTTP library holds the body to. Of a chunked one there is none, whatever the header says.
+    let promised = hyper::body::Body::size_hint(&body).exact().filter(|length| *length <= max);
     let mut file = store.incoming().await?;
     // Of a smaller one nothing could be sent before its end.
     if let (Some(tell), Some(length)) = (tell, promised)

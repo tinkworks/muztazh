@@ -10,7 +10,7 @@ pub(crate) enum Fail {
     Missing,
     /// Upstream couldn't be reached, answered with an error, or was cut off.
     Upstream(String),
-    /// Upstream's file isn't the one its index promises. Nothing of it was kept or sent.
+    /// Upstream's file isn't the one its index promises. It isn't kept, and its end was sent to nobody.
     Mismatch(String),
     /// This server's own fault: its disk, mostly.
     Internal(String),

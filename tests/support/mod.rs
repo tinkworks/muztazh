@@ -199,6 +199,14 @@ impl Begun {
         self.all.extend(some);
     }
 
+    /// Whether nothing comes for a moment.
+    pub(crate) fn is_silent(&mut self) -> bool {
+        self.stream.set_read_timeout(Some(std::time::Duration::from_millis(300))).expect("a limit");
+        let silent = self.stream.peek(&mut [0]).is_err();
+        self.stream.set_read_timeout(None).expect("no limit");
+        silent
+    }
+
     /// The rest, which may end early.
     pub(crate) fn end(mut self) -> Answer {
         let mut all = self.all;

@@ -50,7 +50,9 @@ mek's jobs, grotz's builds in iad ─────┘         │
 - **Nothing unchecked is sent whole.** A file that arrives within 2 seconds is compared before its first byte goes
   out, and a wrong one is a 502. A larger or slower one is sent while it arrives, because clients and the edge give up
   on an answer that doesn't begin. Its last 64 KB wait until the hash is right. If it isn't, the connection ends early:
-  the client has less than the `Content-Length` it was told, which is an error to it, and nothing is kept.
+  the client has less than the `Content-Length` it was told, which is an error to it, and nothing is kept. Such an
+  answer has no `ETag` or `Accept-Ranges`, so that a client doesn't join what came to the rest of a later answer. One
+  that asks for the rest all the same is only saved by its own checksum.
 
 ### Checksums
 

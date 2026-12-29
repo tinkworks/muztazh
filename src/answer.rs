@@ -50,7 +50,7 @@ pub(crate) enum Content {
 
 pub(crate) struct Found {
     pub(crate) content: Content,
-    /// With its quotes. A file that is still arriving may have none yet.
+    /// With its quotes. A file that is still arriving has none.
     pub(crate) etag: Option<String>,
     pub(crate) content_type: &'static str,
     /// How long a client may keep it without asking, or `None` for a file that never changes.
@@ -133,9 +133,14 @@ pub(crate) async fn file(method: &Method, asked: &HeaderMap, found: Found, share
     {
         return finish(response.status(StatusCode::NOT_MODIFIED), None);
     }
-    response = response.header(header::ACCEPT_RANGES, "bytes").header(header::CONTENT_TYPE, found.content_type);
+    response = response.header(header::CONTENT_TYPE, found.content_type);
     let (mut file, length) = match found.content {
-        Content::Here(file, length) => (file, length),
+        Content::Here(file, length) => {
+            response = response.header(header::ACCEPT_RANGES, "bytes");
+            (file, length)
+        }
+        // No `Accept-Ranges`, and the formats give it no tag: who is cut off has to start again, because what came may
+        // be wrong, and would be joined to the right rest.
         Content::Arriving(arriving) => {
             let response = response.header(header::CONTENT_LENGTH, arriving.length);
             let pieces = try_unfold(arriving, |mut arriving| async move {

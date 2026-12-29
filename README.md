@@ -71,8 +71,10 @@ cargo sends its token from `CARGO_REGISTRIES_MUZTAZH_TOKEN` or `cargo login --re
   that was cut off or has no published checksum: the answer is a 502.
 - Requests for the same file at the same time are one request upstream.
 - A file that takes over 2 seconds is sent while it arrives, all but its last 64 KB, which wait for the checksum. If it
-  doesn't fit, or the file is cut off, the client's download ends early, and that is an error to it. A request for a
-  part of a file waits for the whole.
+  doesn't fit, or the file is cut off, the client's download ends early, and that is an error to it: it has to start
+  again, not go on from where it was.
+- Nothing is sent before the end of a file of 64 KB or less, or one whose registry doesn't say how long it is, nor to a
+  `HEAD` or `Range` request.
 - While upstream is down, what is here is still served: a package file always, an index for at most 7 days after its
   last check (`--stale-limit`). "No such file" from a Maven repository is kept too, for at most a day,
   because builds ask one repository after another.
