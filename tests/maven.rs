@@ -475,6 +475,30 @@ fn a_file_that_comes_slowly_after_it_wasnt_there_is_there() {
     assert!(begun.end().body == large.as_bytes());
 }
 
+/// After an answer from what was known, upstream isn't asked for 30 seconds. But then it may be known that the file is
+/// coming.
+#[test]
+fn a_file_that_has_begun_to_come_is_waited_for_though_upstream_was_slow() {
+    let world = world("maven-late-rest");
+    let worker = world.worker(&[("INDEX_SECONDS", "0")]);
+    assert_eq!(get(&worker, "central", LARGE).status, 404);
+    let large = "a large jar ".repeat(100_000);
+    put(&world.central, LARGE, &large);
+    world.central.hold(true);
+    assert_eq!(get(&worker, "central", LARGE).status, 404);
+    world.central.mood(Mood::Pauses);
+    world.central.hold(false);
+    let wait = || {
+        #[expect(clippy::disallowed_methods, reason = "nothing shows from outside that half of it has come, or that a request waits")]
+        std::thread::sleep(Duration::from_millis(500));
+    };
+    wait();
+    let begun = worker.begin("GET", &format!("/maven/central/{LARGE}"), &[]);
+    wait();
+    world.central.mood(Mood::Well);
+    assert!(begun.end().body == large.as_bytes());
+}
+
 #[test]
 fn a_file_of_unknown_length_is_checked_and_one_too_large_is_refused() {
     let world = world("maven-no-length");

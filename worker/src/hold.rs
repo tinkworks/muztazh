@@ -13,8 +13,9 @@ use crate::fail::{Fail, said};
 
 /// Where R2 has the list. No path that a client asks for is under this name.
 const LIST: &str = "let-through";
-/// Milliseconds a list is used without asking for a newer one, and the time R2 has to give it.
-const FRESH: f64 = 60_000.0;
+/// Seconds a list is used without asking for a newer one, if an index isn't used for less; and the milliseconds R2 has to
+/// give it.
+const FRESH: f64 = 60.0;
 const WAIT: u32 = 3_000;
 /// Seconds a version is held.
 const HOLD: f64 = 3.0 * 24.0 * 3600.0;
@@ -31,7 +32,9 @@ impl Through {
             match words(line)[..] {
                 [] => {}
                 // `*` alone would be every package there is.
-                [format, name, version] if format == "cargo" && name != "*" => all.push([format, name, version].map(str::to_owned)),
+                [format, name, version] if format == "cargo" && name != "*" && (version == "*" || !version.contains('*')) => {
+                    all.push([format, name, version].map(str::to_owned));
+                }
                 _ => bad.push(at + 1),
             }
         }
@@ -86,14 +89,33 @@ impl Hold {
     }
 }
 
-/// `2026-12-08T22:29:31Z`, in UTC: these sort as the times do. What isn't one is no time.
+/// Whether this is a time in UTC, as `2026-12-08T22:29:31Z`: these sort as the times do.
+pub(crate) fn is_time(text: &str) -> bool {
+    let form = text.len() >= 20
+        && text.bytes().zip(*b"0000-00-00T00:00:00").all(|(b, form)| if form == b'0' { b.is_ascii_digit() } else { b == form });
+    let part = |from: usize| text.get(from..from + 2).and_then(|part| part.parse::<u8>().ok()).unwrap_or(u8::MAX);
+    let more = text.get(19..).and_then(|end| end.strip_suffix('Z'));
+    let fraction = |more: &str| more.is_empty() || more.strip_prefix('.').is_some_and(|more| more.bytes().all(|b| b.is_ascii_digit()));
+    form && more.is_some_and(fraction)
+        && (1..=12).contains(&part(5))
+        && (1..=31).contains(&part(8))
+        && part(11) < 24
+        && part(14) < 60
+        && part(17) < 60
+}
+
+/// To the second. What isn't a time is after nothing.
 fn is_after(published: &str, after: &str) -> bool {
-    let seconds = |time: &str| time.get(..19).filter(|_| time.ends_with('Z') && time.as_bytes()[10] == b'T').map(str::to_owned);
-    seconds(published).is_some_and(|published| Some(published) > seconds(after))
+    is_time(published) && published.get(..19) > after.get(..19)
 }
 
 fn time(milliseconds: f64) -> String {
-    let text = String::from(Date::new(&milliseconds.into()).to_iso_string());
+    let date = Date::new(&milliseconds.into());
+    if date.get_time().is_nan() {
+        // As the 31st of February. JavaScript would throw.
+        return "an unknown time".to_owned();
+    }
+    let text = String::from(date.to_iso_string());
     text.get(..19).map_or(text.clone(), |seconds| format!("{seconds}Z"))
 }
 
@@ -102,7 +124,8 @@ fn time(milliseconds: f64) -> String {
 async fn through(env: &Env) -> Rc<Through> {
     let at = now();
     let old = THROUGH.with_borrow(Clone::clone);
-    if let Some((through, _)) = old.as_ref().filter(|(_, asked)| at - asked < FRESH) {
+    let fresh = env.seconds("INDEX_SECONDS", FRESH).unwrap_or_default().min(FRESH * 1000.0);
+    if let Some((through, _)) = old.as_ref().filter(|(_, asked)| at - asked < fresh) {
         return Rc::clone(through);
     }
     let text = async {
@@ -134,8 +157,9 @@ mod tests {
 
     #[test]
     fn a_list_lets_through_what_it_names_and_nothing_else() {
-        let (list, bad) = Through::read("# ours\ncargo our-* *\n\ncargo serde 1.0.2 # urgent\ncargo x\ncargo * *\nnpm a 1\n");
-        assert_eq!(bad, [5, 6, 7]);
+        let (list, bad) =
+            Through::read("# ours\ncargo our-* *\n\ncargo serde 1.0.2 # urgent\ncargo x\ncargo * *\nnpm a 1\ncargo x 1.0.*\n");
+        assert_eq!(bad, [5, 6, 7, 8]);
         for (name, version) in [("our-crate", "9.0.0"), ("our-", "1.0.0"), ("serde", "1.0.2")] {
             assert!(list.has("cargo", name, version), "{name}");
         }
@@ -155,6 +179,12 @@ mod tests {
             ("2026-12-26T09:59:59.999Z", false),
             ("2025-12-31T23:59:59Z", false),
             ("yesterday", false),
+            ("unknown-but-as-long-Z", false),
+            ("9999-99-99T00:00:00Z", false),
+            ("2027-01-01T24:00:00Z", false),
+            ("2027-01-01T00:00:00+Z", false),
+            ("2027-01-0éT00:00:00Z", false),
+            ("2027-01-01T00:00:00.5Z", true),
             ("9999-12-31 00:00:00Z", false),
             ("", false),
         ] {

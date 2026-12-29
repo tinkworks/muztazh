@@ -21,8 +21,8 @@ use crate::maven::{self, Kind};
 use crate::upstream::{self, Got, Known, body, length};
 
 /// The largest index file or list of versions taken. crates.io's largest, `swc_core`'s, had 17 MB in December 2026. An
-/// instance has 128 MB, and one is in it twice.
-pub(crate) const MAX_INDEX: u32 = 40 << 20;
+/// instance has 128 MB, and an index is in it twice for each request that has it marked at the same time.
+pub(crate) const MAX_INDEX: u32 = 32 << 20;
 /// The largest file taken whose length its registry doesn't say: R2 has to know it before.
 const MAX_UNSAID: u32 = 32 << 20;
 /// Milliseconds all of an index may take, each time it is tried.
@@ -272,7 +272,8 @@ impl Inner {
         }
     }
 
-    /// Fetches what changes, if it isn't the copy here. `check` says when the newest of what it lists was published. Returns where upstream sends on to instead, if it does.
+    /// Fetches what changes, if it isn't the copy here. `check` says when the newest of what it lists was published.
+    /// Returns where upstream sends on to instead, if it does.
     async fn index(
         &self,
         url: &str,

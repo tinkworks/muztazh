@@ -7,6 +7,8 @@
 use muztazh_tokens::is_sha256;
 use serde::Deserialize;
 
+use crate::hold::is_time;
+
 /// What a path below `/cargo/` names. Its names and versions are such that they can be a part of an address.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum Asked {
@@ -109,30 +111,35 @@ fn lines(text: &[u8], lower: &str) -> Result<Vec<Line>, String> {
     if lines.is_empty() { Err("it is empty".to_owned()) } else { Ok(lines) }
 }
 
-/// Checks an index file. Returns when its newest version was published.
+/// Checks an index file. Returns when its newest version was published, or nothing if it doesn't say.
 pub(crate) fn check(text: &[u8], lower: &str) -> Result<Option<String>, String> {
-    Ok(lines(text, lower)?.into_iter().filter_map(|line| line.pubtime).max())
+    let times = lines(text, lower)?.into_iter().filter_map(|line| line.pubtime.filter(|time| is_time(time)));
+    Ok(Some(times.max().unwrap_or_default()))
 }
 
-/// Marks the versions that are held as yanked, and returns how many those are. cargo doesn't pick a yanked version. It does
+/// Marks the versions that are held as yanked, and returns which it marked. cargo doesn't pick a yanked version. It does
 /// take one that a lock file names, and then asks for its file, which is where it is told why not. In place, because an
 /// index can be a good part of the memory there is.
-pub(crate) fn mark(text: &mut [u8], is_held: impl Fn(&str, &str, Option<&str>) -> bool) -> Result<usize, String> {
+pub(crate) fn mark(text: &mut [u8], is_held: impl Fn(&str, &str, Option<&str>) -> bool) -> Result<Vec<String>, String> {
     // In a string these quotes would have a `\` before them.
     const NOT: &[u8] = b"\"yanked\":false";
-    let mut count = 0;
+    const YES: &[u8] = b"\"yanked\":true";
+    let mut marked = Vec::new();
     for line in text.split_mut(|b| *b == b'\n').filter(|line| !line.is_empty()) {
         let Line { name, vers, pubtime, .. } = serde_json::from_slice(line).map_err(|error| error.to_string())?;
         if is_held(&name, &vers, pubtime.as_deref()) {
-            match line.windows(NOT.len()).position(|part| part == NOT) {
-                Some(at) => line[at..at + NOT.len()].copy_from_slice(b"\"yanked\":true "),
-                // Yanked already, or written in another way. Without its line cargo doesn't know the version at all.
-                None => line.fill(b'\n'),
+            if let Some(at) = line.windows(NOT.len()).position(|part| part == NOT) {
+                line[at..at + NOT.len()].copy_from_slice(b"\"yanked\":true ");
+            } else if line.windows(YES.len()).any(|part| part == YES) {
+                continue;
+            } else {
+                // Written in another way. Without its line cargo doesn't know the version at all.
+                line.fill(b'\n');
             }
-            count += 1;
+            marked.push(vers);
         }
     }
-    Ok(count)
+    Ok(marked)
 }
 
 /// What an index file has about a version. By the exact name: `Serde` is no crate, though its index file is
@@ -208,7 +215,7 @@ mod tests {
         let sum = "0".repeat(64);
         let line = |name: &str, sum: &str| format!("{{\"name\":\"{name}\",\"vers\":\"1.0.0\",\"cksum\":\"{sum}\",\"deps\":[]}}\n");
         let good = line("Ab", &sum);
-        assert_eq!(check(good.as_bytes(), "ab"), Ok(None));
+        assert_eq!(check(good.as_bytes(), "ab"), Ok(Some(String::new())));
         assert_eq!(find(good.as_bytes(), "Ab", "1.0.0").unwrap().unwrap().cksum, sum);
         for (name, version) in [("ab", "1.0.0"), ("Ab", "1.0.1")] {
             assert_eq!(find(good.as_bytes(), name, version), Ok(None));
@@ -227,17 +234,21 @@ mod tests {
         let (old, new) = ("2026-01-01T00:00:00Z", "2026-02-01T00:00:00Z");
         let text = [line("1.0.0", old, "true"), line("1.0.1", new, "false"), line("1.0.2", old, " false")].concat();
         assert_eq!(check(text.as_bytes(), "a"), Ok(Some(new.to_owned())));
+        let odd = [text.clone(), line("1.0.3", "unknown", "false"), line("1.0.4", "9999-99-99T00:00:00Z", "false")].concat();
+        assert_eq!(check(odd.as_bytes(), "a"), Ok(Some(new.to_owned())));
         let marked = |version: &str| {
             let mut out = text.clone().into_bytes();
-            let count = mark(&mut out, |_, this, _| this == version).unwrap();
-            (count, String::from_utf8(out).unwrap())
+            let marked = mark(&mut out, |_, this, _| this == version).unwrap();
+            (marked.join(" "), String::from_utf8(out).unwrap())
         };
-        assert_eq!(marked("2.0.0"), (0, text.clone()));
-        assert_eq!(marked("1.0.1"), (1, text.replace("\"yanked\":false", "\"yanked\":true ")));
-        let (count, without) = marked("1.0.2");
+        assert_eq!(marked("2.0.0"), (String::new(), text.clone()));
+        // Yanked already.
+        assert_eq!(marked("1.0.0"), (String::new(), text.clone()));
+        assert_eq!(marked("1.0.1"), ("1.0.1".to_owned(), text.replace("\"yanked\":false", "\"yanked\":true ")));
+        let (gone, without) = marked("1.0.2");
         assert_eq!(
-            (count, without.len(), without.trim_end()),
-            (1, text.len(), text[..text.find("1.0.2").unwrap()].rsplit_once('\n').unwrap().0)
+            (gone.as_str(), without.len(), without.trim_end()),
+            ("1.0.2", text.len(), text[..text.find("1.0.2").unwrap()].rsplit_once('\n').unwrap().0)
         );
     }
 }

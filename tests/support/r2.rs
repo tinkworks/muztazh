@@ -18,6 +18,8 @@ struct State {
     held: bool,
     /// How many of the next `head`s get no answer, ever.
     lost: usize,
+    /// The one object that every request for gets an error.
+    broken: Option<String>,
 }
 
 #[derive(Clone)]
@@ -59,6 +61,11 @@ impl R2 {
     /// Answers every request with an error.
     pub(crate) fn down(&self, down: bool) {
         self.state.0.lock().unwrap().down = down;
+    }
+
+    /// Answers requests for this one with an error.
+    pub(crate) fn break_one(&self, key: &str) {
+        self.state.0.lock().unwrap().broken = Some(key.to_owned());
     }
 
     /// Answers nothing until released.
@@ -106,7 +113,7 @@ impl R2 {
             let error = json!({ "version": 1, "v4code": code, "message": why });
             format!("HTTP/1.1 {status} No\r\nconnection: close\r\ncf-r2-error: {error}\r\ncontent-length: 0\r\n\r\n")
         };
-        if state.down {
+        if state.down || state.broken.as_deref() == Some(key) {
             return stream.write_all(error(500, 10001, "We encountered an internal error. Please try again.").as_bytes()).ok();
         }
         if method == "put" {
@@ -133,6 +140,9 @@ impl R2 {
         let content = if method == "get" { content.as_slice() } else { &[] };
         let (length, size) = (about.len() + content.len(), about.len());
         let head = format!("HTTP/1.1 200 OK\r\nconnection: close\r\ncf-r2-metadata-size: {size}\r\ncontent-length: {length}\r\n\r\n");
-        stream.write_all(&[head.as_bytes(), about.as_bytes(), content].concat()).ok()
+        let all = [head.as_bytes(), about.as_bytes(), content].concat();
+        // Others needn't wait until all of it is sent.
+        drop(state);
+        stream.write_all(&all).ok()
     }
 }

@@ -151,7 +151,8 @@ crates. `HOLD_SECONDS` sets the time, and 0 turns it off.
 - **A list lets versions through at once**: urgent fixes, and packages of our own. It is the object `let-through` in R2,
   with a line `cargo NAME VERSION` for each. It is read again after a minute, and an index may be in the cache for 5.
   Without the list nothing is let through early.
-- The index says when a file's version was published. Where it isn't in R2 yet, it is fetched before the file.
+- The index says when a file's version was published. Where it isn't in R2 yet, it is fetched before the file. A file
+  that the index doesn't name isn't given out, even if its registry still has it: it may have been taken back.
 - It guards updates made through muztazh, and isn't a wall: a build that uses the public registries isn't held.
 
 To be built with the other formats: npm, PyPI and Go's proxy have a time for each version too. Maven's metadata has none,

@@ -1,5 +1,6 @@
 //! What is behind Cloudflare's cache: answers from R2, and has a Durable Object fetch what isn't there.
 
+use muztazh_tokens::sha256;
 use wasm_bindgen::JsValue;
 use wasm_bindgen_futures::JsFuture;
 use web_sys::{Request, Response, Url};
@@ -90,16 +91,16 @@ const GZIP: &str = "application/gzip";
 /// An index file, with the versions marked that are held.
 async fn crate_index(env: &Env, head: bool, name: &str, found: Current) -> Result<Response, Fail> {
     let Current { kept: found, seconds, source } = found;
-    let hold = Hold::now(env).await?.filter(|hold| found.note(NEWEST).is_some_and(|newest| hold.is_new(&newest)));
+    let hold = Hold::now(env).await?.filter(|hold| found.note(NEWEST).is_none_or(|newest| hold.is_new(&newest)));
     let Some(hold) = hold else { return Ok(kept(&found, "text/plain", &for_now(&seconds), &source)?) };
     // With its content, which a `HEAD` didn't ask for.
     let gone = || Fail::Internal(format!("the index of {name} is gone from R2"));
     let found = if head { env.files().get(&index_key(name)).await?.ok_or_else(gone)? } else { found };
     let mut text = content(&found).await?;
     let marked = cargo::mark(&mut text, |name, version, published| hold.has("cargo", name, version, published));
-    let count = marked.map_err(|why| Fail::Internal(format!("the index of {name} in R2: {why}")))?;
-    // Another number of them is another file.
-    let etag = format!("{}-{count}\"", found.etag().trim_end_matches('"'));
+    let marked = marked.map_err(|why| Fail::Internal(format!("the index of {name} in R2: {why}")))?;
+    // With others marked it is another file.
+    let etag = format!("{}-{}\"", found.etag().trim_end_matches('"'), &sha256(&marked.join(" "))[..16]);
     Ok(changed(&text, head, &etag, &for_now(&seconds), &source)?)
 }
 

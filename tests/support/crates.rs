@@ -61,11 +61,16 @@ pub(crate) fn world(name: &str) -> World {
     World { dir, registry, file }
 }
 
+/// A day counted from today, as `2026-12-29`.
+pub(crate) fn day_of(day: i64) -> String {
+    let today = date::of(std::time::SystemTime::UNIX_EPOCH.elapsed().unwrap().as_secs());
+    date::write(today.checked_add_signed(day).unwrap())
+}
+
 /// As `index`, with the day on which each version was published, counted from today.
 pub(crate) fn index_of(versions: &[(&str, &[u8], i64)]) -> String {
-    let today = std::time::SystemTime::UNIX_EPOCH.elapsed().unwrap().as_secs();
     let line = |(version, file, day): &(&str, &[u8], i64)| {
-        let day = date::write(date::of(today).checked_add_signed(*day).unwrap());
+        let day = day_of(*day);
         index(&[(version, file)]).replace("}\n", &format!(",\"pubtime\":\"{day}T00:00:00Z\"}}\n"))
     };
     versions.iter().map(line).collect()

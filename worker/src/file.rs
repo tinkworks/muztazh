@@ -56,7 +56,7 @@ pub(crate) async fn open<T, F: Future<Output = Result<T, Fail>>>(
 ) -> Result<Opened<T>, Fail> {
     match asked {
         Asked::Cargo(cargo::Asked::File { name, version, sha256 }) => {
-            not_held(env, name, version).await?;
+            not_held(env, name, version, sha256).await?;
             let base = env.base("CARGO_FILES", "https://static.crates.io/crates")?;
             let url = format!("{base}/{name}/{name}-{}.crate", version.replace('+', "%2B"));
             known(&url, sha256, coming, with).await.map(Opened::Here)
@@ -67,14 +67,17 @@ pub(crate) async fn open<T, F: Future<Output = Result<T, Fail>>>(
 }
 
 /// Refuses a version that is too new. Only before its file is fetched: what is in R2 was let through once.
-async fn not_held(env: &Env, name: &str, version: &str) -> Result<(), Fail> {
+/// A file that the index doesn't name isn't there: how old it is, nobody knows, and it may have been taken back.
+async fn not_held(env: &Env, name: &str, version: &str, sha256: &str) -> Result<(), Fail> {
     let Some(hold) = Hold::now(env).await? else { return Ok(()) };
-    let line = match line_of(env, name, version, "").await {
-        Ok(line) => line,
-        // The index doesn't have it, so its registry says whether it has the file.
-        Err(Fail::Missing) => return Ok(()),
-        Err(fail) => return Err(fail),
-    };
+    let mut line = line_of(env, name, version, "").await?;
+    if line.cksum != sha256 {
+        // It may have been published again since.
+        line = line_of(env, name, version, "?now").await?;
+    }
+    if line.cksum != sha256 {
+        return Err(Fail::Upstream(format!("{name} {version}: the index names another file")));
+    }
     match line.pubtime {
         Some(published) if hold.has("cargo", name, version, Some(&published)) => Err(hold.refusal(name, version, &published)),
         _ => Ok(()),

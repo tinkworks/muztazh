@@ -44,14 +44,16 @@ A changed file keeps its owner and mode, but not an access list. A link to the f
 ### New versions wait 3 days
 
 A crate's version is let through 3 days after it was published. Until then cargo doesn't pick it, and a lock file that
-names it fails with a 403 that says until when. To let one through at once, put it on a list, a line for each:
+names it fails with a 403 that says until when. In the index such a version is marked as yanked, so
+`cargo update --precise` and `cargo install --version` say that it was, though its author did no such thing. To let one through at once, put it on a list, a line for each:
 
 ```
 cargo serde 1.0.230
 cargo our-* *
 ```
 
-A name may end with `*`, and a version may be `*`. The list is the object `let-through` in the bucket:
+A name may end with `*`, and a version may be `*`. Anyone can publish a crate whose name starts with `our-`, so name each
+of your own if you can. The list is the object `let-through` in the bucket:
 
 ```bash
 wrangler r2 object put muztazh/let-through --remote --file FILE
