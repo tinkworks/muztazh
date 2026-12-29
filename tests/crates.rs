@@ -338,7 +338,7 @@ fn paths_that_name_no_crate_ask_nobody() {
 fn with_tokens_only_who_has_one_is_served() {
     let world = world("tokens");
     let tokens = world.dir.join("tokens");
-    std::fs::write(&tokens, format!("laptop {}\n", sha256(b"for-this-test"))).unwrap();
+    std::fs::write(&tokens, format!("laptop {} 9999-12-31\n", sha256(b"for-this-test"))).unwrap();
     let muztazh = world.muztazh(&["--tokens", tokens.to_str().unwrap()]);
     for path in ["/cargo/index/config.json", ASK_INDEX, ASK_FILE] {
         assert_eq!(muztazh.get(path, &[]).status, 401, "{path}");
@@ -414,4 +414,142 @@ fn a_large_file_that_is_wrong_or_cut_off_never_gets_to_its_end() {
         scope.spawn(|| ends("arriving-wrong", Mood::Well, true));
         scope.spawn(|| ends("arriving-cut-off", Mood::CutsOff, false));
     });
+}
+
+fn token(file: &Path, args: &[&str]) -> Output {
+    Command::new(env!("CARGO_BIN_EXE_muztazh")).arg("token").args(args).arg("--tokens").arg(file).output().expect("run muztazh")
+}
+
+/// Makes a token that has to work.
+fn add(file: &Path, name: &str) -> String {
+    let out = token(file, &["add", name]);
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    String::from_utf8(out.stdout).expect("text").trim().to_owned()
+}
+
+/// Asks with `token` until the answer is `want`: the server looks at its file every few seconds.
+fn becomes(muztazh: &Muztazh, token: &str, want: u16) {
+    let start = Instant::now();
+    while muztazh.get("/cargo/index/config.json", &[("authorization", token)]).status != want {
+        assert!(start.elapsed() < Duration::from_secs(20), "never {want}");
+        std::thread::park_timeout(Duration::from_millis(50));
+    }
+}
+
+#[test]
+fn a_token_is_given_out_and_withdrawn_without_a_restart() {
+    let dir = scratch("tokens-live");
+    let file = dir.join("tokens");
+    let laptop = add(&file, "a-laptop");
+    assert!(laptop.starts_with("mzt_") && laptop.len() == 68);
+    let text = std::fs::read_to_string(&file).unwrap();
+    assert!(text.starts_with("a-laptop ") && !text.contains(&laptop) && !text.contains(&laptop[4..]));
+    let muztazh = Muztazh::start(&dir.join("store"), &["--tokens", file.to_str().unwrap()]);
+    becomes(&muztazh, &laptop, 200);
+    let ci = add(&file, "example/app-ci");
+    becomes(&muztazh, &ci, 200);
+    assert!(token(&file, &["remove", "a-laptop"]).status.success());
+    becomes(&muztazh, &laptop, 401);
+    becomes(&muztazh, &ci, 200);
+    // The last one too.
+    assert!(token(&file, &["remove", "example/app-ci"]).status.success());
+    becomes(&muztazh, &ci, 401);
+}
+
+#[test]
+fn a_token_whose_last_day_is_over_says_so() {
+    let dir = scratch("tokens-ended");
+    let file = dir.join("tokens");
+    let old = add(&file, "old");
+    let text = std::fs::read_to_string(&file).unwrap();
+    let (rest, _day) = text.trim_end().rsplit_once(' ').unwrap();
+    std::fs::write(&file, format!("{rest} 2020-02-29\n")).unwrap();
+    let listed = token(&file, &["list"]);
+    assert_eq!(String::from_utf8_lossy(&listed.stdout), "old 2020-02-29 ended\n");
+    let muztazh = Muztazh::start(&dir.join("store"), &["--tokens", file.to_str().unwrap()]);
+    let answer = muztazh.get("/cargo/index/config.json", &[("authorization", &old)]);
+    assert_eq!((answer.status, answer.body.as_slice()), (401, b"the token of old was good until 2020-02-29\n".as_slice()));
+}
+
+#[test]
+fn one_name_has_one_token() {
+    let file = scratch("tokens-names").join("tokens");
+    add(&file, "ci");
+    for (args, why) in [
+        (vec!["add", "ci"], "has a token already"),
+        (vec!["add", "two words"], "is no name"),
+        (vec!["add", "x", "--days", "0"], "0"),
+        (vec!["remove", "c"], "has no token"),
+    ] {
+        let out = token(&file, &args);
+        let error = String::from_utf8_lossy(&out.stderr);
+        assert!(!out.status.success() && out.stdout.is_empty() && error.contains(why), "{args:?}: {error}");
+    }
+    let text = std::fs::read_to_string(&file).unwrap();
+    assert_eq!(text.lines().count(), 1);
+    std::fs::write(&file, format!("{text}oops\n")).unwrap();
+    let out = token(&file, &["add", "another"]);
+    assert!(!out.status.success() && out.stdout.is_empty(), "a broken file is not made longer");
+}
+
+#[test]
+fn without_a_good_token_no_registry_is_asked() {
+    let dir = scratch("tokens-nobody");
+    let file = dir.join("tokens");
+    add(&file, "ci");
+    let registry = Registry::start();
+    let args = ["--tokens", file.to_str().unwrap(), "--cargo-index", &registry.url, "--maven-central", &registry.url];
+    let muztazh = Muztazh::start(&dir.join("store"), &args);
+    for path in ["/cargo/index/se/rd/serde", "/maven/central/junit/junit/4.13.2/junit-4.13.2.jar"] {
+        for headers in [vec![], vec![("authorization", "Bearer mzt_wrong")]] {
+            assert_eq!(muztazh.ask("GET", path, &headers).status, 401);
+        }
+    }
+    assert_eq!((registry.asked_at_all(), files_in(&dir.join("store/blobs"))), (0, 0));
+}
+
+#[test]
+fn a_changed_token_file_keeps_its_mode_and_nothing_is_written_through_a_link() {
+    use std::os::unix::fs::{PermissionsExt as _, symlink};
+    let dir = scratch("tokens-link");
+    let (file, link, victim) = (dir.join("tokens"), dir.join("link"), dir.join("victim"));
+    add(&file, "a");
+    let mode = |path: &Path| std::fs::metadata(path).unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode(&file), 0o600);
+    std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o640)).unwrap();
+    // A link where the new file is written first: what it names is left alone.
+    std::fs::write(&victim, "mine").unwrap();
+    symlink(&victim, dir.join("tokens.new")).unwrap();
+    add(&file, "b");
+    assert!(token(&file, &["remove", "a"]).status.success());
+    assert_eq!(std::fs::read_to_string(&victim).unwrap(), "mine");
+    assert_eq!(mode(&file), 0o640);
+    let text = std::fs::read_to_string(&file).unwrap();
+    assert!(text.starts_with("b ") && text.lines().count() == 1, "{text}");
+    // The file by another name: refused, with the file's own.
+    symlink(&file, &link).unwrap();
+    for args in [["remove", "b"], ["add", "c"]] {
+        let out = token(&link, &args);
+        let error = String::from_utf8_lossy(&out.stderr);
+        assert!(!out.status.success() && out.stdout.is_empty() && error.contains(file.to_str().unwrap()), "{error}");
+    }
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), text);
+    std::fs::remove_file(&link).unwrap();
+    symlink(dir.join("missing"), &link).unwrap();
+    assert!(!token(&link, &["add", "c"]).status.success());
+}
+
+#[test]
+fn changes_at_once_are_all_made() {
+    let file = scratch("tokens-at-once").join("tokens");
+    add(&file, "old");
+    std::thread::scope(|scope| {
+        let file = &file;
+        for at in 0..8 {
+            scope.spawn(move || add(file, &format!("ci-{at}")));
+        }
+        scope.spawn(move || assert!(token(file, &["remove", "old"]).status.success()));
+    });
+    let text = std::fs::read_to_string(&file).unwrap();
+    assert!(text.lines().count() == 8 && !text.contains("old"), "{text}");
 }

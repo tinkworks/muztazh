@@ -163,7 +163,7 @@ fn gradle_builds_through_it_and_the_second_fetch_is_from_the_cache() {
 fn gradle_sends_its_token() {
     let world = world("maven-token");
     let tokens = world.dir.join("tokens");
-    std::fs::write(&tokens, format!("laptop {:x}\n", Sha256::digest("for-this-test"))).unwrap();
+    std::fs::write(&tokens, format!("laptop {:x} 9999-12-31\n", Sha256::digest("for-this-test"))).unwrap();
     let muztazh = world.muztazh(&["--tokens", tokens.to_str().unwrap()]);
     assert_eq!(get(&muztazh, "central", JAR).status, 401);
     let (out, jar) = world.gradle("app", &muztazh, Some("for-this-test"));

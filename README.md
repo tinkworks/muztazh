@@ -57,8 +57,23 @@ rewrite plugins.gradle.org/m2/(.*) http://127.0.0.1:8080/maven/gradle-plugins/$1
 
 ## With tokens
 
-An address other people can reach needs `--tokens FILE`, or it won't start. The file has a line for each client: a name,
-a space, and the SHA-256 of its token, as `printf %s "$TOKEN" | shasum -a 256 | cut -d " " -f 1` writes it.
+An address other people can reach needs `--tokens FILE`, or it won't start. Give every repository's CI, every builder
+and every machine its own token:
+
+```sh
+muztazh token add example/app-ci --tokens FILE --days 90
+muztazh token list --tokens FILE
+muztazh token remove example/app-ci --tokens FILE
+```
+
+`add` prints the token this once: the file has a line `name sha256 last-day` for each client. A running server reads the
+file again within seconds, so a withdrawn token stops working without a restart. The log names the client of each
+request.
+
+While the file is broken, gone or unreadable, the server says so in its log and goes on with the tokens it had. So
+deleting the file withdraws nobody: use `remove`, for each client. A changed file keeps its owner and mode, but not an
+access list. A link to the file is refused. A server with no token left refuses everyone, and doesn't start again
+until there is one.
 
 `--url` is the address clients use, when it isn't the one after `--listen`. cargo is told to fetch crate files, and to
 send its token, there. With `--listen 0.0.0.0:…` it is needed.
