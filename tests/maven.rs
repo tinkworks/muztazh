@@ -387,3 +387,28 @@ fn the_portal_is_asked_while_its_file_host_is_down() {
     assert_eq!(get(&muztazh, "gradle-plugins", &format!("{PLUGIN}/hello-1.0.jar")).status, 502);
     assert_eq!(get(&muztazh, "gradle-plugins", LIST).header("x-cache"), "checked");
 }
+
+#[test]
+fn a_large_file_is_sent_while_it_arrives_and_its_end_only_when_it_is_right() {
+    let world = world("maven-large");
+    let muztazh = world.muztazh(&[]);
+    let large = "a large jar ".repeat(100_000);
+    let (right, wrong) = ("org/example/large/1.0/large-1.0.jar", "org/example/large/1.1/large-1.1.jar");
+    for (path, sum) in [(right, sha1(&large)), (wrong, sha1("another"))] {
+        world.central.put(&format!("/{path}"), large.as_str());
+        world.central.put(&format!("/{path}.sha1"), sum);
+    }
+    world.central.mood(Mood::Pauses);
+    let mut asked = [right, wrong].map(|path| muztazh.begin("GET", &format!("/maven/central/{path}"), &[]));
+    for begun in &mut asked {
+        begun.wait_for(200_000);
+    }
+    world.central.mood(Mood::Well);
+    let [got_right, got_wrong] = asked.map(support::Begun::end);
+    assert_eq!((got_right.status, got_right.header("x-cache"), got_right.header("etag")), (200, "miss", ""));
+    assert!(got_right.body == large.as_bytes(), "{} bytes", got_right.body.len());
+    assert!(got_wrong.body.len() <= large.len() - (64 << 10), "{} bytes", got_wrong.body.len());
+    assert_eq!(got_wrong.header("content-length"), large.len().to_string());
+    assert_eq!(get(&muztazh, "central", right).header("x-cache"), "hit");
+    assert_eq!(get(&muztazh, "central", wrong).status, 502);
+}

@@ -10,9 +10,10 @@ use std::time::Duration;
 use serde::Deserialize;
 use tokio::time::timeout;
 
-use crate::answer::{Found, Source};
+use crate::answer::{Content, Found, Source};
+use crate::arrival::Tell;
 use crate::fail::Fail;
-use crate::flight::Flights;
+use crate::flight::{Flights, Landing};
 use crate::rest::{Rest, WAIT_FILE, WAIT_INDEX, now};
 use crate::store::{Record, Store, is_sha256};
 use crate::upstream::{Got, Known, Upstream, check_base};
@@ -120,8 +121,8 @@ impl Cargo {
         serde_json::json!({ "dl": format!("{url}/cargo/crates/{{crate}}/{{crate}}-{{version}}.crate"), "auth-required": token }).to_string()
     }
 
-    /// What is at `path` below `/cargo/`.
-    pub(crate) async fn get(&self, path: &str) -> Result<Found, Fail> {
+    /// What is at `path` below `/cargo/`. A crate file may still be arriving if `whole` was asked for.
+    pub(crate) async fn get(&self, path: &str, whole: bool) -> Result<Found, Fail> {
         if let Some(index) = path.strip_prefix("index/") {
             let name = index.rsplit('/').next().unwrap_or("");
             if !is_name(name) || name.bytes().any(|b| b.is_ascii_uppercase()) || index_path(name) != index {
@@ -131,47 +132,69 @@ impl Cargo {
         }
         let (name, file) = path.strip_prefix("crates/").and_then(|p| p.split_once('/')).ok_or(Fail::Missing)?;
         let version = version_of(name, file).filter(|_| is_name(name)).ok_or(Fail::Missing)?;
-        self.crate_file(name, &version).await
+        self.crate_file(name, &version, whole).await
     }
 
     async fn index_file(&self, name: &str) -> Result<Found, Fail> {
         let (record, source) = self.record(name, false).await?;
         let (file, length) = self.inner.blob(&record.sha256).await?;
         Ok(Found {
-            file,
-            length,
-            etag: format!("\"{}\"", record.sha256),
+            content: Content::Here(file, length),
+            etag: Some(format!("\"{}\"", record.sha256)),
             content_type: "text/plain",
             max_age: Some(self.inner.ttl),
             source,
         })
     }
 
-    async fn crate_file(&self, name: &str, version: &str) -> Result<Found, Fail> {
+    async fn crate_file(&self, name: &str, version: &str, whole: bool) -> Result<Found, Fail> {
         let mut sha256 = self.checksum(name, version).await?;
         let mut source = Source::Hit;
+        let mut arriving = None;
         if self.inner.store.blob(&sha256).await?.is_none() {
             source = Source::Miss;
-            if let Err(fail) = self.fetch_crate(name, version, &sha256).await {
-                // The index here may be older than the file: a version can be deleted and published again.
-                let Fail::Mismatch(_) = fail else { return Err(fail) };
-                let newer = self.checksum_now(name, version).await?;
-                if newer == sha256 {
-                    return Err(fail);
+            let landing = match self.fetch_crate(name, version, &sha256, whole).await {
+                // The fetch has looked at the index again. If that brought another checksum, it was the old one's fault.
+                Err(fail @ Fail::Mismatch(_)) => {
+                    let newer = self.checksum(name, version).await?;
+                    if newer == sha256 {
+                        return Err(fail);
+                    }
+                    sha256 = newer;
+                    self.fetch_crate(name, version, &sha256, whole).await?
                 }
-                self.fetch_crate(name, version, &newer).await?;
-                sha256 = newer;
+                landing => landing?,
+            };
+            if let Landing::Arriving(file) = landing {
+                arriving = Some(Content::Arriving(file));
             }
         }
-        let (file, length) = self.inner.blob(&sha256).await?;
-        let etag = format!("\"{sha256}\"");
-        Ok(Found { file, length, etag, content_type: "application/gzip", max_age: None, source })
+        let content = if let Some(content) = arriving {
+            content
+        } else {
+            let (file, length) = self.inner.blob(&sha256).await?;
+            Content::Here(file, length)
+        };
+        Ok(Found { content, etag: Some(format!("\"{sha256}\"")), content_type: "application/gzip", max_age: None, source })
     }
 
-    async fn fetch_crate(&self, name: &str, version: &str, sha256: &str) -> Result<(), Fail> {
-        let (inner, sum) = (Arc::clone(&self.inner), sha256.to_owned());
+    async fn fetch_crate(&self, name: &str, version: &str, sha256: &str, whole: bool) -> Result<Landing<()>, Fail> {
+        let (inner, sum, lower) = (Arc::clone(&self.inner), sha256.to_owned(), name.to_ascii_lowercase());
         let url = format!("{}/{name}/{name}-{}.crate", inner.files, version.replace('+', "%2B"));
-        self.files.run(sha256, async move { inner.fetch_crate(&url, &sum).await }).await
+        let fetch = |tell| async move {
+            let got = inner.fetch_crate(&url, &sum, &tell).await;
+            if let Err(fail) = &got {
+                // Those the file was sent on to are only cut off.
+                eprintln!("muztazh: {fail}");
+            }
+            if matches!(got, Err(Fail::Mismatch(_))) {
+                // The index here may be older than the file: a version can be deleted and published again. Here and
+                // not where the fetch is waited for, because nobody may be waiting.
+                let _ = inner.fetch_index(&key(&lower), &lower).await;
+            }
+            got
+        };
+        self.files.file(sha256, whole, fetch).await
     }
 
     /// The SHA-256 the index has for a version. An index kept here will do however old it is. A version that isn't in
@@ -239,13 +262,13 @@ impl Inner {
         Ok(versions.into_iter().find(|v| v.name == name && v.vers == version).map(|v| v.cksum))
     }
 
-    async fn fetch_crate(&self, url: &str, sha256: &str) -> Result<(), Fail> {
+    async fn fetch_crate(&self, url: &str, sha256: &str, tell: &Tell) -> Result<(), Fail> {
         // Another fetch may have ended between the look and this one's start.
         if self.store.blob(sha256).await?.is_some() {
             return Ok(());
         }
         let known = Known::default();
-        let get = self.upstream.get(url, &known, MAX_CRATE, &self.store);
+        let get = self.upstream.get(url, &known, MAX_CRATE, &self.store, Some(tell));
         let late = |_| Fail::Upstream(format!("{url}: not all of it came in {} s", WAIT_FILE.as_secs()));
         match timeout(WAIT_FILE, get).await.map_err(late)?? {
             Got::Same => Err(Fail::Upstream(format!("{url}: not modified, though nothing was named"))),
@@ -276,7 +299,7 @@ impl Inner {
             .as_ref()
             .map_or_else(Known::default, |record| Known { etag: record.etag.as_deref(), last_modified: record.last_modified.as_deref() });
         let checked = now();
-        let (record, source) = match self.upstream.get(&url, &known, MAX_INDEX, &self.store).await? {
+        let (record, source) = match self.upstream.get(&url, &known, MAX_INDEX, &self.store, None).await? {
             Got::Same => {
                 let record = kept.ok_or_else(|| Fail::Upstream(format!("{url}: not modified, though nothing was named")))?;
                 (Record { checked, ..record }, Source::Checked)

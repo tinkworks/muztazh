@@ -4,13 +4,16 @@
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant};
 
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use tokio::fs::File;
 use tokio::io::AsyncWriteExt as _;
+use tokio::sync::watch;
 
+use crate::arrival::{Arrival, Progress};
 use crate::fail::Fail;
 
 pub(crate) struct Store {
@@ -36,7 +39,15 @@ pub(crate) struct Incoming {
     path: PathBuf,
     hash: Sha256,
     kept: bool,
+    /// For those the file is sent on to while it arrives. Dropped without a last word when it isn't kept.
+    progress: Option<watch::Sender<Progress>>,
+    written: u64,
+    told: Instant,
 }
+
+/// Others hear of what was written after this many bytes, or this long.
+const TELL_BYTES: u64 = 256 << 10;
+const TELL_AFTER: Duration = Duration::from_secs(1);
 
 impl Drop for Incoming {
     fn drop(&mut self) {
@@ -49,7 +60,24 @@ impl Drop for Incoming {
 impl Incoming {
     pub(crate) async fn write(&mut self, bytes: &[u8]) -> io::Result<()> {
         self.hash.update(bytes);
-        self.file.write_all(bytes).await
+        self.file.write_all(bytes).await?;
+        self.written += bytes.len() as u64;
+        if let Some(progress) = &self.progress
+            && (self.written - progress.borrow().here >= TELL_BYTES || self.told.elapsed() >= TELL_AFTER)
+        {
+            // Before that, it may not be in the file yet.
+            self.file.flush().await?;
+            self.told = Instant::now();
+            progress.send_replace(Progress { here: self.written, kept: false });
+        }
+        Ok(())
+    }
+
+    /// Lets others read it while it is written, `length` bytes in the end.
+    pub(crate) fn arrival(&mut self, length: u64) -> Arrival {
+        let (sender, progress) = watch::channel(Progress::default());
+        self.progress = Some(sender);
+        Arrival { path: self.path.clone(), length, progress }
     }
 
     /// All that was written, to check it before it is kept.
@@ -144,7 +172,10 @@ impl Store {
     pub(crate) async fn incoming(&self) -> io::Result<Incoming> {
         let path = self.dir.join("incoming").join(self.next.fetch_add(1, Ordering::Relaxed).to_string());
         // Made in one go: who stops waiting for it drops the whole, and the file goes with it.
-        let make = move || Ok(Incoming { file: File::from_std(std::fs::File::create_new(&path)?), path, hash: Sha256::new(), kept: false });
+        let make = move || {
+            let file = File::from_std(std::fs::File::create_new(&path)?);
+            Ok(Incoming { file, path, hash: Sha256::new(), kept: false, progress: None, written: 0, told: Instant::now() })
+        };
         tokio::task::spawn_blocking(make).await.map_err(io::Error::other)?
     }
 
@@ -166,6 +197,9 @@ impl Store {
         }
         tokio::fs::rename(&incoming.path, &path).await?;
         incoming.kept = true;
+        if let Some(progress) = &incoming.progress {
+            progress.send_replace(Progress { here: incoming.written, kept: true });
+        }
         Ok(sha256)
     }
 

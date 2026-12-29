@@ -24,6 +24,8 @@ pub(crate) enum Mood {
     Down,
     /// Closes the connection halfway through a file.
     CutsOff,
+    /// Stops halfway through a file, until the mood changes to the one it goes on in.
+    Pauses,
 }
 
 struct State {
@@ -68,6 +70,7 @@ impl Registry {
 
     pub(crate) fn mood(&self, mood: Mood) {
         self.state.0.lock().unwrap().mood = mood;
+        self.state.1.notify_all();
     }
 
     /// Answers nothing until released.
@@ -106,9 +109,15 @@ impl Registry {
                 if headers.get("if-none-match") == Some(&etag) {
                     write!(stream, "HTTP/1.1 304 Same\r\n{close}etag: {etag}\r\n\r\n")
                 } else {
-                    let sent = if mood == Mood::CutsOff { bytes.len() / 2 } else { bytes.len() };
+                    let half = bytes.len() / 2;
                     write!(stream, "HTTP/1.1 200 OK\r\n{close}{own}etag: {etag}\r\ncontent-length: {}\r\n\r\n", bytes.len())
-                        .and_then(|()| stream.write_all(&bytes[..sent]))
+                        .and_then(|()| stream.write_all(&bytes[..half]))
+                        .and_then(|()| {
+                            let state = self.state.1.wait_while(self.state.0.lock().unwrap(), |s| s.mood == Mood::Pauses).unwrap();
+                            let cut = [mood, state.mood].contains(&Mood::CutsOff);
+                            drop(state);
+                            if cut { Ok(()) } else { stream.write_all(&bytes[half..]) }
+                        })
                 }
             }
         };
@@ -162,14 +171,38 @@ impl Muztazh {
     }
 
     pub(crate) fn ask(&self, method: &str, path: &str, headers: &[(&str, &str)]) -> Answer {
+        self.begin(method, path, headers).end()
+    }
+
+    /// Asks, and leaves the answer to be read.
+    pub(crate) fn begin(&self, method: &str, path: &str, headers: &[(&str, &str)]) -> Begun {
         let mut stream = TcpStream::connect(self.address).expect("connect");
         let mut request = format!("{method} {path} HTTP/1.1\r\nhost: x\r\nconnection: close\r\n");
         for (name, value) in headers {
             request.push_str(&format!("{name}: {value}\r\n"));
         }
         stream.write_all(format!("{request}\r\n").as_bytes()).expect("send");
-        let mut all = Vec::new();
-        stream.read_to_end(&mut all).expect("read");
+        Begun { stream, all: Vec::new() }
+    }
+}
+
+pub(crate) struct Begun {
+    stream: TcpStream,
+    all: Vec<u8>,
+}
+
+impl Begun {
+    /// Waits for this many bytes, the head's among them.
+    pub(crate) fn wait_for(&mut self, count: usize) {
+        let mut some = vec![0; count];
+        self.stream.read_exact(&mut some).expect("a part of the answer");
+        self.all.extend(some);
+    }
+
+    /// The rest, which may end early.
+    pub(crate) fn end(mut self) -> Answer {
+        let mut all = self.all;
+        self.stream.read_to_end(&mut all).expect("read");
         let end = all.windows(4).position(|w| w == b"\r\n\r\n").expect("a head") + 4;
         let mut lines = std::str::from_utf8(&all[..end]).expect("text").lines();
         let status = lines.next().and_then(|l| l.split(' ').nth(1)).and_then(|s| s.parse().ok()).expect("a status");
