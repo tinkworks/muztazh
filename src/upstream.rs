@@ -16,8 +16,10 @@ use tokio::time::timeout;
 use crate::fail::Fail;
 use crate::store::{Incoming, Store};
 
-/// The longest wait for a connection, for an answer's head, and between two pieces of its body.
+/// The longest wait between two pieces of a body.
 const STEP: Duration = Duration::from_secs(20);
+/// The longest wait for an answer's head, connecting included. Two tries have to fit in the 30 s that clients wait.
+const HEAD: Duration = Duration::from_secs(12);
 
 /// Registries ask automated clients to name themselves.
 const AGENT: &str = concat!("package-proxy/", env!("CARGO_PKG_VERSION"));
@@ -63,7 +65,7 @@ impl Upstream {
     pub(crate) fn new() -> Result<Upstream, String> {
         let mut http = HttpConnector::new();
         http.enforce_http(false);
-        http.set_connect_timeout(Some(STEP));
+        http.set_connect_timeout(Some(HEAD));
         let https = hyper_rustls::HttpsConnectorBuilder::new()
             .with_provider_and_webpki_roots(ring())
             .map_err(|error| error.to_string())?
@@ -92,9 +94,9 @@ impl Upstream {
             request = request.header(header::IF_MODIFIED_SINCE, at);
         }
         let request = request.body(Empty::new()).map_err(|error| Fail::Internal(error.to_string()))?;
-        let response = timeout(STEP, self.client.request(request))
+        let response = timeout(HEAD, self.client.request(request))
             .await
-            .map_err(|_| Fail::Upstream(format!("{url}: no answer in {} s", STEP.as_secs())))?
+            .map_err(|_| Fail::Upstream(format!("{url}: no answer in {} s", HEAD.as_secs())))?
             .map_err(|error| Fail::Upstream(format!("{url}: {error}")))?;
         match response.status() {
             StatusCode::OK => receive(url, response, max, store).await,

@@ -25,7 +25,8 @@ credential-provider = "cargo:token"
 `cargo` now gets everything it would take from crates.io through muztazh. Lockfiles don't change.
 
 The log has a line for each request, with where the answer came from: `miss` (fetched now), `hit` (it was here),
-`checked` (upstream says it is current) or `stale` (upstream doesn't answer). Answers carry the same word in `x-cache`.
+`checked` (upstream says it is current) or `stale` (upstream doesn't answer, or what it sent couldn't be stored).
+Answers carry the same word in `x-cache`.
 
 ## With Bazel
 
@@ -39,7 +40,7 @@ rewrite static.crates.io/crates/([^/]+)/([^/]+\.crate) http://127.0.0.1:8080/car
 ## With tokens
 
 An address other people can reach needs `--tokens FILE`, or it won't start. The file has a line for each client: a name,
-a space, and the SHA-256 of its token, as `printf %s "$TOKEN" | shasum -a 256` writes it.
+a space, and the SHA-256 of its token, as `printf %s "$TOKEN" | shasum -a 256 | cut -d " " -f 1` writes it.
 
 `--url` is the address clients use, when it isn't the one after `--listen`. cargo is told to fetch crate files, and to
 send its token, there. With `--listen 0.0.0.0:…` it is needed.
@@ -51,6 +52,7 @@ cargo sends its token from `CARGO_REGISTRIES_MUZTAZH_TOKEN` or `cargo login --re
 - A file whose SHA-256 isn't the index's is never sent or kept, nor is one that was cut off: the answer is a 502.
 - Requests for the same file at the same time are one request upstream.
 - While upstream is down, what is here is still served: a crate file always, an index for at most 7 days after its last check (`--stale-limit`).
+- A crate file that is here is served even after its registry has removed it.
 
 ## Limits
 
