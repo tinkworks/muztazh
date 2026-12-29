@@ -1,12 +1,16 @@
 //! What a person does beside the Worker in `worker/`: gives out tokens, and sets up clients.
 
 mod auth;
+mod health;
 mod setup;
 
 use std::path::PathBuf;
 use std::process::ExitCode;
 
 use clap::{Parser, Subcommand};
+
+use health::Health;
+use setup::Client;
 
 #[derive(Parser)]
 #[command(name = "muztazh", version, about)]
@@ -17,7 +21,7 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
-    /// Make a client on this machine use muztazh
+    /// Make a client on this machine use muztazh, if it answers now. Run it again after an outage, or in one
     #[command(subcommand)]
     Setup(Setup),
     /// Give out and withdraw the tokens in a file, which the Worker reads from R2 within seconds
@@ -74,6 +78,12 @@ fn token(command: Token) -> Result<(), String> {
 
 #[derive(Subcommand)]
 enum Setup {
+    /// Write into cargo's configuration that crates come from muztazh, with `$MUZTAZH_TOKEN`
+    Cargo {
+        /// cargo's directory [default: `$CARGO_HOME`, or `~/.cargo`]
+        #[arg(long)]
+        home: Option<PathBuf>,
+    },
     /// Write an init script that sends Gradle to `$MUZTAZH_URL`, with `$MUZTAZH_TOKEN`
     Gradle {
         /// Gradle's directory [default: `$GRADLE_USER_HOME`, or `~/.gradle`]
@@ -82,11 +92,26 @@ enum Setup {
     },
 }
 
+/// Sets a client up if muztazh can be used now, and else puts it back on the public registries: a build must not fail
+/// because muztazh is down, or because it is one for a stranger's pull request, which gets no token.
 fn set_up(client: Setup) -> Result<(), String> {
-    let Setup::Gradle { home } = client;
-    let home = home.or_else(setup::gradle_home).ok_or("no home directory: name Gradle's with --home")?;
-    let path = setup::gradle(&home).map_err(|error| format!("{}: {error}", home.display()))?;
-    println!("wrote {}", path.display());
+    let (client, home) = match client {
+        Setup::Cargo { home } => (Client::Cargo, home),
+        Setup::Gradle { home } => (Client::Gradle, home),
+    };
+    let name = client.name();
+    let home = home.or_else(|| client.home()).ok_or_else(|| format!("no home directory: name {name}'s with --home"))?;
+    let set = |name| std::env::var(name).unwrap_or_default();
+    let (url, token) = (set("MUZTAZH_URL"), set("MUZTAZH_TOKEN"));
+    let url = setup::address(&url)?;
+    let health = if token.is_empty() { Health::Down("no token in MUZTAZH_TOKEN".to_owned()) } else { health::ask(url, &token)? };
+    match health {
+        Health::Well => println!("{name} uses {url} now: {}", client.turn_on(&home, url)?.display()),
+        Health::Down(why) => {
+            let changed = client.turn_off(&home)?.map_or_default(|path| format!(" (changed {})", path.display()));
+            eprintln!("muztazh: {name} uses the public registries{changed}: {why}");
+        }
+    }
     Ok(())
 }
 

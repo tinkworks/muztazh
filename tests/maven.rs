@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 use muztazh_tokens::date;
 use sha1::Sha1;
 use sha2::{Digest as _, Sha256};
-use support::worker::Worker;
+use support::worker::{Worker, setup};
 use support::{Answer, Mood, Registry, scratch};
 
 const POM: &str = "org/example/tiny/1.0/tiny-1.0.pom";
@@ -156,7 +156,7 @@ impl World {
     fn gradle_with(&self, name: &str, worker: &Worker, version: &str) -> (Output, PathBuf) {
         let (home, app) = (self.dir.join(name).join("home"), self.dir.join(name).join("app"));
         std::fs::create_dir_all(&app).unwrap();
-        passed(&Command::new(env!("CARGO_BIN_EXE_muztazh")).args(["setup", "gradle", "--home"]).arg(&home).output().unwrap());
+        passed(&setup("gradle", &home, &format!("http://{}", worker.muztazh.address), &worker.token));
         std::fs::write(app.join("settings.gradle"), "rootProject.name = 'app'\n").unwrap();
         // As Android projects have it: Google's repository is asked first for everything.
         std::fs::write(
@@ -177,7 +177,7 @@ impl World {
             // The same settings as the client process, or it starts a second one to run the build.
             .env("JAVA_OPTS", "-Xmx512m -XX:MaxMetaspaceSize=384m")
             .env("MUZTAZH_URL", format!("http://{}", worker.muztazh.address))
-            .env("MUZTAZH_TOKEN", worker.token.trim_start_matches("Bearer "))
+            .env("MUZTAZH_TOKEN", &worker.token)
             .env_remove("GRADLE_OPTS");
         std::fs::write(home.join("gradle.properties"), "org.gradle.jvmargs=-Xmx512m -XX:MaxMetaspaceSize=384m\n").unwrap();
         (command.output().expect("run gradle: install it, or name it in $GRADLE"), app.join("got/tiny-1.0.jar"))

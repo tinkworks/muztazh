@@ -68,30 +68,28 @@ wrangler r2 object put muztazh/let-through --remote --file FILE
 
 It counts after 6 minutes at most. A line that can't be read is named in the log, and the others count.
 
-### With cargo
+### Setting a client up
 
-In `~/.cargo/config.toml`, with the Worker's address:
-
-```toml
-[source.crates-io]
-replace-with = "muztazh"
-
-[registries.muztazh]
-index = "sparse+https://ADDRESS/cargo/index/"
-credential-provider = "cargo:token"
+```bash
+export MUZTAZH_URL=https://ADDRESS MUZTAZH_TOKEN=...
+muztazh setup cargo
+muztazh setup gradle
 ```
 
-`cargo` sends its token from `CARGO_REGISTRIES_MUZTAZH_TOKEN` or `cargo login --registry muztazh`. It now gets
-everything it would take from crates.io through muztazh. Lockfiles don't change.
+`setup` asks first whether muztazh answers. If it doesn't, or there is no token, as in a pull request from a fork, the
+client stays on the public registries, or is put back on them, and that isn't a failure. A token that isn't good is
+one. So run it at the start of a CI job, and on your own machine once, and again in an outage and after it. A client
+that is set up asks only muztazh, and needs `MUZTAZH_TOKEN` each time.
+
+### With cargo
+
+`setup` puts a block into `~/.cargo/config.toml`, between two lines that say so, and leaves the rest as it is. cargo now
+gets everything it would take from crates.io through muztazh. Lockfiles don't change.
 
 ### With Gradle
 
-```bash
-muztazh setup gradle
-export MUZTAZH_URL=https://ADDRESS MUZTAZH_TOKEN=...
-```
-
-The first writes `~/.gradle/init.d/muztazh.init.gradle`, over one that is there. Maven Central, Google's repository
+`setup` writes `~/.gradle/init.d/muztazh.init.gradle`, over one that is there. It reads `MUZTAZH_URL` in each build,
+and without that does nothing. Maven Central, Google's repository
 and the plugin portal now come through muztazh, for every build, whichever way it names them. Other repositories are
 left alone. A plugin that `settings.gradle` itself uses still comes from the
 portal directly, unless its `pluginManagement` lists repositories.

@@ -1,8 +1,8 @@
 # Design
 
 Status: **a Cloudflare Worker and nothing else, decided on 2026-12-29.** It serves crates and
-Maven's repositories. Nothing is deployed, and of what follows, the cost alarm and `muztazh setup` for all but Gradle
-are not built.
+Maven's repositories. Nothing is deployed, and of what follows, the cost alarm and `muztazh setup` for all but cargo
+and Gradle are not built.
 
 ## The design
 
@@ -133,9 +133,10 @@ after another, so without it one that is down would stop them all.
 ### When muztazh is down
 
 Bazel can try the public address after a rewritten one. cargo, Gradle, npm and uv ask only the address in their
-configuration. So `muztazh setup` will ask `/healthz` first, and turn a client's configuration on only if it gets an
-answer (not built: `setup gradle` asks nothing, and `MUZTAZH_URL` turns it on); otherwise the client keeps the public
-registries. A build that has started when muztazh goes down still fails. Lockfiles hold checksums, so it doesn't
+configuration. So `muztazh setup` asks `/healthz` first, then whether the token is good, and sets a client up only then.
+Otherwise it takes out what it had set up before, and the client uses the public registries. In CI that is at the start
+of each job. On a machine that is kept, somebody has to run it in an outage. A token that is refused is an error,
+because that doesn't get better by itself. A build that has started when muztazh goes down still fails. Lockfiles hold checksums, so it doesn't
 matter to a locked build which of the two a file came from.
 
 ### New versions are held for 3 days
@@ -204,7 +205,7 @@ A private package name must never be looked up on a public registry, where a str
 
 | Client | Setting |
 | --- | --- |
-| cargo | `~/.cargo/config.toml`: `source.crates-io.replace-with`. Lockfiles don't change (tested) |
+| cargo | `muztazh setup cargo` writes `source.crates-io.replace-with` into `~/.cargo/config.toml`. Lockfiles don't change (tested) |
 | Bazel | `--downloader_config=FILE` with a `rewrite` line or two for each host (README; tested by hand, on the prototype's server, which is gone); the token from `~/.netrc` or `--credential_helper` (not tested) |
 | Gradle | `muztazh setup gradle` writes an init script into `~/.gradle/init.d` that replaces the repositories' addresses (tested) |
 | uv | `UV_DEFAULT_INDEX`, and `~/.netrc`. Its lockfile records the index's address: to be tested before promising no change |
@@ -265,6 +266,7 @@ in it would be shared.
 
 1. Crates. Done.
 2. Maven: Central, Google and the Gradle plugin portal, with slow files sent while they arrive. Done.
-3. What the first deploy needs: the hold on new versions (done), `muztazh setup`, metrics and the cost alarm.
+3. What the first deploy needs: the hold on new versions (done), `muztazh setup` for cargo and Gradle (done),
+   metrics and the cost alarm.
 4. Plain downloads from a list of hosts, for Bazel's archives and toolchains.
 5. Python, npm, Go.

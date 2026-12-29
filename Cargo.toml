@@ -23,6 +23,8 @@ publish.workspace = true
 [dependencies]
 clap = { version = "4", default-features = false, features = ["std", "derive", "help", "usage", "error-context"] }
 muztazh-tokens = { path = "tokens" }
+# `muztazh setup` asks whether muztazh answers.
+ureq = { version = "3", default-features = false, features = ["rustls"] }
 
 [dev-dependencies]
 muztazh-worker-build = { path = "worker-build" }
