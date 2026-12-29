@@ -37,7 +37,8 @@ export MUZTAZH_URL=http://127.0.0.1:8080
 
 The first writes an init script into `~/.gradle/init.d`. Maven Central, Google's repository and the plugin portal now
 come through muztazh, for every build, whichever way it names them. Other repositories are left alone. `MUZTAZH_TOKEN`
-is sent if it is set. A plugin that `settings.gradle` itself uses still comes from the portal directly, unless its `pluginManagement` lists repositories.
+is sent if it is set. A plugin that `settings.gradle` itself uses still comes from the portal directly, unless its
+`pluginManagement` lists repositories.
 
 For anything else, the addresses are `/maven/central/`, `/maven/google/` and `/maven/gradle-plugins/`.
 

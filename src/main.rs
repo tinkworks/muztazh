@@ -29,7 +29,7 @@ struct Cli {
 #[derive(Subcommand)]
 enum Command {
     /// Serve packages until told to stop
-    Serve(Serve),
+    Serve(Box<Serve>),
     /// Make a client on this machine use muztazh
     #[command(subcommand)]
     Setup(Setup),
@@ -37,9 +37,9 @@ enum Command {
 
 #[derive(Subcommand)]
 enum Setup {
-    /// Write an init script that sends Gradle to $MUZTAZH_URL, with $MUZTAZH_TOKEN if it is set
+    /// Write an init script that sends Gradle to `$MUZTAZH_URL`, with `$MUZTAZH_TOKEN` if it is set
     Gradle {
-        /// Gradle's directory [default: $GRADLE_USER_HOME, or ~/.gradle]
+        /// Gradle's directory [default: `$GRADLE_USER_HOME`, or `~/.gradle`]
         #[arg(long)]
         home: Option<PathBuf>,
     },
