@@ -161,17 +161,30 @@ before they let it out (looked at on 2026-12-29: up to 9 days). So:
 
 - **A version is new if it wasn't in the copy of its list here**, when that was checked within the last 3 days. It was
   published when the list says that it changed.
-- **A list that is seen for the first time** has only the dates of files. Asked for are those of the last version of
-  each line of releases (`7.0`, `7.1`), and of the ones before while they are new: 40 lines and about 80 dates at
-  most, and none if the list hasn't changed for 3 days. If a list of Central's changed over 6 hours after the newest
-  upload, that version was let out then, and with it those uploaded up to 2 days earlier.
+- **A list that is seen for the first time**, or wasn't checked for 3 days, has only the dates of files, and those
+  only if it has changed in the last 3 days. Asked for are those of the last version of each line of releases (`7.0`,
+  `7.1`) and of the last of each kind in it (`RC`, `Beta`), and of the ones before while they are new. If none of them
+  says why the list changed, more of the same lines are asked for: 40 lines and 120 dates at most. If a list of
+  Central's changed over 6 hours after the newest upload that was found, that version was let out then, and with it
+  those uploaded up to 2 days earlier.
 - **A list is given out without the versions that are held**, and its checksums are of that. Where it names one of
   them as the latest, it names the highest of the others.
 - **A file is refused** if it was uploaded in the last 3 days, by the date in the answer that would bring it. If it is
   one of Central's from the last 30 days, its list is looked at too. A version that isn't in its list yet is held.
 
-What this misses: on the first look at a list, a version that waited before it was let out, if a newer one has been
-uploaded since. And a file without a date isn't held. Gradle doesn't show the text of a refusal, only the address and
+What this misses:
+
+- On a first look, a version that waited before it was let out, if a newer one has been uploaded since; and one from
+  before a later version of its line and kind, if another says why the list changed. In the lists of 129 packages of
+  Central's, replayed for each upload since 2024 (looked at on 2026-12-29), that was 3 of 7,748 uploads, but 94 of 568
+  for Scala's library, whose list has its nightly builds. Such a version stays in the list, and its files are refused if
+  they were uploaded in the last 3 days.
+- A file that waited for over 30 days, one without a date, and new versions of a list beyond what R2 has room to note
+  (4,000 bytes, about 120 versions).
+
+And what it holds too long: a version that was gone from its list and is there again, for 3 days, as if it were new.
+
+Gradle doesn't show the text of a refusal, only the address and
 `403`; muztazh itself answers 403 for nothing else.
 
 To be built with the other formats: npm, PyPI and Go's proxy have a time for each version.

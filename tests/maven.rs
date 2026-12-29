@@ -749,6 +749,54 @@ fn a_version_that_waited_before_it_was_let_out_is_held_from_then() {
     assert_eq!(get(&through, "central", &jar_of("1.2")).status, 200);
 }
 
+/// What was noted before counts on, whatever the list says when it next changes.
+#[test]
+fn a_second_new_version_doesnt_let_the_first_one_through() {
+    let world = world("maven-two");
+    world.publish("1.1", -1);
+    world.central.put(&format!("/{LIST}"), dated_list(&["1.0", "1.1"], -1));
+    let worker = world.worker(&[("INDEX_SECONDS", "0")]);
+    assert_eq!(versions_in(&get(&worker, "central", LIST)), ["1.0"]);
+    // Uploaded long ago, in a list with an old time, and in one of the future: new to the copy here, and so from today.
+    for (version, day) in [("1.2", -20), ("1.3", 20_000)] {
+        world.publish(version, -20);
+        let all: Vec<_> = ["1.0", "1.1", "1.2", "1.3"].into_iter().filter(|other| *other <= version).collect();
+        world.central.put(&format!("/{LIST}"), dated_list(&all, day));
+        assert_eq!(versions_in(&get(&worker, "central", LIST)), ["1.0"]);
+        let refused = String::from_utf8(get(&worker, "central", &jar_of(version)).body).unwrap();
+        assert!(refused.contains(&format!("lets this one through at {}T", day_text(3))), "{refused}");
+    }
+}
+
+/// What came out since may be old enough by now.
+#[test]
+fn a_copy_that_is_older_than_the_hold_doesnt_say_what_is_new() {
+    let world = world("maven-old-copy");
+    let worker = world.worker(&[("INDEX_SECONDS", "0"), ("HOLD_SECONDS", "2")]);
+    assert_eq!(versions_in(&get(&worker, "central", LIST)), ["1.0"]);
+    #[expect(clippy::disallowed_methods, reason = "the time is what is tested")]
+    std::thread::sleep(Duration::from_secs(3));
+    world.publish("1.1", -20);
+    world.central.put(&format!("/{LIST}"), dated_list(&["1.0", "1.1"], -20));
+    assert_eq!(versions_in(&get(&worker, "central", LIST)), ["1.0", "1.1"]);
+}
+
+/// Only on Central do files wait: elsewhere the date of a file is that of its release, and its list isn't asked for.
+#[test]
+fn files_of_other_repositories_go_by_their_own_date() {
+    let world = world("maven-google-dates");
+    let (jar, pom) = (jar_of("1.1"), "/org/example/tiny/1.1/tiny-1.1.pom");
+    let dated = format!("last-modified: {}\r\n", day_of(-6));
+    world.google.put_with(&format!("/{jar}"), "an old jar", &dated);
+    world.google.put_with(pom, "a pom", &dated);
+    world.google.put(&format!("/{jar}.sha1"), sha1("an old jar"));
+    world.google.put(&format!("/{LIST}"), dated_list(&["1.0", "1.1"], 0));
+    let worker = world.worker(&[]);
+    assert_eq!(get(&worker, "google", &jar).status, 200);
+    assert_eq!(world.google.asked(&format!("/{LIST}")), 0);
+    assert_eq!(versions_in(&get(&worker, "google", LIST)), ["1.0", "1.1"]);
+}
+
 /// Without its list a version can't be told from one of today.
 #[test]
 fn a_file_isnt_let_through_while_its_list_is_old() {
@@ -822,8 +870,8 @@ fn dates_are_asked_for_only_so_often() {
     let many: Vec<_> = many.iter().map(String::as_str).collect();
     world.central.put(&format!("/{LIST}"), dated_list(&many, 0));
     let worker = world.worker(&[]);
-    assert_eq!(versions_in(&get(&worker, "central", LIST)).len(), 120);
-    assert_eq!(world.central.asked_at_all(), 81);
+    assert_eq!(versions_in(&get(&worker, "central", LIST)).len(), 80);
+    assert_eq!(world.central.asked_at_all(), 121);
 }
 
 /// The portal sends on for a plugin's own files, and where it does they have their date.

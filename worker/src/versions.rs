@@ -2,6 +2,7 @@
 //! time for each version, only for itself.
 
 use std::cmp::Ordering;
+use std::collections::BTreeMap;
 use std::ops::Range;
 
 use crate::hold::seconds;
@@ -10,12 +11,18 @@ const DAY: f64 = 24.0 * 3600.0;
 /// Seconds between a file's upload and the list's change that need no other reason than that a repository takes its time.
 const SOON: f64 = DAY / 4.0;
 /// Seconds before the newest upload in which others may have been uploaded for the same release.
-pub(crate) const TOGETHER: f64 = 2.0 * DAY;
+const TOGETHER: f64 = 2.0 * DAY;
 /// Seconds that a file may lie in Central before it is let out: Apache's projects vote on one for days. Older than this, a
 /// file isn't new whatever its list says.
 pub(crate) const STAGED: f64 = 30.0 * DAY;
 /// How many lines of releases are looked at.
 const MAX_LINES: usize = 40;
+/// How many kinds of version in one line, but for releases.
+const MAX_KINDS: usize = 4;
+/// About how many versions' dates are asked for, for one list.
+const MAX_ASKED: usize = 120;
+/// How many at a time, where only a few of them are likely to be new.
+const AT_ONCE: usize = 20;
 /// Bytes of a note. R2 has a few KB for it.
 const MAX_NOTE: usize = 4_000;
 
@@ -99,24 +106,106 @@ pub(crate) fn updated(text: &str) -> Option<String> {
         .filter(|at| seconds(at).is_some())
 }
 
-/// Which versions may be new, where nothing but the list is known: the last of each line of releases, as `7.0` and `7.1`,
-/// the highest lines first.
-pub(crate) fn ends(versions: &[&str]) -> Vec<usize> {
-    let line = |version: &str| parts(version).into_iter().take(2).map(str::to_owned).collect::<Vec<_>>();
-    let is_end = |at: &usize| versions.get(at + 1).is_none_or(|next| line(next) != line(versions[*at]));
-    (0..versions.len()).rev().filter(is_end).take(MAX_LINES).collect()
+/// The line of releases that a version is in, as `7.1`.
+fn line(version: &str) -> Vec<&str> {
+    parts(version).into_iter().take(2).collect()
 }
 
-/// When versions were published, by when their files were uploaded. A list that changed long after the newest upload changed
-/// because of it.
-pub(crate) fn published(uploads: &[(usize, String)], changed: Option<&str>) -> Vec<(usize, String)> {
-    let newest = uploads.iter().filter_map(|(_, at)| seconds(at)).fold(f64::NEG_INFINITY, f64::max);
-    let let_out = changed.filter(|at| seconds(at).is_some_and(|at| at - newest > SOON && at - newest < STAGED));
-    let when = |at: &String| match let_out {
-        Some(changed) if seconds(at).is_some_and(|at| newest - at < TOGETHER) => changed.to_owned(),
-        _ => at.clone(),
-    };
-    uploads.iter().map(|(version, at)| (*version, when(at))).collect()
+/// What comes before a release says so: `rc` for `7.1-RC2`, and nothing for a release.
+fn kind(version: &str) -> String {
+    let word = parts(version).into_iter().find(|part| !part.as_bytes()[0].is_ascii_digit()).unwrap_or_default().to_ascii_lowercase();
+    if matches!(&word[..], "final" | "ga" | "release") { String::new() } else { word }
+}
+
+/// The last version of each line of releases, and the last of each kind in it: a release may follow while there is an early
+/// version of the one after it. The highest first.
+fn ends(versions: &[&str]) -> Vec<usize> {
+    let (mut ends, mut lines, mut kinds) = (Vec::new(), 0, Vec::new());
+    let mut last = None;
+    for (at, version) in versions.iter().enumerate().rev() {
+        let line = Some(line(version));
+        if line != last {
+            (last, lines) = (line, lines + 1);
+            kinds.clear();
+        }
+        if lines > MAX_LINES {
+            break;
+        }
+        let kind = kind(version);
+        if !kinds.contains(&kind) && (kinds.len() < MAX_KINDS || kind.is_empty()) {
+            ends.push(at);
+            kinds.push(kind);
+        }
+    }
+    ends
+}
+
+/// Finds which versions of a list are new, where nothing but the list is known, by when files were uploaded.
+pub(crate) struct Search<'a> {
+    versions: &'a [&'a str],
+    /// When the list changed.
+    changed: Option<f64>,
+    /// What was published after this is new.
+    after: f64,
+    /// When each version that was asked for was uploaded, if its registry says so.
+    uploads: BTreeMap<usize, Option<f64>>,
+}
+
+impl<'a> Search<'a> {
+    pub(crate) fn new(versions: &'a [&'a str], changed: Option<f64>, after: f64) -> Self {
+        Search { versions, changed, after, uploads: BTreeMap::new() }
+    }
+
+    pub(crate) fn uploaded(&mut self, version: usize, at: Option<f64>) {
+        self.uploads.insert(version, at);
+    }
+
+    fn newest(&self) -> f64 {
+        self.uploads.values().flatten().copied().fold(f64::NEG_INFINITY, f64::max)
+    }
+
+    /// Whether the list changed long after the newest upload that was found.
+    fn is_unexplained(&self) -> bool {
+        self.changed.is_some_and(|changed| changed - self.newest() > SOON)
+    }
+
+    /// Which versions to ask for next: the ends, then what comes before those that are new or as new as the newest. If that
+    /// doesn't say why the list changed, the others of the lines that were last added to.
+    pub(crate) fn next(&self) -> Vec<usize> {
+        if self.uploads.is_empty() {
+            return ends(self.versions);
+        }
+        let left = MAX_ASKED.saturating_sub(self.uploads.len());
+        let newest = self.newest();
+        let near = |at: f64| at > self.after || newest - at < TOGETHER;
+        let near = self.uploads.iter().filter(|(_, at)| at.is_some_and(near)).filter_map(|(version, _)| version.checked_sub(1));
+        let mut next: Vec<_> = near.filter(|version| !self.uploads.contains_key(version)).take(left).collect();
+        if next.is_empty() && self.is_unexplained() {
+            let mut lines: Vec<(f64, Vec<&str>)> = Vec::new();
+            for (version, at) in &self.uploads {
+                let (line, at) = (line(self.versions[*version]), at.unwrap_or(f64::NEG_INFINITY));
+                match lines.iter_mut().find(|(_, other)| *other == line) {
+                    Some((last, _)) => *last = last.max(at),
+                    None => lines.push((at, line)),
+                }
+            }
+            lines.sort_by(|(a, _), (b, _)| b.total_cmp(a));
+            let of = |line: Vec<&'a str>| (0..self.versions.len()).rev().filter(move |at| self::line(self.versions[*at]) == line);
+            let others = lines.into_iter().flat_map(|(_, line)| of(line));
+            next = others.filter(|version| !self.uploads.contains_key(version)).take(left.min(AT_ONCE)).collect();
+        }
+        next
+    }
+
+    /// The new versions, the highest first, and when each was published. Where files `wait` to be let out, a list that
+    /// changed long after the newest upload changed because of it.
+    pub(crate) fn new_ones(&self, wait: bool) -> Vec<(&'a str, f64)> {
+        let newest = self.newest();
+        let let_out = self.changed.filter(|changed| wait && self.is_unexplained() && changed - newest < STAGED);
+        let uploads = self.uploads.iter().rev().filter_map(|(version, at)| Some((self.versions[*version], (*at)?)));
+        let when = |at: f64| let_out.filter(|_| newest - at < TOGETHER).unwrap_or(at);
+        uploads.map(|(version, at)| (version, when(at))).filter(|(_, at)| *at > self.after).collect()
+    }
 }
 
 /// Versions with when they were published, as a note: `1.1=2026-12-28T10:00:00Z 1.2=…`. If there are too many, the first
@@ -181,7 +270,7 @@ mod tests {
     #[test]
     fn what_a_list_says() {
         assert_eq!(versions(LIST), ["7.0.0-M1", "7.0.0", "7.0.12", "7.1.0", "7.1.1"]);
-        assert_eq!(ends(&versions(LIST)), [4, 2]);
+        assert_eq!(ends(&versions(LIST)), [4, 2, 0]);
         assert_eq!(updated(LIST).as_deref(), Some("2026-12-08T17:04:58Z"));
         for bad in ["", "2026", "2026120817045é", "20269908170458"] {
             assert_eq!(updated(&format!("<lastUpdated>{bad}</lastUpdated>")), None, "{bad}");
@@ -195,7 +284,7 @@ mod tests {
         let portal = ["4.0.1", "4.0.10", "4.0.2", "4.0.2.1", "4.2.0", "4.2.0-M1", "4.2.0-RC1", "4.2.0-RC2", "4.2.1", "4.10", "4.9"];
         let sorted = ["4.0.1", "4.0.2", "4.0.2.1", "4.0.10", "4.2.0-M1", "4.2.0-RC1", "4.2.0-RC2", "4.2.0", "4.2.1", "4.9", "4.10"];
         assert_eq!(versions(&list(&portal)), sorted);
-        assert_eq!(ends(&sorted), [10, 9, 8, 3]);
+        assert_eq!(ends(&sorted), [10, 9, 8, 6, 4, 3]);
         for (low, high) in [("1.0-SNAPSHOT", "1.0"), ("1.0", "1.0.1"), ("1.0rc1", "1.0"), ("9", "010"), ("1", "1.0"), ("", "1"), ("x", "1")]
         {
             assert_eq!((order(low, high), order(high, low)), (Ordering::Less, Ordering::Greater), "{low} {high}");
@@ -203,22 +292,68 @@ mod tests {
         let many: Vec<_> = (0..100).map(|line| format!("1.{line}")).collect();
         let ends = ends(&many.iter().map(String::as_str).collect::<Vec<_>>());
         assert_eq!((ends.len(), ends[0]), (MAX_LINES, 99));
+        // Words that differ each time.
+        assert_eq!(super::ends(&["1.0", "1.0.1-a", "1.0.1-b", "1.0.1-c", "1.0.1-d", "1.0.1-e"]), [5, 4, 3, 2, 0]);
+    }
+
+    /// What is found in a list with these versions and days of upload, on day 100 with 3 days of hold: the versions with their
+    /// days, and how many were asked for.
+    fn found(uploads: &[(&str, f64)], changed: f64, wait: bool) -> (String, usize) {
+        let text = list(&uploads.iter().map(|(version, _)| *version).collect::<Vec<_>>());
+        let all = versions(&text);
+        let mut search = Search::new(&all, Some(changed * DAY), 97.0 * DAY);
+        loop {
+            let next = search.next();
+            if next.is_empty() {
+                break;
+            }
+            for at in next {
+                let day = uploads.iter().find(|(version, _)| *version == all[at]).unwrap().1;
+                assert!(!search.uploads.contains_key(&at), "{} was asked for before", all[at]);
+                search.uploaded(at, Some(day * DAY));
+            }
+        }
+        let new: Vec<_> = search.new_ones(wait).iter().map(|(version, at)| format!("{version}:{}", at / DAY)).collect();
+        (new.join(" "), search.uploads.len())
     }
 
     #[test]
     fn a_list_that_changed_long_after_an_upload_says_when_it_was_let_out() {
-        let of = |uploads: &[&str], changed| {
-            let uploads: Vec<_> = uploads.iter().map(|day| (0, format!("2026-12-{day}:00:00Z"))).collect();
-            let days = published(&uploads, changed).into_iter().map(|(_, at)| at[8..13].to_owned());
-            days.collect::<Vec<_>>().join(" ")
-        };
-        // Tomcat's three lines, voted on for days, and an older one.
-        assert_eq!(of(&["03T10", "04T10", "03T22", "01T10"], Some("2026-12-09T20:18:00Z")), "09T20 09T20 09T20 01T10");
+        // Tomcat's lines, voted on for days, and what was there before.
+        let tomcat = [("11.0.30", 93.2), ("11.0.29", 60.0), ("10.1.63", 93.0), ("10.1.62", 60.0), ("9.0.125", 92.5), ("9.0.124", 60.0)];
+        assert_eq!(found(&tomcat, 99.0, true).0, "11.0.30:99 10.1.63:99 9.0.125:99");
+        // Two uploaded for one release, the second after the first was looked at.
+        assert_eq!(found(&[("1.1", 93.0), ("1.0", 92.0), ("0.9", 80.0)], 99.0, true).0, "1.1:99 1.0:99");
+        // Also where the list is too long to look at all of it.
+        let long: Vec<_> = (0..200).map(|at| format!("1.0.{at}")).collect();
+        let mut long: Vec<_> = long.iter().map(|version| (&version[..], 60.0)).collect();
+        long[199].1 = 93.1;
+        long.extend([("2.0.1", 93.0), ("2.0.0", 92.0)]);
+        assert_eq!(found(&long, 99.0, true), ("2.0.1:99 2.0.0:99 1.0.199:99".to_owned(), MAX_ASKED));
+        // Elsewhere nothing waits, and a list can change for other reasons than a version.
+        assert_eq!(found(&tomcat, 99.0, false).0, "");
+        assert_eq!(found(&[("1.1", 60.0), ("1.0", 50.0)], 99.0, true).0, "");
         // Within hours.
-        assert_eq!(of(&["08T10", "09T19"], Some("2026-12-09T20:18:00Z")), "08T10 09T19");
-        // A list can change for other reasons than a version.
-        assert_eq!(of(&["03T10"], Some("2027-02-09T20:18:00Z")), "03T10");
-        assert_eq!((of(&["03T10"], None), of(&[], Some("2026-12-09T20:18:00Z"))), ("03T10".to_owned(), String::new()));
+        assert_eq!(found(&[("1.1", 98.9), ("1.0", 50.0)], 99.0, true), ("1.1:98.9".to_owned(), 2));
+        // One after the other, without a gap.
+        assert_eq!(found(&[("1.3", 99.0), ("1.2", 98.0), ("1.1", 97.5), ("1.0", 50.0)], 99.0, true).0, "1.3:99 1.2:98 1.1:97.5");
+    }
+
+    #[test]
+    fn a_release_below_an_early_version_of_the_next_is_found() {
+        // As Kotlin was on 2026-02-04, and Netty on 2025-04-03.
+        let kotlin = [("2.3.20-Beta2", 94.0), ("2.3.20-Beta1", 80.0), ("2.3.10", 100.0), ("2.3.10-RC", 85.0), ("2.3.0", 50.0)];
+        assert_eq!(found(&kotlin, 100.0, true).0, "2.3.10:100");
+        assert_eq!(found(&[("4.2.0.RC4", 74.0), ("4.2.0.Final", 100.0), ("4.2.0.RC3", 60.0)], 100.0, true).0, "4.2.0.Final:100");
+        // A candidate below a later one is no end. It is looked for because nothing else says why the list changed.
+        let below = [("2.0.20-RC1", 90.0), ("2.0.20-Beta1", 80.0), ("2.0.10-RC2", 100.0), ("2.0.10-RC1", 70.0), ("2.0.0", 50.0)];
+        assert_eq!(found(&below, 100.0, true).0, "2.0.10-RC2:100");
+        // And not for ever.
+        let many: Vec<_> = (0..500).map(|at| format!("1.0.{at}")).collect();
+        let many: Vec<_> = many.iter().map(|version| (&version[..], 50.0)).collect();
+        assert_eq!(found(&many, 100.0, true), (String::new(), MAX_ASKED));
+        let many: Vec<_> = many.iter().map(|(version, _)| (*version, 100.0)).collect();
+        assert_eq!(found(&many, 100.0, true).1, MAX_ASKED);
     }
 
     #[test]

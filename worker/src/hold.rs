@@ -74,6 +74,11 @@ impl Hold {
         Ok(Some(Hold { after: time(now() - milliseconds), milliseconds, through }))
     }
 
+    /// The time of `is_new` in seconds since 1970.
+    pub(crate) fn after(&self) -> f64 {
+        (now() - self.milliseconds) / 1000.0
+    }
+
     /// Whether something published then is so new that it may be held.
     pub(crate) fn is_new(&self, published: &str) -> bool {
         is_after(published, &self.after)

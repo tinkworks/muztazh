@@ -155,8 +155,8 @@ async fn known<T, F: Future<Output = Result<T, Fail>>>(
     let (coming, with, check) = (&coming, &with, &check);
     upstream::get(url, &Known::default(), WAIT_FILE, |got| async move {
         let response = got.file(url)?;
-        check(&response).await?;
         coming();
+        check(&response).await?;
         fits(url, &response)?;
         with(Begun { url: url.to_owned(), response, sum: Sum::Sha256, hex: sha256.to_owned() }).await
     })
@@ -178,8 +178,8 @@ async fn in_repository<T, F: Future<Output = Result<T, Fail>>>(
                 Got::Moved(to) => return Ok(Err(to)),
                 got => got.file(url)?,
             };
-            old_enough(env, hold.as_ref(), asked, &response).await?;
             coming();
+            old_enough(env, hold.as_ref(), asked, &response).await?;
             fits(url, &response)?;
             let (sum, hex) = published(url, &response).await?;
             with(Begun { url: url.clone(), response, sum, hex }).await.map(Ok)
