@@ -214,6 +214,9 @@ in it would be shared.
   (399 crates) with `cargo fetch --locked`, on the prototype's server: the first run was 782 misses, the second, from
   an empty cargo home, 782 hits. On 2026-12-29, this repository's own `Cargo.lock` (126 crates) on the Worker with
   Cloudflare's simulator of R2: all of them came, and again from an empty cargo home without a request to crates.io.
+  The same day, a Gradle 9.9.4 build with a plugin from the portal and libraries from Central and Google: 112 misses, and
+  none from a second, empty Gradle home. Four jars of 55 MB, with the wait cut to 1 second, were passed on whole, and were
+  in R2 about when the client had them.
 
 ## Order
 
