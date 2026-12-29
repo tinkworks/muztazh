@@ -1,3 +1,64 @@
 # muztazh
 
 Fetches packages from public registries once, checks them, and serves them to every build.
+
+A prototype. It serves Rust crates; Maven, Bazel's downloads, Python, npm and Go are planned, in that order
+([docs/design.md](docs/design.md)). It is not deployed anywhere.
+
+## Try it
+
+```bash
+cargo run -- serve --dir ~/.cache/muztazh
+```
+
+In `~/.cargo/config.toml`:
+
+```toml
+[source.crates-io]
+replace-with = "muztazh"
+
+[registries.muztazh]
+index = "sparse+http://127.0.0.1:8080/cargo/index/"
+credential-provider = "cargo:token"
+```
+
+`cargo` now gets everything it would take from crates.io through muztazh. Lockfiles don't change.
+
+The log has a line for each request, with where the answer came from: `miss` (fetched now), `hit` (it was here),
+`checked` (upstream says it is current) or `stale` (upstream doesn't answer). Answers carry the same word in `x-cache`.
+
+## With Bazel
+
+`bazel fetch --downloader_config=muztazh.cfg` sends crate downloads here, with this file:
+
+```
+rewrite static.crates.io/crates/([^/]+)/([^/]+)/download http://127.0.0.1:8080/cargo/crates/$1/$1-$2.crate
+rewrite static.crates.io/crates/([^/]+)/([^/]+\.crate) http://127.0.0.1:8080/cargo/crates/$1/$2
+```
+
+## With tokens
+
+An address other people can reach needs `--tokens FILE`, or it won't start. A line for each client, the name and the
+SHA-256 of its token:
+
+```
+laptop 9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08
+```
+
+cargo sends its token from `CARGO_REGISTRIES_MUZTAZH_TOKEN` or `cargo login --registry muztazh`.
+
+## What it promises
+
+- A file whose SHA-256 isn't the index's is never sent or kept, nor is one that was cut off: the answer is a 502.
+- Requests for the same file at the same time are one request upstream.
+- While upstream is down, what is here is still served; an index for at most 7 days after its last check (`--stale-limit`).
+
+## Limits
+
+- Nothing is ever deleted: the directory grows.
+- A file is fetched whole before its first byte is sent.
+- TLS is left to what is in front of it.
+
+## License
+
+[FSL-1.1-ALv2](LICENSE-FSL.md).

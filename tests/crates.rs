@@ -1,0 +1,249 @@
+//! The installed `cargo` against muztazh, and muztazh against a registry that counts what it is asked.
+
+mod support;
+
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output};
+
+use sha2::{Digest as _, Sha256};
+use support::{Mood, Muztazh, Registry, files_in, scratch};
+
+const INDEX: &str = "/index/ti/ny/tiny-crate";
+const FILE: &str = "/files/tiny-crate/tiny-crate-1.0.0.crate";
+const ASK_INDEX: &str = "/cargo/index/ti/ny/tiny-crate";
+const ASK_FILE: &str = "/cargo/crates/tiny-crate/tiny-crate-1.0.0.crate";
+
+fn sha256(bytes: &[u8]) -> String {
+    format!("{:x}", Sha256::digest(bytes))
+}
+
+/// `cargo` as a user has it, but for a home of its own: nothing it fetched before, and none of the test run's settings.
+fn cargo(home: &Path, dir: &Path) -> Command {
+    let mut command = Command::new("cargo");
+    for (name, _) in std::env::vars().filter(|(name, _)| name.starts_with("CARGO")) {
+        command.env_remove(name);
+    }
+    command.env("CARGO_HOME", home).env("CARGO_NET_RETRY", "0").current_dir(dir);
+    command
+}
+
+fn passed(out: &Output) {
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+}
+
+struct World {
+    dir: PathBuf,
+    registry: Registry,
+    file: Vec<u8>,
+}
+
+/// A registry with one crate, packed by cargo itself.
+fn world(name: &str) -> World {
+    let dir = scratch(name);
+    let source = dir.join("tiny-crate");
+    std::fs::create_dir_all(source.join("src")).unwrap();
+    std::fs::write(
+        source.join("Cargo.toml"),
+        "[package]\nname = \"tiny-crate\"\nversion = \"1.0.0\"\nedition = \"2021\"\ndescription = \"x\"\nlicense = \"MIT\"\n[workspace]\n",
+    )
+    .unwrap();
+    std::fs::write(source.join("src/lib.rs"), "pub const ANSWER: u32 = 42;\n").unwrap();
+    let args = ["package", "--offline", "--no-verify", "--allow-dirty", "--target-dir", "target"];
+    passed(&cargo(&dir.join("packer"), &source).args(args).output().expect("run cargo"));
+    let file = std::fs::read(source.join("target/package/tiny-crate-1.0.0.crate")).unwrap();
+    let registry = Registry::start();
+    registry.put(INDEX, index(&[("1.0.0", &file)]));
+    registry.put(FILE, file.clone());
+    World { dir, registry, file }
+}
+
+fn index(versions: &[(&str, &[u8])]) -> String {
+    let line = |(version, file): &(&str, &[u8])| {
+        format!(
+            "{{\"name\":\"tiny-crate\",\"vers\":\"{version}\",\"deps\":[],\"cksum\":\"{}\",\"features\":{{}},\"yanked\":false}}\n",
+            sha256(file)
+        )
+    };
+    versions.iter().map(line).collect()
+}
+
+impl World {
+    fn muztazh(&self, args: &[&str]) -> Muztazh {
+        let (index, files) = (format!("{}/index", self.registry.url), format!("{}/files", self.registry.url));
+        let mut all = vec!["--cargo-index", &index, "--cargo-files", &files];
+        all.extend(args);
+        Muztazh::start(&self.dir.join("store"), &all)
+    }
+
+    /// A project that uses the crate, and a cargo home that knows only muztazh's address.
+    fn project(&self, name: &str, muztazh: &Muztazh) -> (PathBuf, PathBuf) {
+        let (home, app) = (self.dir.join(name).join("home"), self.dir.join(name).join("app"));
+        std::fs::create_dir_all(app.join("src")).unwrap();
+        std::fs::create_dir_all(&home).unwrap();
+        let config = format!(
+            "[source.crates-io]\nreplace-with = \"muztazh\"\n\
+             [registries.muztazh]\nindex = \"sparse+http://{}/cargo/index/\"\ncredential-provider = \"cargo:token\"\n",
+            muztazh.address
+        );
+        std::fs::write(home.join("config.toml"), config).unwrap();
+        std::fs::write(
+            app.join("Cargo.toml"),
+            "[package]\nname = \"app\"\nversion = \"0.0.0\"\nedition = \"2021\"\n[dependencies]\ntiny-crate = \"1\"\n[workspace]\n",
+        )
+        .unwrap();
+        std::fs::write(app.join("src/main.rs"), "fn main() { assert_eq!(tiny_crate::ANSWER, 42); }\n").unwrap();
+        (home, app)
+    }
+}
+
+#[test]
+fn cargo_builds_through_it_and_the_second_fetch_is_from_the_cache() {
+    let world = world("second-fetch");
+    let muztazh = world.muztazh(&[]);
+    let (home, app) = world.project("first", &muztazh);
+    passed(&cargo(&home, &app).args(["run", "--quiet"]).output().unwrap());
+    // Nothing a project commits changes: its lock file still says crates.io.
+    let lock = std::fs::read_to_string(app.join("Cargo.lock")).unwrap();
+    assert!(lock.contains("registry+https://github.com/rust-lang/crates.io-index"), "{lock}");
+    assert!(lock.contains(&sha256(&world.file)), "{lock}");
+    assert_eq!((world.registry.asked(INDEX), world.registry.asked(FILE)), (1, 1));
+
+    // Another machine, as far as cargo can tell, while the registry is down.
+    world.registry.mood(Mood::Down);
+    let (home, app) = world.project("second", &muztazh);
+    passed(&cargo(&home, &app).args(["run", "--quiet"]).output().unwrap());
+    assert_eq!((world.registry.asked(INDEX), world.registry.asked(FILE)), (1, 1));
+    assert_eq!(muztazh.get(ASK_FILE, &[]).header("x-cache"), "hit");
+}
+
+#[test]
+fn a_file_the_index_doesnt_name_never_reaches_cargo() {
+    let world = world("mismatch");
+    world.registry.put(FILE, "not the crate");
+    let muztazh = world.muztazh(&[]);
+    let answer = muztazh.get(ASK_FILE, &[]);
+    assert_eq!((answer.status, answer.header("cache-control")), (502, "no-store"));
+    let (home, app) = world.project("app", &muztazh);
+    let out = cargo(&home, &app).arg("fetch").output().unwrap();
+    assert!(!out.status.success());
+    // The index file's blob, and nothing of the bad one.
+    let store = world.dir.join("store");
+    assert_eq!((files_in(&store.join("blobs")), files_in(&store.join("incoming"))), (1, 0));
+    // The next request asks again, so a mended registry is enough.
+    world.registry.put(FILE, world.file.clone());
+    assert_eq!(muztazh.get(ASK_FILE, &[]).body, world.file);
+}
+
+#[test]
+fn a_file_cut_off_halfway_is_an_error_and_not_kept() {
+    let world = world("cut-off");
+    let muztazh = world.muztazh(&[]);
+    assert_eq!(muztazh.get(ASK_INDEX, &[]).status, 200);
+    world.registry.mood(Mood::CutsOff);
+    assert_eq!(muztazh.get(ASK_FILE, &[]).status, 502);
+    let store = world.dir.join("store");
+    assert_eq!((files_in(&store.join("blobs")), files_in(&store.join("incoming"))), (1, 0));
+}
+
+#[test]
+fn many_at_once_are_one_fetch() {
+    let world = world("at-once");
+    let muztazh = world.muztazh(&[]);
+    assert_eq!(muztazh.get(ASK_INDEX, &[]).status, 200);
+    world.registry.hold(true);
+    std::thread::scope(|scope| {
+        let asking: Vec<_> = (0..40).map(|_| scope.spawn(|| muztazh.get(ASK_FILE, &[]))).collect();
+        while world.registry.asked(FILE) == 0 {
+            std::thread::yield_now();
+        }
+        world.registry.hold(false);
+        for answer in asking {
+            assert_eq!(answer.join().unwrap().body, world.file);
+        }
+    });
+    assert_eq!(world.registry.asked(FILE), 1);
+}
+
+#[test]
+fn an_index_is_checked_when_due_and_outlives_its_registry() {
+    let world = world("stale");
+    let muztazh = world.muztazh(&["--index-ttl", "0"]);
+    assert_eq!(muztazh.get(ASK_INDEX, &[]).header("x-cache"), "miss");
+    assert_eq!(muztazh.get(ASK_INDEX, &[]).header("x-cache"), "checked");
+    world.registry.mood(Mood::Down);
+    let stale = muztazh.get(ASK_INDEX, &[]);
+    assert_eq!((stale.status, stale.header("x-cache")), (200, "stale"));
+    // A crate it never had is an error, not "no such crate": cargo must not think it is gone.
+    assert_eq!(muztazh.get("/cargo/index/ot/he/other", &[]).status, 502);
+    drop(muztazh);
+    let strict = world.muztazh(&["--index-ttl", "0", "--stale-limit", "0"]);
+    assert_eq!(strict.get(ASK_INDEX, &[]).status, 502);
+}
+
+#[test]
+fn a_version_newer_than_the_kept_index_is_found() {
+    let world = world("newer");
+    let muztazh = world.muztazh(&[]);
+    assert_eq!(muztazh.get(ASK_FILE, &[]).status, 200);
+    world.registry.put(INDEX, index(&[("1.0.0", &world.file), ("1.0.1", b"newer")]));
+    world.registry.put("/files/tiny-crate/tiny-crate-1.0.1.crate", "newer");
+    assert_eq!(muztazh.get("/cargo/crates/tiny-crate/tiny-crate-1.0.1.crate", &[]).body, b"newer");
+    assert_eq!(muztazh.get("/cargo/crates/tiny-crate/tiny-crate-9.0.0.crate", &[]).status, 404);
+}
+
+#[test]
+fn parts_and_conditions() {
+    let world = world("parts");
+    let muztazh = world.muztazh(&[]);
+    let whole = muztazh.get(ASK_FILE, &[]);
+    assert_eq!(whole.header("cache-control"), "public, max-age=31536000, immutable");
+    let etag = whole.header("etag").to_owned();
+    assert_eq!(etag, format!("\"{}\"", sha256(&world.file)));
+    let part = muztazh.get(ASK_FILE, &[("range", "bytes=10-19"), ("if-range", &etag)]);
+    assert_eq!((part.status, &part.body[..]), (206, &world.file[10..20]));
+    assert_eq!(part.header("content-range"), format!("bytes 10-19/{}", world.file.len()));
+    assert_eq!(muztazh.get(ASK_FILE, &[("range", "bytes=10-19"), ("if-range", "\"old\"")]).status, 200);
+    assert_eq!(muztazh.get(ASK_FILE, &[("range", "bytes=9999999-")]).status, 416);
+    let same = muztazh.get(ASK_FILE, &[("if-none-match", &etag)]);
+    assert_eq!((same.status, same.body.len()), (304, 0));
+    let head = muztazh.ask("HEAD", ASK_FILE, &[]);
+    assert_eq!((head.status, head.body.len()), (200, 0));
+    assert_eq!(head.header("content-length"), world.file.len().to_string());
+    assert_eq!(muztazh.ask("PUT", ASK_FILE, &[]).status, 405);
+}
+
+#[test]
+fn paths_that_name_no_crate_ask_nobody() {
+    let world = world("paths");
+    let muztazh = world.muztazh(&[]);
+    for path in [
+        "/",
+        "/cargo/index/ti/ny/../../secret",
+        "/cargo/index/xx/yy/tiny-crate",
+        "/cargo/index/Ti/ny/Tiny-crate",
+        "/cargo/crates/tiny-crate/other-1.0.0.crate",
+        "/cargo/crates/tiny-crate/tiny-crate-1.0.0%2f..%2fx.crate",
+        "/cargo/crates/..%2f..%2fx/x-1.crate",
+    ] {
+        assert_eq!(muztazh.get(path, &[]).status, 404, "{path}");
+    }
+    assert_eq!(world.registry.asked(INDEX), 0);
+}
+
+#[test]
+fn with_tokens_only_who_has_one_is_served() {
+    let world = world("tokens");
+    let tokens = world.dir.join("tokens");
+    std::fs::write(&tokens, format!("laptop {}\n", sha256(b"for-this-test"))).unwrap();
+    let muztazh = world.muztazh(&["--tokens", tokens.to_str().unwrap()]);
+    for path in ["/cargo/index/config.json", ASK_INDEX, ASK_FILE] {
+        assert_eq!(muztazh.get(path, &[]).status, 401, "{path}");
+        assert_eq!(muztazh.get(path, &[("authorization", "wrong")]).status, 401, "{path}");
+    }
+    assert_eq!(world.registry.asked(INDEX), 0, "a stranger makes no request upstream");
+    let kept = muztazh.get(ASK_FILE, &[("authorization", "Bearer for-this-test")]);
+    assert_eq!((kept.status, kept.header("cache-control")), (200, "private, max-age=31536000, immutable"));
+    let (home, app) = world.project("app", &muztazh);
+    assert!(!cargo(&home, &app).arg("fetch").output().unwrap().status.success());
+    passed(&cargo(&home, &app).arg("fetch").env("CARGO_REGISTRIES_MUZTAZH_TOKEN", "for-this-test").output().unwrap());
+}

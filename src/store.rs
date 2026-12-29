@@ -1,0 +1,152 @@
+//! The files on disk. A blob is named by its SHA-256 and appears under that name only when all of it is written,
+//! hashed and synced: what is there is whole. A record says which blob is a URL's content now, and when that was checked.
+
+use std::io;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use serde::{Deserialize, Serialize};
+use sha2::{Digest as _, Sha256};
+use tokio::fs::File;
+use tokio::io::AsyncWriteExt as _;
+
+use crate::fail::Fail;
+
+pub(crate) struct Store {
+    dir: PathBuf,
+    next: AtomicU64,
+    /// Held while this process runs: a second one would clear the first's unfinished files.
+    _lock: std::fs::File,
+}
+
+/// What a URL held when it was last asked for.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct Record {
+    pub(crate) sha256: String,
+    pub(crate) etag: Option<String>,
+    pub(crate) last_modified: Option<String>,
+    /// Seconds since 1970 when upstream last said this is current.
+    pub(crate) checked: u64,
+}
+
+/// A file being written. Dropped before [`Store::keep`], it leaves nothing.
+pub(crate) struct Incoming {
+    file: File,
+    path: PathBuf,
+    hash: Sha256,
+    kept: bool,
+}
+
+impl Drop for Incoming {
+    fn drop(&mut self) {
+        if !self.kept {
+            let _ = std::fs::remove_file(&self.path);
+        }
+    }
+}
+
+impl Incoming {
+    pub(crate) async fn write(&mut self, bytes: &[u8]) -> io::Result<()> {
+        self.hash.update(bytes);
+        self.file.write_all(bytes).await
+    }
+}
+
+/// Whether `text` is a SHA-256 as this program writes it. A blob's name always is: it becomes a path.
+pub(crate) fn is_sha256(text: &str) -> bool {
+    text.len() == 64 && text.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+pub(crate) fn hex(bytes: &[u8]) -> String {
+    use std::fmt::Write as _;
+    bytes.iter().fold(String::with_capacity(bytes.len() * 2), |mut text, b| {
+        let _ = write!(text, "{b:02x}");
+        text
+    })
+}
+
+impl Store {
+    pub(crate) fn open(dir: &Path) -> io::Result<Store> {
+        std::fs::create_dir_all(dir)?;
+        let lock = std::fs::File::create(dir.join("lock"))?;
+        lock.try_lock().map_err(|_| io::Error::other("another muztazh uses this directory"))?;
+        for part in ["blobs", "records", "incoming"] {
+            std::fs::create_dir_all(dir.join(part))?;
+        }
+        // What a crash left half written.
+        for left in std::fs::read_dir(dir.join("incoming"))? {
+            std::fs::remove_file(left?.path())?;
+        }
+        Ok(Store { dir: dir.to_owned(), next: AtomicU64::new(0), _lock: lock })
+    }
+
+    fn blob_path(&self, sha256: &str) -> PathBuf {
+        debug_assert!(is_sha256(sha256));
+        self.dir.join("blobs").join(sha256.get(..2).unwrap_or("xx")).join(sha256)
+    }
+
+    /// The blob and its length, if it is here.
+    pub(crate) async fn blob(&self, sha256: &str) -> io::Result<Option<(File, u64)>> {
+        match File::open(self.blob_path(sha256)).await {
+            Ok(file) => {
+                let length = file.metadata().await?.len();
+                Ok(Some((file, length)))
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(error) => Err(error),
+        }
+    }
+
+    pub(crate) async fn incoming(&self) -> io::Result<Incoming> {
+        let path = self.dir.join("incoming").join(self.next.fetch_add(1, Ordering::Relaxed).to_string());
+        Ok(Incoming { file: File::create_new(&path).await?, path, hash: Sha256::new(), kept: false })
+    }
+
+    /// Makes a finished file a blob, if its hash is `expected` when there is one. Returns its SHA-256.
+    pub(crate) async fn keep(&self, mut incoming: Incoming, expected: Option<&str>) -> Result<String, Fail> {
+        let sha256 = hex(&std::mem::take(&mut incoming.hash).finalize());
+        if let Some(expected) = expected
+            && expected != sha256
+        {
+            return Err(Fail::Mismatch(format!("its SHA-256 is {sha256}, and the index says {expected}")));
+        }
+        incoming.file.flush().await?;
+        // Before the name, or a power cut could leave the name with less than the content.
+        incoming.file.sync_all().await?;
+        let path = self.blob_path(&sha256);
+        if let Some(parent) = path.parent() {
+            tokio::fs::create_dir_all(parent).await?;
+        }
+        tokio::fs::rename(&incoming.path, &path).await?;
+        incoming.kept = true;
+        Ok(sha256)
+    }
+
+    /// `key` is a path a format made from checked parts: `cargo/se/rd/serde`.
+    fn record_path(&self, key: &str) -> PathBuf {
+        self.dir.join("records").join(format!("{key}.json"))
+    }
+
+    /// The record, if there is one that can be read: a broken one is fetched again.
+    pub(crate) async fn record(&self, key: &str) -> io::Result<Option<Record>> {
+        match tokio::fs::read(self.record_path(key)).await {
+            Ok(text) => Ok(serde_json::from_slice::<Record>(&text).ok().filter(|r| is_sha256(&r.sha256))),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(error) => Err(error),
+        }
+    }
+
+    pub(crate) async fn set_record(&self, key: &str, record: &Record) -> io::Result<()> {
+        let path = self.record_path(key);
+        if let Some(parent) = path.parent() {
+            tokio::fs::create_dir_all(parent).await?;
+        }
+        let mut incoming = self.incoming().await?;
+        incoming.write(&serde_json::to_vec(record)?).await?;
+        incoming.file.flush().await?;
+        incoming.file.sync_all().await?;
+        tokio::fs::rename(&incoming.path, &path).await?;
+        incoming.kept = true;
+        Ok(())
+    }
+}
