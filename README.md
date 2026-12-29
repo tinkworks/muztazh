@@ -2,9 +2,8 @@
 
 Fetches packages from public registries once, checks them, and serves them to every build.
 
-A prototype. It serves Rust crates as a Cloudflare Worker, and Maven repositories as a server that is to become part
-of the Worker. Bazel's other downloads, Python, npm and Go are planned ([docs/design.md](docs/design.md)). It is not
-deployed anywhere.
+A prototype: a Cloudflare Worker that serves Rust crates and Maven repositories. Bazel's other downloads, Python, npm
+and Go are planned ([docs/design.md](docs/design.md)). It is not deployed anywhere.
 
 ## On Cloudflare
 
@@ -58,6 +57,33 @@ credential-provider = "cargo:token"
 `cargo` sends its token from `CARGO_REGISTRIES_MUZTAZH_TOKEN` or `cargo login --registry muztazh`. It now gets
 everything it would take from crates.io through muztazh. Lockfiles don't change.
 
+### With Gradle
+
+```bash
+muztazh setup gradle
+export MUZTAZH_URL=https://ADDRESS MUZTAZH_TOKEN=...
+```
+
+The first writes `~/.gradle/init.d/muztazh.init.gradle`, over one that is there. Maven Central, Google's repository
+and the plugin portal now come through muztazh, for every build, whichever way it names them. Other repositories are
+left alone. A plugin that `settings.gradle` itself uses still comes from the
+portal directly, unless its `pluginManagement` lists repositories.
+
+For anything else, the addresses are `/maven/central/`, `/maven/google/` and `/maven/gradle-plugins/`.
+
+### With Bazel
+
+`bazel fetch --downloader_config=muztazh.cfg` sends downloads of crates and Maven files here, with this file:
+
+```
+rewrite static.crates.io/crates/([^/]+)/([^/]+)/download https://ADDRESS/cargo/crates/$1/$1-$2.crate
+rewrite static.crates.io/crates/([^/]+)/([^/]+\.crate) https://ADDRESS/cargo/crates/$1/$2
+rewrite repo1?.maven(?:.apache)?.org/maven2/(.*) https://ADDRESS/maven/central/$1
+rewrite maven.google.com/(.*) https://ADDRESS/maven/google/$1
+rewrite dl.google.com/dl/android/maven2/(.*) https://ADDRESS/maven/google/$1
+rewrite plugins.gradle.org/m2/(.*) https://ADDRESS/maven/gradle-plugins/$1
+```
+
 ### Where an answer came from
 
 Each has it in `x-cache`, and the log names it with the client: `edge` (Cloudflare's cache), `hit` (R2), `miss`
@@ -69,56 +95,19 @@ doesn't answer).
 `cd worker && wrangler dev` runs it with an R2 that is a directory. It needs a list of tokens there too:
 `wrangler r2 object put muztazh/tokens --local --file FILE`.
 
-## The server for Maven
-
-```bash
-cargo run -- serve --dir ~/.cache/muztazh
-```
-
-An address other people can reach needs `--tokens FILE`, or it won't start. It reads the file again within seconds.
-While the file is broken, gone or unreadable, it says so in its log and goes on with the tokens it had.
-
-### With Gradle
-
-```bash
-muztazh setup gradle
-export MUZTAZH_URL=http://127.0.0.1:8080
-```
-
-The first writes `~/.gradle/init.d/muztazh.init.gradle`, over one that is there. Maven Central, Google's repository
-and the plugin portal now come through muztazh, for every build, whichever way it names them. Other repositories are
-left alone. `MUZTAZH_TOKEN` is sent if it is set. A plugin that `settings.gradle` itself uses still comes from the
-portal directly, unless its `pluginManagement` lists repositories.
-
-For anything else, the addresses are `/maven/central/`, `/maven/google/` and `/maven/gradle-plugins/`.
-
-### With Bazel
-
-`bazel fetch --downloader_config=muztazh.cfg` sends downloads of crates and Maven files here, with this file. The
-first two lines need the Worker's address:
-
-```
-rewrite static.crates.io/crates/([^/]+)/([^/]+)/download https://ADDRESS/cargo/crates/$1/$1-$2.crate
-rewrite static.crates.io/crates/([^/]+)/([^/]+\.crate) https://ADDRESS/cargo/crates/$1/$2
-rewrite repo1?.maven(?:.apache)?.org/maven2/(.*) http://127.0.0.1:8080/maven/central/$1
-rewrite maven.google.com/(.*) http://127.0.0.1:8080/maven/google/$1
-rewrite dl.google.com/dl/android/maven2/(.*) http://127.0.0.1:8080/maven/google/$1
-rewrite plugins.gradle.org/m2/(.*) http://127.0.0.1:8080/maven/gradle-plugins/$1
-```
-
 ## What it promises
 
 - A package file whose checksum isn't the one its registry publishes is never kept, or sent to its end, nor is one
   that was cut off or has no published checksum: the answer is a 502.
-- Requests for the same file at the same time are one request upstream.
+- Requests for the same file at the same time are one request upstream, but for the slow ones below.
 - While upstream is down, what is here is still served: a package file always, an index for at most 7 days after its
   last check. "No such file" from a Maven repository is kept too, for at most a day, because builds ask one repository
-  after another.
+  after another. A registry counts as down when it fails, or hasn't begun its answer after 5 seconds.
 - A package file that is here is served by its hash even after its registry has removed it. By its version alone it is
   a 404 once the index no longer has it.
-- The server sends a file that takes over 2 seconds while it arrives, all but its last 64 KB, which wait for the
-  checksum. If it doesn't fit, or the file is cut off, the client's download ends early, and that is an error to it:
-  it has to start again, not go on from where it was. The Worker sends a file only when all of it is in R2.
+- A file that isn't in R2 after 8 seconds is sent while it arrives, all but its last 64 KB, which wait for the checksum.
+  If it doesn't fit, or the file is cut off, the client's download ends early, and that is an error to it: it has to
+  start again, not go on from where it was. Each client that waited has such a file fetched for itself, until R2 has it.
 
 ## Limits
 
@@ -126,7 +115,9 @@ rewrite plugins.gradle.org/m2/(.*) http://127.0.0.1:8080/maven/gradle-plugins/$1
   header of its own answer when there is one, and otherwise only for being such a list.
 - Nothing is ever deleted.
 - Google's lists of all its packages (`master-index.xml`, `group-index.xml`), which Android Studio reads, aren't served.
-- TLS is left to what is in front of the server.
+- A file that its registry sends more slowly than about 2.5 MB a second, over the first two minutes, may never get into
+  R2. Clients still get it, each from its registry.
+- No file is over 2 GB.
 
 ## License
 

@@ -5,9 +5,11 @@ use std::future::Future;
 use std::pin::pin;
 
 use futures_util::future::{Either, select};
-use js_sys::{Date, Object, Promise, Reflect};
+use js_sys::{Date, Object, Promise, Reflect, Uint8Array};
+use muztazh_tokens::hex;
 use wasm_bindgen::prelude::*;
-use web_sys::{AbortController, ReadableStream, RequestInit, Response, Url};
+use wasm_bindgen_futures::JsFuture;
+use web_sys::{AbortController, ReadableStream, RequestInit, Response, Url, WritableStream};
 
 use crate::fail::Fail;
 
@@ -41,7 +43,7 @@ extern "C" {
     #[wasm_bindgen(method, getter)]
     pub(crate) fn body(this: &Kept) -> Option<ReadableStream>;
     #[wasm_bindgen(method, getter, js_name = customMetadata)]
-    pub(crate) fn notes(this: &Kept) -> JsValue;
+    fn notes(this: &Kept) -> JsValue;
     #[wasm_bindgen(method, catch)]
     pub(crate) async fn text(this: &Kept) -> Result<JsValue, JsValue>;
 
@@ -72,7 +74,22 @@ extern "C" {
     #[wasm_bindgen(method, catch)]
     pub(crate) async fn get(this: &Storage, key: &str) -> Result<JsValue, JsValue>;
     #[wasm_bindgen(method, catch)]
-    pub(crate) async fn put(this: &Storage, key: &str, value: f64) -> Result<JsValue, JsValue>;
+    pub(crate) async fn put(this: &Storage, key: &str, value: &str) -> Result<JsValue, JsValue>;
+
+    /// A stream that gives the hash of what is written to it.
+    #[wasm_bindgen(js_namespace = crypto)]
+    pub(crate) type DigestStream;
+    #[wasm_bindgen(constructor, js_namespace = crypto)]
+    pub(crate) fn new(algorithm: &str) -> DigestStream;
+    #[wasm_bindgen(method, getter)]
+    pub(crate) fn digest(this: &DigestStream) -> Promise;
+    pub(crate) type FixedLengthStream;
+    #[wasm_bindgen(constructor)]
+    pub(crate) fn new(length: f64) -> FixedLengthStream;
+    #[wasm_bindgen(method, getter)]
+    pub(crate) fn readable(this: &FixedLengthStream) -> ReadableStream;
+    #[wasm_bindgen(method, getter)]
+    pub(crate) fn writable(this: &FixedLengthStream) -> WritableStream;
 
     #[wasm_bindgen(js_namespace = scheduler, catch)]
     async fn wait(milliseconds: u32, how: &Object) -> Result<JsValue, JsValue>;
@@ -88,6 +105,11 @@ impl Env {
         let Some(text) = self.var(name) else { return Ok(otherwise * 1000.0) };
         let seconds = text.parse::<u32>().map_err(|_| Fail::Internal(format!("{name}: {text} is no number of seconds")))?;
         Ok(f64::from(seconds) * 1000.0)
+    }
+
+    pub(crate) fn milliseconds(&self, name: &str, otherwise: u32) -> Result<u32, Fail> {
+        let seconds = self.var(name).map_or(Ok(otherwise), |text| text.parse());
+        Ok(seconds.map_err(|_| Fail::Internal(format!("{name} is no number of seconds")))?.saturating_mul(1000))
     }
 
     /// The address of a registry: `https`, or plain `http` to this machine for tests.
@@ -110,6 +132,20 @@ impl Env {
             said => said,
         }
     }
+}
+
+impl Kept {
+    /// What was noted with it.
+    pub(crate) fn note(&self, name: &str) -> Option<String> {
+        Reflect::get(&self.notes(), &name.into()).ok()?.as_string()
+    }
+}
+
+/// The hash of a stream, in hex.
+pub(crate) async fn hash_of(algorithm: &str, content: &ReadableStream) -> Result<String, JsValue> {
+    let stream = DigestStream::new(algorithm);
+    JsFuture::from(content.pipe_to(stream.unchecked_ref())).await?;
+    Ok(hex(&Uint8Array::new(&JsFuture::from(stream.digest()).await?).to_vec()))
 }
 
 /// Milliseconds since 1970.

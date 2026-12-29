@@ -6,8 +6,8 @@ use std::path::{Path, PathBuf};
 /// Gradle takes the addresses of its repositories from nothing but a script of its own, so this is one.
 const GRADLE: &str = r#"// Sends Gradle's requests for Maven Central, Google's repository and the plugin portal through muztazh.
 //
-// Written by `muztazh setup gradle`. It reads MUZTAZH_URL, and MUZTAZH_TOKEN if the server asks for a token. Without
-// MUZTAZH_URL it does nothing. Builds, their lock files and their verification metadata don't change.
+// Written by `muztazh setup gradle`. It reads MUZTAZH_URL and MUZTAZH_TOKEN. Without MUZTAZH_URL it does
+// nothing. Builds, their lock files and their verification metadata don't change.
 
 def base = System.getenv('MUZTAZH_URL')?.replaceAll('/+$', '')
 def token = System.getenv('MUZTAZH_TOKEN')

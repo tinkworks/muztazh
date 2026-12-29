@@ -1,12 +1,12 @@
-//! A registry of crates with one crate in it, muztazh as a Worker in front of it, cargo as its client, and tokens.
+//! A registry of crates with one crate in it, muztazh in front of it, and cargo as its client.
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
 use sha2::{Digest as _, Sha256};
 
-use crate::support::r2::R2;
-use crate::support::{Answer, Begun, Muztazh, Registry, scratch, worker};
+use crate::support::worker::Worker;
+use crate::support::{Muztazh, Registry, scratch};
 
 pub(crate) const INDEX: &str = "/index/ti/ny/tiny-crate";
 pub(crate) const FILE: &str = "/files/tiny-crate/tiny-crate-1.0.0.crate";
@@ -70,29 +70,6 @@ pub(crate) fn index(versions: &[(&str, &[u8])]) -> String {
     versions.iter().map(line).collect()
 }
 
-/// A running Worker, with an R2 of its own and one client.
-pub(crate) struct Worker {
-    pub(crate) muztazh: Muztazh,
-    pub(crate) r2: R2,
-    /// The client's token.
-    pub(crate) token: String,
-}
-
-impl Worker {
-    /// Asks with the client's token.
-    pub(crate) fn begin(&self, method: &str, path: &str, headers: &[(&str, &str)]) -> Begun {
-        self.muztazh.begin(method, path, &[&[("authorization", self.token.as_str())], headers].concat())
-    }
-
-    pub(crate) fn ask(&self, method: &str, path: &str, headers: &[(&str, &str)]) -> Answer {
-        self.begin(method, path, headers).end()
-    }
-
-    pub(crate) fn get(&self, path: &str) -> Answer {
-        self.ask("GET", path, &[])
-    }
-}
-
 /// Where a file of that crate is, for who has its hash from the index.
 pub(crate) fn ask_file(version: &str, file: &[u8]) -> String {
     format!("/cargo/files/tiny-crate/{version}/{}", sha256(file))
@@ -107,11 +84,7 @@ impl World {
         let (index, files) = (format!("{}/index", self.registry.url), format!("{}/files", self.registry.url));
         let mut all = vec![("CARGO_INDEX", index.as_str()), ("CARGO_FILES", files.as_str())];
         all.extend(settings);
-        std::fs::create_dir_all(&self.dir).unwrap();
-        let (r2, tokens) = (R2::start(), self.dir.join("tokens"));
-        let token = add(&tokens, "ci");
-        r2.put("tokens", std::fs::read(tokens).unwrap());
-        Worker { muztazh: worker::start(&self.dir.join("worker"), &r2, &all), r2, token }
+        Worker::start(&self.dir, &all)
     }
 
     /// A project that uses the crate, and a cargo home that knows only muztazh's address.
@@ -133,15 +106,4 @@ impl World {
         std::fs::write(app.join("src/main.rs"), "fn main() { assert_eq!(tiny_crate::ANSWER, 42); }\n").unwrap();
         (home, app)
     }
-}
-
-pub(crate) fn token(file: &Path, args: &[&str]) -> Output {
-    Command::new(env!("CARGO_BIN_EXE_muztazh")).arg("token").args(args).arg("--tokens").arg(file).output().expect("run muztazh")
-}
-
-/// Makes a token that has to work.
-pub(crate) fn add(file: &Path, name: &str) -> String {
-    let out = token(file, &["add", name]);
-    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
-    String::from_utf8(out.stdout).expect("text").trim().to_owned()
 }

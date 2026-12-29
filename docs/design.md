@@ -1,8 +1,8 @@
 # Design
 
-Status: **a Cloudflare Worker and nothing else, decided on 2026-12-29.** Crates are served by the Worker. Maven still
-has the server of the prototype, and moves next. Nothing is deployed, and of what follows, the cost alarm,
-`muztazh setup` for all but Gradle and the hold on new versions are not built.
+Status: **a Cloudflare Worker and nothing else, decided on 2026-12-29.** It serves crates
+and Maven's repositories. Nothing is deployed, and of what follows, the cost alarm, `muztazh setup` for all but Gradle
+and the hold on new versions are not built.
 
 ## The design
 
@@ -44,14 +44,15 @@ client ──> answer ──> Cloudflare's cache ──> packages ──> R2
 
 - **`answer` checks the token**, and reads the path. What names nothing ends here. It asks the cache without the token,
   and with one spelling of the path, so that a file is one entry in it.
-- **`packages` answers from R2.** What it answers is what Cloudflare's cache keeps: a file for ever, an index for as
-  long as it is good, an error never.
+- **`packages` answers from R2.** What it answers is what Cloudflare's cache keeps: a file for ever, an index or a
+  "no such file" for as long as it is good, an error never.
 - **One fetch for many.** Of the Durable Object with a file's name there is one in the world, so all who miss the same
   file at the same time wait for one download. It goes on if the client that started it leaves. The object sends the
   file into R2, and every client gets it from there.
-- **Files that never change** (a crate, a jar, a wheel) are kept under their SHA-256 and sent with `immutable`.
-- **Nothing unchecked is kept or sent.** R2 is told the checksum before the file. It compares while the file arrives,
-  and an object has its name only when all of it is there and fits. Otherwise the answer is a 502.
+- **Files that never change** (a crate, a jar, a wheel) are sent with `immutable`. R2 has a crate under its SHA-256,
+  and a Maven file under its path, with its checksum beside it.
+- **Nothing unchecked is kept, or sent to its end.** R2 is told the checksum before the file. It compares while the
+  file arrives, and an object has its name only when all of it is there and fits. Otherwise the answer is a 502.
 - **Indexes** (which versions exist) are good for 5 minutes, then checked upstream with `If-None-Match`. The Durable
   Object knows when that was last done, and tells the cache how much of the 5 minutes is left. After that the
   cache has to ask again (`must-revalidate`): it would otherwise answer an error with what it had, for ever and
@@ -59,14 +60,28 @@ client ──> answer ──> Cloudflare's cache ──> packages ──> R2
 - **A crate's address has its hash**: cargo puts the SHA-256 from its index into it. So the address is good for ever,
   and a version that is deleted and published again is another address. Bazel names only the version. For it the hash
   is looked up in the index here, and the answer is good for 5 minutes.
+- **What isn't there** is an answer too with Maven, where a build asks one repository after another for each package.
+  The Durable Object notes it, and Cloudflare's cache keeps it as long as an index.
+- **The plugin portal sends on** to where it keeps a plugin's files, with their SHA-256 in the address, and to Maven
+  Central for the rest. The first is fetched from there. The second is the same file as Central's here. Any other
+  address is refused.
 
 ### Large files
 
-Built for crates, a client waits until the whole file is in R2, which for the size of a crate is soon enough. Clients
-give up after about 30 seconds without a byte, so a file of hundreds of MB has to be sent while it arrives. That comes
-with Maven: the file is kept in pieces that can be read while the rest arrives, and its last piece is held until the
-checksum is right. If it isn't, the connection ends early: the client has less than the `Content-Length` it was told,
-which is an error to it.
+Clients give up after about 30 seconds without a byte, so a file of hundreds of MB has to be sent while it arrives. R2
+shows a file only at its end. So a client waits 8 seconds for R2 to have the file. Then the Worker asks the registry for
+it once more and passes that on, while the Durable Object goes on filling R2. It works the checksum out on the way and
+holds back the last 64 KB until it is right. If it isn't, the connection ends early: the client has less than the
+`Content-Length` it was told, which is an error to it. No cache keeps such an answer.
+
+An answer that hasn't begun after 28 seconds is a 502, whatever it is waiting for.
+
+The price is that each client that asks for a slow file in the time until R2 has it is a request to the registry. Pieces
+that can be read while the rest arrives would avoid that, and need a store of their own beside R2's files, with its
+own rules for what is right and what is left over. Not worth it for files that are fetched once.
+
+A file has 2 minutes, and a second more for each 2.5 MB, up to 14 minutes: Cloudflare may end a Durable Object that
+nobody has asked for 15.
 
 ### Checksums
 
@@ -152,7 +167,7 @@ A private package name must never be looked up on a public registry, where a str
 | Client | Setting |
 | --- | --- |
 | cargo | `~/.cargo/config.toml`: `source.crates-io.replace-with`. Lockfiles don't change (tested) |
-| Bazel | `--downloader_config=FILE` with a `rewrite` line or two for each host (README; tested by hand, on the prototype's server); the token from `~/.netrc` or `--credential_helper` (not tested) |
+| Bazel | `--downloader_config=FILE` with a `rewrite` line or two for each host (README; tested by hand, on the prototype's server, which is gone); the token from `~/.netrc` or `--credential_helper` (not tested) |
 | Gradle | `muztazh setup gradle` writes an init script into `~/.gradle/init.d` that replaces the repositories' addresses (tested) |
 | uv | `UV_DEFAULT_INDEX`, and `~/.netrc`. Its lockfile records the index's address: to be tested before promising no change |
 | npm | `registry=` in `~/.npmrc` |
@@ -198,15 +213,17 @@ in it would be shared.
 - The Worker runs in Cloudflare's runtime (`workerd`) with a small R2 of the tests' own, that can be told to fail, to
   hang and to lose a file. Before a release, once with Cloudflare's own simulator of R2 (`wrangler dev`).
 - By hand, before a release: a real project's lockfile against the real registry. On 2026-12-28, mek's `Cargo.lock`
-  (399 crates) with `cargo fetch --locked`, on the prototype's server: the first run was 782 misses, the second, from
-  an empty cargo home, 782 hits. On 2026-12-29, this repository's own `Cargo.lock` (126 crates) on the Worker with
-  Cloudflare's simulator of R2: all of them came, and again from an empty cargo home without a request to crates.io.
+  (399 crates) with `cargo fetch --locked`, on the prototype's server: the first run was 782 misses, the second,
+  from an empty cargo home, 782 hits. On 2026-12-29, this repository's own `Cargo.lock` (126 crates) on the Worker
+  with Cloudflare's simulator of R2: all of them came, and again from an empty cargo home without a request to
+  crates.io. The same day, a Gradle 9.9.4 build with a plugin from the portal and libraries from Central and Google:
+  112 misses, and none from a second, empty Gradle home. Four jars of 55 MB, with the wait cut to 1 second, were
+  passed on whole, and were in R2 about when the client had them.
 
 ## Order
 
-1. Crates: done as a Worker.
-2. Maven: Central, Google and the Gradle plugin portal, with files sent while they arrive. Done as a server; the
-   Worker is next, and the server goes with it.
+1. Crates. Done.
+2. Maven: Central, Google and the Gradle plugin portal, with slow files sent while they arrive. Done.
 3. What the first deploy needs: the hold on new versions, `muztazh setup`, metrics and the cost alarm.
 4. Plain downloads from a list of hosts, for Bazel's archives and toolchains.
 5. Python, npm, Go.

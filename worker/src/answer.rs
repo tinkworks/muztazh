@@ -1,15 +1,26 @@
 //! Answers, and what is in R2 as one.
 
 use wasm_bindgen::JsValue;
-use web_sys::{Headers, Request, Response, ResponseInit};
+use web_sys::{Headers, ReadableStream, Request, Response, ResponseInit};
 
 use crate::cloudflare::Kept;
 
 /// Where an answer came from: `edge` (Cloudflare's cache), `hit` (R2), `miss` (fetched now), `checked` (it was in R2,
 /// and upstream says it is current) or `stale` (it was in R2, and upstream doesn't answer).
 pub(crate) const X_CACHE: &str = "x-cache";
-/// For how many seconds a Durable Object says that an index is good.
+/// For how many seconds a Durable Object says that its answer is good.
 pub(crate) const SECONDS: &str = "x-seconds";
+/// Where it says that something is: `Is`.
+pub(crate) const IS: &str = "x-is";
+
+/// Of what changes. Without the last word Cloudflare's cache would go on with an old answer for as long as `packages` has
+/// none, and nobody would see that it is old.
+pub(crate) fn for_now(seconds: &str) -> String {
+    format!("public, max-age={seconds}, must-revalidate")
+}
+
+/// Of a file that never changes.
+pub(crate) const FOR_EVER: &str = "public, max-age=31536000, immutable";
 
 pub(crate) fn text(status: u16, text: &str) -> Result<Response, JsValue> {
     let (how, headers) = (ResponseInit::new(), Headers::new()?);
@@ -37,6 +48,27 @@ pub(crate) fn has_it(request: &Request, response: &Response) -> Result<bool, JsV
 fn names(header: &str, etag: &str) -> bool {
     let plain = |tag: &str| tag.trim().trim_start_matches("W/").to_owned();
     header.trim() == "*" || header.split(',').any(|tag| plain(tag) == plain(etag))
+}
+
+/// An answer with these headers over those of `text`.
+pub(crate) fn short(status: u16, content: &str, keep: &str, source: &str) -> Result<Response, JsValue> {
+    let response = text(status, content)?;
+    response.headers().set("cache-control", keep)?;
+    response.headers().set(X_CACHE, source)?;
+    Ok(response)
+}
+
+/// A file that is passed on. No cache has it: whether it is right is known only at its end.
+pub(crate) fn passing(content: Option<&ReadableStream>, length: Option<f64>, kind: &str) -> Result<Response, JsValue> {
+    let (how, headers) = (ResponseInit::new(), Headers::new()?);
+    headers.set("cache-control", "no-store")?;
+    headers.set(X_CACHE, "miss")?;
+    headers.set("content-type", kind)?;
+    if let Some(length) = length {
+        headers.set("content-length", &format!("{length:.0}"))?;
+    }
+    how.set_headers(&headers);
+    Response::new_with_opt_readable_stream_and_init(content, &how)
 }
 
 /// What is in R2, whole: with a `Range`, Cloudflare's cache cuts the part out itself, and elsewhere a whole file is a good

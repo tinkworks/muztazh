@@ -7,7 +7,8 @@ use std::path::Path;
 use std::time::{Duration, Instant};
 
 use support::scratch;
-use support::world::{ASK_INDEX, Worker, World, add, sha256, token, world};
+use support::worker::{Worker, add, token};
+use support::world::{ASK_INDEX, World, sha256, world};
 
 const CONFIG: &str = "/cargo/index/config.json";
 

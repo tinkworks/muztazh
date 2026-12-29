@@ -1,0 +1,70 @@
+//! What a path names, in whichever format.
+
+use crate::cargo;
+use crate::maven::{self, Repo};
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum Asked {
+    Cargo(cargo::Asked),
+    Maven(maven::Asked),
+}
+
+impl Asked {
+    pub(crate) fn read(path: &str) -> Option<Asked> {
+        cargo::Asked::read(path).map(Asked::Cargo).or_else(|| maven::Asked::read(path).map(Asked::Maven))
+    }
+
+    /// The path that names it, always the same one. It is also the name of its Durable Object.
+    pub(crate) fn path(&self) -> String {
+        match self {
+            Asked::Cargo(asked) => asked.path(),
+            Asked::Maven(asked) => asked.path(),
+        }
+    }
+
+    /// Whether what it names never changes.
+    pub(crate) fn is_file(&self) -> bool {
+        match self {
+            Asked::Cargo(asked) => matches!(asked, cargo::Asked::File { .. }),
+            Asked::Maven(asked) => asked.kind == maven::Kind::File,
+        }
+    }
+}
+
+/// Where a path's content is, as a Durable Object says it: in a header, and in its notes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Is {
+    /// In R2.
+    Here,
+    /// Nowhere: its registry has no such file.
+    Missing,
+    /// At the same path of another repository.
+    In(Repo),
+}
+
+impl Is {
+    pub(crate) fn name(self) -> &'static str {
+        match self {
+            Is::Here => "here",
+            Is::Missing => "missing",
+            Is::In(repo) => repo.name(),
+        }
+    }
+
+    pub(crate) fn read(name: &str) -> Option<Is> {
+        [Is::Here, Is::Missing].into_iter().chain(Repo::ALL.map(Is::In)).find(|is| is.name() == name)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn where_something_is_has_a_name_of_its_own() {
+        for is in [Is::Here, Is::Missing, Is::In(Repo::Central), Is::In(Repo::Google), Is::In(Repo::Plugins)] {
+            assert_eq!(Is::read(is.name()), Some(is));
+        }
+        assert_eq!(Is::read(""), None);
+    }
+}

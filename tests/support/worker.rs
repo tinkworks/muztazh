@@ -1,14 +1,14 @@
-//! The Worker in Cloudflare's own runtime, `workerd`, with an R2 on this machine. Only Cloudflare's cache is missing
+//! Tokens, and the Worker in Cloudflare's own runtime, `workerd`, with an R2 on this machine. Only Cloudflare's cache is missing
 //! here.
 
 use std::io::{BufRead as _, BufReader};
 use std::net::TcpListener;
 use std::os::fd::OwnedFd;
 use std::path::Path;
-use std::process::{Command, Stdio};
+use std::process::{Command, Output, Stdio};
 
-use super::Muztazh;
 use super::r2::R2;
+use super::{Answer, Begun, Muztazh};
 
 /// Around the Worker, to see what the cache between its two entry points would: which address `packages` was asked for,
 /// with which headers, and for how long the answer may be kept.
@@ -31,7 +31,7 @@ fn workerd() -> Command {
 }
 
 /// Starts the Worker, with its files in `dir` and these settings.
-pub(crate) fn start(dir: &Path, r2: &R2, settings: &[(&str, &str)]) -> Muztazh {
+fn start(dir: &Path, r2: &R2, settings: &[(&str, &str)]) -> Muztazh {
     let listener = TcpListener::bind("127.0.0.1:0").expect("a port");
     let address = listener.local_addr().expect("its address");
     let target = Path::new(env!("CARGO_TARGET_TMPDIR")).join("worker-target");
@@ -73,4 +73,48 @@ pub(crate) fn start(dir: &Path, r2: &R2, settings: &[(&str, &str)]) -> Muztazh {
     // Read on, or its log fills the pipe and it stands still.
     std::thread::spawn(move || std::io::copy(&mut out, &mut std::io::sink()));
     Muztazh { child, address }
+}
+
+/// A running Worker, with an R2 of its own and one client.
+pub(crate) struct Worker {
+    pub(crate) muztazh: Muztazh,
+    pub(crate) r2: R2,
+    /// The client's token.
+    pub(crate) token: String,
+}
+
+impl Worker {
+    pub(crate) fn start(dir: &Path, settings: &[(&str, &str)]) -> Worker {
+        std::fs::create_dir_all(dir).unwrap();
+        let (r2, tokens) = (R2::start(), dir.join("tokens"));
+        // Of a Worker that this test had before.
+        let _ = std::fs::remove_file(&tokens);
+        let token = add(&tokens, "ci");
+        r2.put("tokens", std::fs::read(tokens).unwrap());
+        Worker { muztazh: start(&dir.join("worker"), &r2, settings), r2, token }
+    }
+
+    /// Asks with the client's token.
+    pub(crate) fn begin(&self, method: &str, path: &str, headers: &[(&str, &str)]) -> Begun {
+        self.muztazh.begin(method, path, &[&[("authorization", self.token.as_str())], headers].concat())
+    }
+
+    pub(crate) fn ask(&self, method: &str, path: &str, headers: &[(&str, &str)]) -> Answer {
+        self.begin(method, path, headers).end()
+    }
+
+    pub(crate) fn get(&self, path: &str) -> Answer {
+        self.ask("GET", path, &[])
+    }
+}
+
+pub(crate) fn token(file: &Path, args: &[&str]) -> Output {
+    Command::new(env!("CARGO_BIN_EXE_muztazh")).arg("token").args(args).arg("--tokens").arg(file).output().expect("run muztazh")
+}
+
+/// Makes a token that has to work.
+pub(crate) fn add(file: &Path, name: &str) -> String {
+    let out = token(file, &["add", name]);
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    String::from_utf8(out.stdout).expect("text").trim().to_owned()
 }
