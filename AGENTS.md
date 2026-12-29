@@ -37,6 +37,7 @@ Fetches packages from public registries once, checks them, and serves them to ev
     on.
   - `src/asked.rs`: a path, in whichever format. `src/cargo.rs`: crates: which paths there are, the sparse index, and
     the hashes in it. `src/maven.rs`: the same for Maven's repositories, and where the plugin portal sends on to.
+  - `src/hold.rs`: the hold on new versions, and the list of those let through.
   - `src/upstream.rs`: requests to registries.
   - `src/list.rs`: when the list of tokens is read again.
   - `src/cloudflare.rs`: R2, Durable Objects and settings, as Cloudflare's runtime has them.
