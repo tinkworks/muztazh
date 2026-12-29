@@ -1,16 +1,19 @@
 //! muztazh as a Cloudflare Worker, with its files in R2.
 //!
 //! `answer` checks the token, and passes on to `packages`, which has Cloudflare's cache in front of it: who has no token
-//! gets nothing from the cache either. `packages` answers from R2, and asks a Durable Object (`one`) to fetch what isn't
+//! gets nothing from the cache either. `packages` (in `packages.rs`) answers from R2, and asks a Durable Object (`one`) to fetch what isn't
 //! there. `cargo run -p muztazh-worker-build` packs it.
 
 mod answer;
+mod asked;
 mod cargo;
 mod cloudflare;
 mod fail;
+mod file;
 mod list;
 mod maven;
 mod one;
+mod packages;
 mod upstream;
 
 use std::cell::RefCell;
@@ -20,26 +23,16 @@ use muztazh_tokens::{ASK_FOR_TOKEN, Tokens, Who, asked_with, date};
 use wasm_bindgen::prelude::*;
 use web_sys::{Headers, Request, RequestInit, Response, ResponseInit, Url, console};
 
-use crate::answer::{SECONDS, X_CACHE, has_it, kept, text};
-use crate::cargo::Asked;
+use crate::answer::{X_CACHE, has_it, text};
+use crate::asked::Asked;
 use crate::cloudflare::{Context, Env, now, within};
 use crate::fail::{Fail, said};
 use crate::list::{List, Next};
-use crate::one::{file_key, key};
 
 /// Where R2 has the list of tokens, as `muztazh token` writes it. No path that a client asks for is under this name.
 const LIST: &str = "tokens";
 /// Milliseconds R2 has to give it.
 const WAIT_LIST: u32 = 3_000;
-/// Of what changes. Without the last word Cloudflare's cache would go on with an old answer for as long as `packages` has
-/// none, and nobody would see that it is old.
-fn for_now(seconds: &str) -> String {
-    format!("public, max-age={seconds}, must-revalidate")
-}
-
-/// Of a file that never changes.
-const FOR_EVER: &str = "public, max-age=31536000, immutable";
-
 /// What Cloudflare's cache calls an answer that it had.
 const FROM_CACHE: [&str; 4] = ["HIT", "REVALIDATED", "STALE", "UPDATING"];
 
@@ -57,7 +50,7 @@ pub async fn answer(request: Request, env: JsValue, context: JsValue) -> Result<
 /// The entry point behind Cloudflare's cache. Only `answer` calls it, with a path that names something.
 #[wasm_bindgen]
 pub async fn packages(request: Request, env: JsValue) -> Result<Response, JsValue> {
-    or_say(package(&request, &env.unchecked_into()).await)
+    or_say(packages::package(&request, &env.unchecked_into()).await)
 }
 
 fn or_say(response: Result<Response, Fail>) -> Result<Response, JsValue> {
@@ -186,95 +179,6 @@ async fn pass_on(request: &Request, context: &Context, asked: &Asked) -> Result<
     new.set_status(response.status());
     new.set_headers(&headers);
     Ok(Response::new_with_opt_readable_stream_and_init(response.body().as_ref(), &new)?)
-}
-
-async fn package(request: &Request, env: &Env) -> Result<Response, Fail> {
-    match Asked::read(&Url::new(&request.url())?.pathname()).ok_or(Fail::Missing)? {
-        asked @ Asked::Index(_) => index(request, env, &asked).await,
-        asked @ Asked::File { .. } => file(request, env, &asked, FOR_EVER).await,
-        Asked::Version { name, version } => {
-            // A version can be deleted and published again with another file, so the answer is as good as the index.
-            let keep = for_now("300");
-            let sha256 = checksum(env, &name, &version, "").await?;
-            let asked = Asked::File { name: name.clone(), version: version.clone(), sha256: sha256.clone() };
-            let got = file(request, env, &asked, &keep).await;
-            if !matches!(got, Err(Fail::Upstream(_))) {
-                return got;
-            }
-            // Then the index here is older than the file.
-            let newer = checksum(env, &name, &version, "?now").await?;
-            if newer == sha256 {
-                return got;
-            }
-            file(request, env, &Asked::File { name, version, sha256: newer }, &keep).await
-        }
-    }
-}
-
-/// Has a Durable Object see to it that something is in R2. Returns where that got it, and for how many seconds it is good.
-async fn see_to(env: &Env, asked: &Asked, query: &str) -> Result<(String, String), Fail> {
-    let said = env.ask_one(&asked.path(), query).await?;
-    let header = |name: &str| said.headers().get(name).map(Option::unwrap_or_default);
-    if said.status() == 204 {
-        return Ok((header(X_CACHE)?, header(SECONDS)?));
-    }
-    let text = wasm_bindgen_futures::JsFuture::from(said.text()?).await?.as_string().unwrap_or_default();
-    let why = text.trim_end().split_once(": ").map_or("", |(_, why)| why).to_owned();
-    Err(match said.status() {
-        404 => Fail::Missing,
-        502 => Fail::Upstream(why),
-        _ => Fail::Internal(why),
-    })
-}
-
-async fn index(request: &Request, env: &Env, asked: &Asked) -> Result<Response, Fail> {
-    let Asked::Index(name) = asked else { return Err(Fail::Missing) };
-    // The second time only if it is gone from R2, which the Durable Object doesn't look for.
-    for query in ["", "?now"] {
-        let (source, seconds) = see_to(env, asked, query).await?;
-        if let Some(found) = find(request, env, &key(name)).await? {
-            return Ok(kept(&found, "text/plain", &for_now(&seconds), &source)?);
-        }
-    }
-    Err(Fail::Internal(format!("the index of {name} is gone from R2")))
-}
-
-async fn file(request: &Request, env: &Env, asked: &Asked, keep: &str) -> Result<Response, Fail> {
-    let Asked::File { sha256, .. } = asked else { return Err(Fail::Missing) };
-    let mut source = "hit".to_owned();
-    for _ in 0..2 {
-        if let Some(found) = find(request, env, &file_key(sha256)).await? {
-            return Ok(kept(&found, "application/gzip", keep, &source)?);
-        }
-        source = see_to(env, asked, "").await?.0;
-    }
-    Err(Fail::Internal(format!("{sha256} is gone from R2")))
-}
-
-async fn find(request: &Request, env: &Env, key: &str) -> Result<Option<cloudflare::Kept>, JsValue> {
-    if request.method() == "HEAD" { env.files().head(key).await } else { env.files().get(key).await }
-}
-
-/// The SHA-256 the index has for a version. An index that is in R2 will do however old it is, but for `?now`. A version
-/// that isn't in it may be newer, so upstream is asked before the answer is no.
-async fn checksum(env: &Env, name: &str, version: &str, query: &str) -> Result<String, Fail> {
-    let lower = name.to_ascii_lowercase();
-    let look = async || {
-        let Some(kept) = env.files().get(&key(&lower)).await? else { return Ok(None) };
-        let text = kept.text().await?.as_string().unwrap_or_default();
-        cargo::sha256(text.as_bytes(), name, version).map_err(|why| Fail::Internal(format!("the index of {lower} in R2: {why}")))
-    };
-    if query.is_empty()
-        && let Some(sha256) = look().await?
-    {
-        return Ok(sha256);
-    }
-    let (source, _) = see_to(env, &Asked::Index(lower.clone()), "?now").await?;
-    match look().await? {
-        Some(sha256) => Ok(sha256),
-        None if source == "stale" => Err(Fail::Upstream(format!("{name} {version} isn't in the index kept here"))),
-        None => Err(Fail::Missing),
-    }
 }
 
 fn refuse(why: &str) -> Result<Response, Fail> {

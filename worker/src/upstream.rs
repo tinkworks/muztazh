@@ -3,7 +3,7 @@
 
 use std::future::Future;
 
-use js_sys::Promise;
+use js_sys::{Promise, Uint8Array};
 use wasm_bindgen::prelude::*;
 use wasm_bindgen_futures::JsFuture;
 use web_sys::{AbortController, Headers, RequestCache, RequestInit, RequestRedirect, Response};
@@ -15,6 +15,10 @@ use crate::fail::{Fail, said};
 const HEAD: u32 = 12_000;
 /// And after a failure this soon, there is time for a second try.
 const SOON: f64 = 15_000.0;
+/// Bytes a millisecond: a file that comes more slowly than this isn't waited for to its end.
+const SLOWEST: f64 = 2_500.0;
+/// Milliseconds the largest file has. Cloudflare may end a Durable Object that nobody has asked for 15 minutes.
+const LONGEST: f64 = 840_000.0;
 /// Registries ask automated clients to name themselves.
 const AGENT: &str = concat!("package-proxy/", env!("CARGO_PKG_VERSION"));
 
@@ -31,13 +35,56 @@ pub(crate) struct Known {
     pub(crate) last_modified: Option<String>,
 }
 
-/// What `with` makes of upstream's answer, a 200 or, when something was `known`, a 304. All of it has `limit`
-/// milliseconds. Tried twice: a kept connection that the other side just closed is no answer about the file.
+/// What an upstream answered.
+pub(crate) enum Got {
+    File(Response),
+    /// The copy here is current.
+    Same,
+    /// It is at this address.
+    Moved(String),
+}
+
+impl Got {
+    /// The file, where only that is an answer.
+    pub(crate) fn file(self, url: &str) -> Result<Response, Fail> {
+        match self {
+            Got::File(response) => Ok(response),
+            Got::Same => Err(Fail::Upstream(format!("{url}: not modified, though nothing was named"))),
+            Got::Moved(to) => Err(sent_on(url, &to)),
+        }
+    }
+}
+
+pub(crate) fn sent_on(url: &str, to: &str) -> Fail {
+    Fail::Upstream(format!("{url}: sent on to {to}"))
+}
+
+/// How long upstream says its answer is.
+pub(crate) fn length(response: &Response) -> Result<Option<f64>, JsValue> {
+    Ok(response.headers().get("content-length")?.and_then(|length| length.parse().ok()))
+}
+
+/// All of an answer that isn't large.
+pub(crate) async fn body(url: &str, response: &Response, max: u32) -> Result<Vec<u8>, Fail> {
+    let cut_off = |error: JsValue| Fail::Upstream(format!("{url}: cut off: {}", said(&error)));
+    let many = || Fail::Upstream(format!("{url}: over {max} bytes"));
+    // Before it is in memory, where the length is said.
+    if length(response)?.is_some_and(|length| length > f64::from(max)) {
+        return Err(many());
+    }
+    let bytes = Uint8Array::new(&JsFuture::from(response.array_buffer()?).await.map_err(cut_off)?);
+    if bytes.length() > max {
+        return Err(many());
+    }
+    Ok(bytes.to_vec())
+}
+
+/// What `with` makes of upstream's answer. All of it has `limit` milliseconds, and a large file more. Tried twice: a kept connection that the other side just closed is no answer about the file.
 pub(crate) async fn get<T, F: Future<Output = Result<T, Fail>>>(
     url: &str,
     known: &Known,
     limit: u32,
-    with: impl Fn(Response) -> F,
+    with: impl Fn(Got) -> F,
 ) -> Result<T, Fail> {
     let start = now();
     match once(url, known, limit, &with).await {
@@ -46,12 +93,7 @@ pub(crate) async fn get<T, F: Future<Output = Result<T, Fail>>>(
     }
 }
 
-async fn once<T, F: Future<Output = Result<T, Fail>>>(
-    url: &str,
-    known: &Known,
-    limit: u32,
-    with: impl Fn(Response) -> F,
-) -> Result<T, Fail> {
+async fn once<T, F: Future<Output = Result<T, Fail>>>(url: &str, known: &Known, limit: u32, with: impl Fn(Got) -> F) -> Result<T, Fail> {
     let (headers, how, stop) = (Headers::new()?, RequestInit::new(), AbortController::new()?);
     headers.set("user-agent", AGENT)?;
     // What is hashed, and how long it is said to be, is the file itself.
@@ -73,16 +115,18 @@ async fn once<T, F: Future<Output = Result<T, Fail>>>(
     let failed = |error: JsValue| Fail::Upstream(format!("{url}: {}", said(&error)));
     let response = within(HEAD, JsFuture::from(ask(url, &how))).await?.ok_or_else(|| late(HEAD))?.map_err(failed)?;
     let response: Response = response.unchecked_into();
-    match response.status() {
-        200 => {}
-        304 if known.etag.is_some() || known.last_modified.is_some() => {}
+    #[expect(clippy::cast_possible_truncation, clippy::cast_sign_loss, reason = "at most `LONGEST`")]
+    let limit = length(&response)?.map_or(limit, |length| (f64::from(limit) + length / SLOWEST).clamp(0.0, LONGEST) as u32);
+    let got = match response.status() {
+        200 => Got::File(response),
+        304 if known.etag.is_some() || known.last_modified.is_some() => Got::Same,
         // 451: taken down. To a client it isn't there either.
         404 | 410 | 451 => return Err(Fail::Missing),
-        status @ 300..400 => {
-            let to = response.headers().get("location")?.unwrap_or_default();
-            return Err(Fail::Upstream(format!("{url}: {status}, sent on to {to}")));
-        }
+        status @ (301 | 302 | 303 | 307 | 308) => match response.headers().get("location")? {
+            Some(to) => Got::Moved(to),
+            None => return Err(Fail::Upstream(format!("{url}: {status}, and to nowhere"))),
+        },
         status => return Err(Fail::Upstream(format!("{url}: {status}"))),
-    }
-    within(limit, with(response)).await?.ok_or_else(|| late(limit))?
+    };
+    within(limit, with(got)).await?.ok_or_else(|| late(limit))?
 }

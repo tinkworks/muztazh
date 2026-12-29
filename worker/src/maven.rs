@@ -3,8 +3,14 @@
 
 use muztazh_tokens::is_sha256;
 
+use crate::cloudflare::Env;
+use crate::fail::Fail;
+use crate::upstream;
+
 /// The list of an artifact's versions. It changes, and nothing else does.
 const METADATA: &str = "maven-metadata.xml";
+/// The longest path. R2 takes names of 1,024 bytes.
+const MAX_PATH: usize = 960;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Sum {
@@ -24,6 +30,21 @@ impl Sum {
             Sum::Sha256 => ".sha256",
             Sum::Sha512 => ".sha512",
             Sum::Md5 => ".md5",
+        }
+    }
+
+    /// Its name in R2.
+    pub(crate) fn name(self) -> &'static str {
+        &self.suffix()[1..]
+    }
+
+    /// Its name in JavaScript.
+    pub(crate) fn algorithm(self) -> &'static str {
+        match self {
+            Sum::Sha1 => "SHA-1",
+            Sum::Sha256 => "SHA-256",
+            Sum::Sha512 => "SHA-512",
+            Sum::Md5 => "MD5",
         }
     }
 
@@ -58,7 +79,7 @@ fn kind(path: &str) -> Option<Kind> {
     let good = |part: &str| {
         !part.is_empty() && part != "." && part != ".." && part.bytes().all(|b| b.is_ascii_alphanumeric() || b"._-+~".contains(&b))
     };
-    if path.len() > 1024 || !path.split('/').all(good) {
+    if path.len() > MAX_PATH || !path.split('/').all(good) {
         return None;
     }
     let (sum, plain) = match Sum::ALL.into_iter().find_map(|sum| Some((sum, path.strip_suffix(sum.suffix())?))) {
@@ -140,6 +161,43 @@ impl Asked {
     pub(crate) fn path(&self) -> String {
         format!("/maven/{}/{}", self.repo.name(), self.path)
     }
+
+    /// Where R2 has it.
+    pub(crate) fn key(&self) -> String {
+        format!("maven/{}/{}", self.repo.name(), self.path)
+    }
+
+    /// What this is the checksum of.
+    pub(crate) fn of(&self) -> Asked {
+        let (path, kind) = match self.kind {
+            Kind::Sum(sum) => (self.path.strip_suffix(sum.suffix()), Kind::File),
+            Kind::MetadataSum(sum) => (self.path.strip_suffix(sum.suffix()), Kind::Metadata),
+            kind => (None, kind),
+        };
+        Asked { repo: self.repo, path: path.unwrap_or(&self.path).to_owned(), kind }
+    }
+
+    pub(crate) fn url(&self, env: &Env) -> Result<String, Fail> {
+        let (setting, otherwise) = self.repo.setting();
+        Ok(format!("{}/{}", env.base(setting, otherwise)?, self.path.replace('+', "%2B")))
+    }
+
+    /// The repository that this one sends on to. Only to the same path of another one here: an answer doesn't pick the
+    /// host that is asked.
+    pub(crate) fn sent_on(&self, env: &Env, to: &str) -> Result<Repo, Fail> {
+        for repo in Repo::ALL.into_iter().filter(|repo| *repo != self.repo) {
+            if (Asked { repo, ..self.clone() }).url(env)? == to {
+                return Ok(repo);
+            }
+        }
+        Err(upstream::sent_on(&self.url(env)?, to))
+    }
+}
+
+/// Whether this is a list of versions, or why not: an error page must not become one.
+pub(crate) fn check(text: &[u8]) -> Result<(), String> {
+    let has = |part: &[u8]| text.windows(part.len()).any(|w| w == part);
+    if has(b"<metadata") && has(b"</metadata>") { Ok(()) } else { Err("not a list of versions".to_owned()) }
 }
 
 /// The SHA-256 in an address where the plugin portal keeps `path`, or `None` if it isn't one:
@@ -171,7 +229,7 @@ mod tests {
         ] {
             assert_eq!(kind(path), Some(want), "{path}");
         }
-        let long = format!("a/b/1/{}", "x".repeat(1024));
+        let long = format!("a/b/1/{}", "x".repeat(MAX_PATH));
         for bad in [
             "",
             "/",

@@ -2,15 +2,17 @@
 //!
 //! Gradle is the one on the `PATH`, or `$GRADLE`. GitHub's runners have it.
 
-#[expect(dead_code, reason = "some of it is for the Worker's tests")]
+#[expect(dead_code, reason = "some of it is for the other formats' tests")]
 mod support;
 
 use std::path::PathBuf;
 use std::process::{Command, Output};
+use std::time::{Duration, Instant};
 
 use sha1::Sha1;
 use sha2::{Digest as _, Sha256};
-use support::{Answer, Mood, Muztazh, Registry, files_in, scratch};
+use support::worker::Worker;
+use support::{Answer, Mood, Registry, scratch};
 
 const POM: &str = "org/example/tiny/1.0/tiny-1.0.pom";
 const JAR: &str = "org/example/tiny/1.0/tiny-1.0.jar";
@@ -31,6 +33,11 @@ fn list(versions: &[&str]) -> String {
         "<?xml version=\"1.0\"?>\n<metadata><groupId>org.example</groupId><artifactId>tiny</artifactId>\
          <versioning><versions><version>{versions}</version></versions></versioning></metadata>\n"
     )
+}
+
+/// A file with its checksum in the header of the answer, as Maven Central has it.
+fn put(registry: &Registry, path: &str, content: &str) {
+    registry.put_with(&format!("/{path}"), content, &format!("x-checksum-sha1: {}\r\n", sha1(content)));
 }
 
 /// Maven Central with one package, Google's repository with nothing, and the plugin portal with one plugin.
@@ -84,11 +91,15 @@ impl World {
         self.plugin_files.put(&kept, content);
     }
 
-    fn muztazh(&self, args: &[&str]) -> Muztazh {
-        let mut all = vec!["--maven-central", &self.central.url, "--maven-google", &self.google.url, "--maven-plugins", &self.plugins.url];
-        all.extend(["--maven-plugin-files", &self.plugin_files.url]);
-        all.extend(args);
-        Muztazh::start(&self.dir.join("store"), &all)
+    fn worker(&self, settings: &[(&str, &str)]) -> Worker {
+        let mut all = vec![("MAVEN_CENTRAL", self.central.url.as_str()), ("MAVEN_GOOGLE", &self.google.url)];
+        all.extend([("MAVEN_PLUGINS", self.plugins.url.as_str()), ("MAVEN_PLUGIN_FILES", &self.plugin_files.url)]);
+        all.extend(settings);
+        Worker::start(&self.dir, &all)
+    }
+
+    fn send_on(&self, path: &str, to: &str) {
+        self.plugins.put_with(&format!("/{path}"), "", &format!("location: {to}\r\n"));
     }
 
     fn mood(&self, mood: Mood) {
@@ -98,7 +109,7 @@ impl World {
     }
 
     /// Runs Gradle as on a new machine where only `muztazh setup gradle` was run.
-    fn gradle(&self, name: &str, muztazh: &Muztazh, token: Option<&str>) -> (Output, PathBuf) {
+    fn gradle(&self, name: &str, worker: &Worker) -> (Output, PathBuf) {
         let (home, app) = (self.dir.join(name).join("home"), self.dir.join(name).join("app"));
         std::fs::create_dir_all(&app).unwrap();
         passed(&Command::new(env!("CARGO_BIN_EXE_muztazh")).args(["setup", "gradle", "--home"]).arg(&home).output().unwrap());
@@ -120,13 +131,10 @@ impl World {
             .env("GRADLE_USER_HOME", &home)
             // The same settings as the client process, or it starts a second one to run the build.
             .env("JAVA_OPTS", "-Xmx512m -XX:MaxMetaspaceSize=384m")
-            .env("MUZTAZH_URL", format!("http://{}", muztazh.address))
-            .env_remove("MUZTAZH_TOKEN")
+            .env("MUZTAZH_URL", format!("http://{}", worker.muztazh.address))
+            .env("MUZTAZH_TOKEN", worker.token.trim_start_matches("Bearer "))
             .env_remove("GRADLE_OPTS");
         std::fs::write(home.join("gradle.properties"), "org.gradle.jvmargs=-Xmx512m -XX:MaxMetaspaceSize=384m\n").unwrap();
-        if let Some(token) = token {
-            command.env("MUZTAZH_TOKEN", token);
-        }
         (command.output().expect("run gradle: install it, or name it in $GRADLE"), app.join("got/tiny-1.0.jar"))
     }
 }
@@ -135,15 +143,16 @@ fn passed(out: &Output) {
     assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
 }
 
-fn get(muztazh: &Muztazh, repo: &str, path: &str) -> Answer {
-    muztazh.get(&format!("/maven/{repo}/{path}"), &[])
+fn get(worker: &Worker, repo: &str, path: &str) -> Answer {
+    worker.get(&format!("/maven/{repo}/{path}"))
 }
 
 #[test]
-fn gradle_builds_through_it_and_the_second_fetch_is_from_the_cache() {
+fn gradle_builds_through_it_and_the_second_fetch_is_from_r2() {
     let world = world("maven-second-fetch");
-    let muztazh = world.muztazh(&[]);
-    let (out, jar) = world.gradle("first", &muztazh, None);
+    let worker = world.worker(&[]);
+    assert_eq!(worker.muztazh.get(&format!("/maven/central/{JAR}"), &[]).status, 401);
+    let (out, jar) = world.gradle("first", &worker);
     passed(&out);
     assert_eq!(std::fs::read_to_string(jar).unwrap(), JAR_TEXT);
     assert_eq!(world.central.asked(&format!("/{JAR}")), 1);
@@ -154,32 +163,20 @@ fn gradle_builds_through_it_and_the_second_fetch_is_from_the_cache() {
     world.mood(Mood::Down);
     let asked = || [&world.central, &world.google, &world.plugins, &world.plugin_files].map(Registry::asked_at_all);
     let before = asked();
-    let (out, jar) = world.gradle("second", &muztazh, None);
+    let (out, jar) = world.gradle("second", &worker);
     passed(&out);
     assert_eq!(std::fs::read_to_string(jar).unwrap(), JAR_TEXT);
     assert_eq!(asked(), before);
 }
 
 #[test]
-fn gradle_sends_its_token() {
-    let world = world("maven-token");
-    let tokens = world.dir.join("tokens");
-    std::fs::write(&tokens, format!("laptop {:x} 9999-12-31\n", Sha256::digest("for-this-test"))).unwrap();
-    let muztazh = world.muztazh(&["--tokens", tokens.to_str().unwrap()]);
-    assert_eq!(get(&muztazh, "central", JAR).status, 401);
-    let (out, jar) = world.gradle("app", &muztazh, Some("for-this-test"));
-    passed(&out);
-    assert_eq!(std::fs::read_to_string(jar).unwrap(), JAR_TEXT);
-}
-
-#[test]
 fn a_file_is_checked_against_whichever_checksum_there_is() {
     let world = world("maven-checksums");
-    let muztazh = world.muztazh(&[]);
+    let worker = world.worker(&[]);
     let sha256 = |text: &str| format!("{:x}", Sha256::digest(text));
     let sha512 = |text: &str| format!("{:x}", sha2::Sha512::digest(text));
     // Named by the header alone, as Maven Central does; no second request is made.
-    world.central.put_with("/a/b/1/header.jar", "x", &format!("x-checksum-sha1: {}\r\n", sha1("x")));
+    put(&world.central, "a/b/1/header.jar", "x");
     world.central.put_with("/a/b/1/bad-header.jar", "x", &format!("x-checksum-sha1: {}\r\n", sha1("y")));
     for (file, suffix, sum) in [
         ("sha1.jar", "sha1", sha1("x")),
@@ -195,96 +192,126 @@ fn a_file_is_checked_against_whichever_checksum_there_is() {
     }
     world.central.put("/a/b/1/bad-none.jar", "x");
     for file in ["header", "sha1", "sha256", "sha512"] {
-        let answer = get(&muztazh, "central", &format!("a/b/1/{file}.jar"));
+        let answer = get(&worker, "central", &format!("a/b/1/{file}.jar"));
         assert_eq!((answer.status, &answer.body[..]), (200, &b"x"[..]), "{file}");
-        assert_eq!(answer.header("cache-control"), "public, max-age=31536000, immutable");
+        assert_eq!(answer.header("cache-control"), "private, max-age=31536000, immutable");
+        assert_eq!(answer.header("content-type"), "application/java-archive");
     }
     assert_eq!(world.central.asked("/a/b/1/header.jar.sha1"), 0);
     for file in ["bad-header", "bad-sha1", "bad-sha256", "bad-sha512", "bad-page", "bad-none"] {
-        assert_eq!(get(&muztazh, "central", &format!("a/b/1/{file}.jar")).status, 502, "{file}");
+        assert_eq!(get(&worker, "central", &format!("a/b/1/{file}.jar")).status, 502, "{file}");
     }
-    let store = world.dir.join("store");
-    assert_eq!((files_in(&store.join("blobs")), files_in(&store.join("incoming"))), (1, 0));
+    let names = ["header", "sha1", "sha256", "sha512"].map(|file| format!("maven/central/a/b/1/{file}.jar"));
+    assert_eq!(worker.r2.keys("maven/"), names);
 }
 
 #[test]
 fn a_list_of_versions_is_checked_when_due_and_its_checksum_fits_it() {
     let world = world("maven-list");
-    let muztazh = world.muztazh(&["--index-ttl", "0"]);
-    let first = get(&muztazh, "central", LIST);
-    assert_eq!((first.status, first.header("x-cache"), first.header("cache-control")), (200, "miss", "public, max-age=0"));
-    assert_eq!(get(&muztazh, "central", LIST).header("x-cache"), "checked");
+    let worker = world.worker(&[("INDEX_SECONDS", "0")]);
+    let first = get(&worker, "central", LIST);
+    assert_eq!((first.status, first.header("x-cache")), (200, "miss"));
+    assert_eq!(first.header("cache-control"), "private, max-age=0, must-revalidate");
+    assert_eq!(get(&worker, "central", LIST).header("x-cache"), "checked");
     // Upstream's own checksum may be of another version of the list, so it isn't asked for.
     world.central.put(&format!("/{LIST}.sha1"), sha1("of another version"));
     let newer = list(&["1.0", "1.1"]);
     world.central.put(&format!("/{LIST}"), newer.clone());
-    assert_eq!(get(&muztazh, "central", &format!("{LIST}.sha1")).body, sha1(&newer).as_bytes());
-    assert_eq!(get(&muztazh, "central", &format!("{LIST}.md5")).status, 404);
+    assert_eq!(get(&worker, "central", &format!("{LIST}.sha1")).body, sha1(&newer).as_bytes());
+    let sha512 = format!("{:x}", sha2::Sha512::digest(&newer));
+    assert_eq!(get(&worker, "central", &format!("{LIST}.sha512")).body, sha512.as_bytes());
     assert_eq!(world.central.asked(&format!("/{LIST}.sha1")), 0);
     // Damaged on the way, which the header of the same answer shows.
     world.central.put_with(&format!("/{LIST}"), list(&["6.6"]), &format!("x-checksum-sha1: {}\r\n", sha1(&newer)));
-    assert_eq!(get(&muztazh, "central", LIST).body, newer.as_bytes());
+    let damaged = get(&worker, "central", LIST);
+    assert_eq!((damaged.header("x-cache"), &damaged.body[..]), ("stale", newer.as_bytes()));
+}
+
+#[test]
+fn an_error_page_is_no_list_of_versions() {
+    let world = world("maven-error-page");
+    let worker = world.worker(&[("INDEX_SECONDS", "0")]);
+    let first = get(&worker, "central", LIST);
     world.central.put(&format!("/{LIST}"), "<html>Back soon</html>");
-    let stale = get(&muztazh, "central", LIST);
-    assert_eq!((stale.status, stale.header("x-cache"), &stale.body[..]), (200, "stale", newer.as_bytes()));
+    let stale = get(&worker, "central", LIST);
+    assert_eq!((stale.status, stale.header("x-cache"), &stale.body), (200, "stale", &first.body));
 }
 
 #[test]
 fn not_there_is_kept_for_a_while_and_an_upstream_that_is_down_is_never_not_there() {
     let world = world("maven-missing");
-    let muztazh = world.muztazh(&[]);
-    for _ in 0..3 {
-        let answer = get(&muztazh, "google", JAR);
-        assert_eq!((answer.status, answer.header("cache-control")), (404, "no-store"));
+    let worker = world.worker(&[]);
+    for source in ["miss", "hit", "hit"] {
+        let answer = get(&worker, "google", JAR);
+        assert_eq!((answer.status, answer.header("x-cache")), (404, source));
+        let keep = answer.header("cache-control");
+        assert!(keep.starts_with("private, max-age=") && keep.ends_with(", must-revalidate"), "{keep}");
     }
     assert_eq!(world.google.asked(&format!("/{JAR}")), 1);
-    drop(muztazh);
+    drop(worker);
 
+    let worker = world.worker(&[("INDEX_SECONDS", "0")]);
+    for path in [JAR, POM] {
+        assert_eq!(get(&worker, "google", path).status, 404);
+    }
     // Due again: a file published since then is found.
-    let muztazh = world.muztazh(&["--index-ttl", "0"]);
-    world.google.put_with(&format!("/{JAR}"), "x", &format!("x-checksum-sha1: {}\r\n", sha1("x")));
-    assert_eq!(get(&muztazh, "google", JAR).status, 200);
-    assert_eq!(get(&muztazh, "google", POM).status, 404);
+    put(&world.google, JAR, "x");
+    assert_eq!(get(&worker, "google", JAR).body, b"x");
     world.mood(Mood::Down);
-    assert_eq!(get(&muztazh, "google", POM).status, 404, "it said so not long ago");
-    assert_eq!(get(&muztazh, "google", "org/example/tiny/1.0/tiny-1.0.module").status, 502, "it was never asked about this one");
-    drop(muztazh);
-    let strict = world.muztazh(&["--index-ttl", "0", "--stale-limit", "0"]);
-    assert_eq!(get(&strict, "google", POM).status, 502);
+    let old = get(&worker, "google", POM);
+    assert_eq!((old.status, old.header("x-cache")), (404, "stale"), "it said so not long ago");
+    let never = get(&worker, "google", "org/example/tiny/1.0/tiny-1.0.module");
+    assert_eq!((never.status, never.header("cache-control")), (502, "no-store"), "it was never asked about this one");
+    drop(worker);
+
+    let strict = world.worker(&[("INDEX_SECONDS", "0"), ("STALE_SECONDS", "0")]);
+    world.mood(Mood::Well);
+    assert_eq!((get(&strict, "google", POM).status, get(&strict, "google", JAR).status), (404, 200));
+    world.mood(Mood::Down);
+    assert_eq!(get(&strict, "google", POM).status, 502, "it may have been published since");
     assert_eq!(get(&strict, "google", JAR).status, 200, "a file never gets old");
 }
 
 #[test]
 fn the_plugin_portal_sends_on_to_central_and_to_nowhere_else() {
     let world = world("maven-sent-on");
-    let muztazh = world.muztazh(&[]);
-    world.plugins.put_with(&format!("/{JAR}"), "", &format!("location: {}/{JAR}\r\n", world.central.url));
-    assert_eq!(get(&muztazh, "gradle-plugins", JAR).body, JAR_TEXT.as_bytes());
+    let worker = world.worker(&[("INDEX_SECONDS", "0"), ("STALE_SECONDS", "0")]);
+    for path in [JAR, LIST] {
+        world.send_on(path, &format!("{}/{path}", world.central.url));
+    }
+    assert_eq!(get(&worker, "gradle-plugins", JAR).body, JAR_TEXT.as_bytes());
     // The same file: Central isn't asked again, nor is the portal.
-    assert_eq!(get(&muztazh, "central", JAR).header("x-cache"), "hit");
+    assert_eq!(get(&worker, "central", JAR).header("x-cache"), "hit");
+    assert_eq!(get(&worker, "gradle-plugins", JAR).header("x-cache"), "hit");
     assert_eq!((world.central.asked(&format!("/{JAR}")), world.plugins.asked(&format!("/{JAR}"))), (1, 1));
-    drop(muztazh);
+    let list = get(&worker, "gradle-plugins", LIST);
+    assert_eq!(list.body, get(&worker, "central", LIST).body);
+    assert_eq!(get(&worker, "gradle-plugins", &format!("{LIST}.sha1")).body, format!("{:x}", Sha1::digest(&list.body)).as_bytes());
 
     // What was found that way is served however old the portal's answer is.
-    let strict = world.muztazh(&["--index-ttl", "0", "--stale-limit", "0"]);
     world.mood(Mood::Down);
-    assert_eq!(get(&strict, "gradle-plugins", JAR).status, 200);
+    assert_eq!(get(&worker, "gradle-plugins", JAR).status, 200);
+    assert_eq!(get(&worker, "gradle-plugins", LIST).status, 502);
     world.mood(Mood::Well);
 
     let stranger = Registry::start();
-    stranger.put_with(&format!("/{POM}"), "x", &format!("x-checksum-sha1: {}\r\n", sha1("x")));
-    world.plugins.put_with(&format!("/{POM}"), "", &format!("location: {}/{POM}\r\n", stranger.url));
-    assert_eq!(get(&strict, "gradle-plugins", POM).status, 502);
+    put(&stranger, POM, "x");
+    world.send_on(POM, &format!("{}/{POM}", stranger.url));
+    assert_eq!(get(&worker, "gradle-plugins", POM).status, 502);
     // Nor to another path of a repository that is known.
-    world.plugins.put_with(&format!("/{POM}"), "", &format!("location: {}/{JAR}\r\n", world.central.url));
-    assert_eq!(get(&strict, "gradle-plugins", POM).status, 502);
+    world.send_on(POM, &format!("{}/{JAR}", world.central.url));
+    assert_eq!(get(&worker, "gradle-plugins", POM).status, 502);
     assert_eq!(stranger.asked_at_all(), 0);
+    // It is there at Central, but not what the portal said a while ago.
+    let later = "org/example/later/1.0/later-1.0.jar";
+    world.send_on(later, &format!("{}/{later}", world.central.url));
+    assert_eq!(get(&worker, "gradle-plugins", later).status, 404);
 }
 
 #[test]
 fn paths_that_name_no_file_ask_nobody() {
     let world = world("maven-paths");
-    let muztazh = world.muztazh(&[]);
+    let worker = world.worker(&[]);
     for path in [
         "/maven/",
         "/maven/central",
@@ -294,7 +321,7 @@ fn paths_that_name_no_file_ask_nobody() {
         "/maven/central/org/example/%2e%2e/1.0/tiny.jar",
         "/maven/central/org/example/tiny/1.0-SNAPSHOT/tiny-1.0-SNAPSHOT.jar",
     ] {
-        assert_eq!(muztazh.get(path, &[]).status, 404, "{path}");
+        assert_eq!(worker.get(path).status, 404, "{path}");
     }
     assert_eq!(world.central.asked_at_all(), 0);
 }
@@ -302,137 +329,122 @@ fn paths_that_name_no_file_ask_nobody() {
 #[test]
 fn many_at_once_are_one_fetch() {
     let world = world("maven-at-once");
-    let muztazh = world.muztazh(&[]);
+    let worker = world.worker(&[]);
     world.central.hold(true);
-    std::thread::scope(|scope| {
-        let asking: Vec<_> = (0..40).map(|_| scope.spawn(|| get(&muztazh, "central", JAR))).collect();
-        while world.central.asked(&format!("/{JAR}")) == 0 {
-            std::thread::yield_now();
-        }
-        world.central.hold(false);
-        for answer in asking {
-            assert_eq!(answer.join().unwrap().body, JAR_TEXT.as_bytes());
-        }
-    });
+    let asking: Vec<_> = (0..40).map(|_| worker.begin("GET", &format!("/maven/central/{JAR}"), &[])).collect();
+    while world.central.asked(&format!("/{JAR}")) == 0 {
+        std::thread::yield_now();
+    }
+    world.central.hold(false);
+    for answer in asking {
+        assert_eq!(answer.end().body, JAR_TEXT.as_bytes());
+    }
     assert_eq!(world.central.asked(&format!("/{JAR}")), 1);
 }
 
 #[test]
 fn a_file_cut_off_halfway_is_an_error_and_not_kept() {
     let world = world("maven-cut-off");
-    let muztazh = world.muztazh(&[]);
+    let worker = world.worker(&[]);
     world.central.mood(Mood::CutsOff);
-    assert_eq!(get(&muztazh, "central", JAR).status, 502);
-    let store = world.dir.join("store");
-    assert_eq!((files_in(&store.join("blobs")), files_in(&store.join("incoming"))), (0, 0));
+    assert_eq!(get(&worker, "central", JAR).status, 502);
+    assert_eq!(worker.r2.keys("maven/"), [""; 0]);
     world.central.mood(Mood::Well);
-    assert_eq!(get(&muztazh, "central", JAR).body, JAR_TEXT.as_bytes());
+    assert_eq!(get(&worker, "central", JAR).body, JAR_TEXT.as_bytes());
 }
 
 #[test]
 fn a_plugins_files_come_from_where_the_portal_keeps_them_and_only_with_the_hash_it_names() {
     let world = world("maven-plugin-files");
-    let muztazh = world.muztazh(&[]);
+    let worker = world.worker(&[]);
     let jar = format!("{PLUGIN}/hello-1.0.jar");
-    assert_eq!(get(&muztazh, "gradle-plugins", &jar).body, EMPTY_ZIP);
-    assert_eq!(get(&muztazh, "gradle-plugins", &jar).header("x-cache"), "hit");
+    assert_eq!(get(&worker, "gradle-plugins", &jar).body, EMPTY_ZIP);
+    assert_eq!(get(&worker, "gradle-plugins", &jar).header("x-cache"), "hit");
     let other = |content: &str, hash: &str, dir: &str| {
         let kept = format!("/{dir}/{:x}/hello-1.0.jar.asc", Sha256::digest(hash));
         world.plugin_files.put(&kept, content);
-        world.plugins.put_with(&format!("/{jar}.asc"), "", &format!("location: {}{kept}\r\n", world.plugin_files.url));
-        get(&muztazh, "gradle-plugins", &format!("{jar}.asc")).status
+        world.send_on(&format!("{jar}.asc"), &format!("{}{kept}", world.plugin_files.url));
+        get(&worker, "gradle-plugins", &format!("{jar}.asc")).status
     };
     assert_eq!(other("x", "y", "org.example.hello/hello/1.0"), 502, "not the content that the hash is of");
     assert_eq!(other("x", "x", "org.example.other/hello/1.0"), 502, "another package's");
     assert_eq!(other("x", "x", "org.example.hello/hello/1.0"), 200);
+    world.plugin_files.mood(Mood::Down);
+    assert_eq!(get(&worker, "gradle-plugins", MARKER).status, 200, "the portal is asked while its file host is down");
 }
 
 #[test]
 fn a_checksum_fits_the_file_here() {
     let world = world("maven-sums");
-    let muztazh = world.muztazh(&[]);
+    let worker = world.worker(&[]);
     // Upstream's is passed on while the file isn't here, and not for longer.
-    world.central.put(&format!("/{JAR}.sha256"), "0".repeat(64));
-    assert_eq!(get(&muztazh, "central", &format!("{JAR}.sha256")).body, "0".repeat(64).as_bytes());
-    assert_eq!(get(&muztazh, "central", JAR).status, 200);
-    let sum = get(&muztazh, "central", &format!("{JAR}.sha256"));
-    assert_eq!(sum.body, format!("{:x}", Sha256::digest(JAR_TEXT)).as_bytes());
+    let sum = || get(&worker, "central", &format!("{JAR}.sha1")).body;
+    world.central.put(&format!("/{JAR}.sha1"), "0".repeat(40));
+    assert_eq!(sum(), "0".repeat(40).as_bytes());
+    put(&world.central, JAR, JAR_TEXT);
+    assert_eq!(get(&worker, "central", JAR).status, 200);
+    assert_eq!(sum(), sha1(JAR_TEXT).as_bytes());
+    // R2 has none of these, so its repository is asked.
+    assert_eq!(get(&worker, "central", &format!("{JAR}.sha256")).status, 404);
+    world.central.put(&format!("/{POM}.md5"), "<html>Back soon</html>");
+    assert_eq!(get(&worker, "central", &format!("{POM}.md5")).status, 502);
 }
 
-#[test]
-fn the_portals_no_such_file_gets_no_older_than_a_day() {
-    let world = world("maven-portal-missing");
-    let muztazh = world.muztazh(&["--index-ttl", "0"]);
-    let path = "org/example/later/1.0/later-1.0.jar";
-    world.plugins.put_with(&format!("/{path}"), "", &format!("location: {}/{path}\r\n", world.central.url));
-    assert_eq!(get(&muztazh, "gradle-plugins", path).status, 404);
-    world.plugins.mood(Mood::Down);
-    assert_eq!(get(&muztazh, "gradle-plugins", path).status, 404, "the portal said so not long ago");
-    // Two days later.
-    let dir = world.dir.join("store/records/maven/gradle-plugins");
-    let dir = std::fs::read_dir(dir).unwrap().next().unwrap().unwrap().path();
-    let record = std::fs::read_dir(dir).unwrap().next().unwrap().unwrap().path();
-    let mut note: serde_json::Value = serde_json::from_slice(&std::fs::read(&record).unwrap()).unwrap();
-    note["checked"] = (note["checked"].as_u64().unwrap() - 2 * 24 * 3600).into();
-    std::fs::write(&record, note.to_string()).unwrap();
-    assert_eq!(get(&muztazh, "gradle-plugins", path).status, 502, "it may have been published since");
-}
-
-#[test]
-fn the_portal_is_asked_while_its_file_host_is_down() {
-    let world = world("maven-file-host-down");
-    let muztazh = world.muztazh(&["--index-ttl", "0"]);
-    world.plugins.put(&format!("/{LIST}"), list(&["1.0"]));
-    assert_eq!(get(&muztazh, "gradle-plugins", LIST).header("x-cache"), "miss");
-    world.plugin_files.mood(Mood::Down);
-    assert_eq!(get(&muztazh, "gradle-plugins", &format!("{PLUGIN}/hello-1.0.jar")).status, 502);
-    assert_eq!(get(&muztazh, "gradle-plugins", LIST).header("x-cache"), "checked");
-}
+const LARGE: &str = "org/example/large/1.0/large-1.0.jar";
 
 #[test]
 fn a_large_file_is_sent_while_it_arrives_and_its_end_only_when_it_is_right() {
     let world = world("maven-large");
-    let muztazh = world.muztazh(&[]);
+    let worker = world.worker(&[("SLOW_SECONDS", "1")]);
     let large = "a large jar ".repeat(100_000);
-    let (right, wrong) = ("org/example/large/1.0/large-1.0.jar", "org/example/large/1.1/large-1.1.jar");
-    for (path, sum) in [(right, sha1(&large)), (wrong, sha1("another"))] {
-        world.central.put(&format!("/{path}"), large.as_str());
-        world.central.put(&format!("/{path}.sha1"), sum);
+    let wrong = "org/example/large/1.1/large-1.1.jar";
+    for (path, sum) in [(LARGE, sha1(&large)), (wrong, sha1("another"))] {
+        world.central.put_with(&format!("/{path}"), large.as_str(), &format!("x-checksum-sha1: {sum}\r\n"));
     }
     world.central.mood(Mood::Pauses);
-    let mut asked = [right, wrong].map(|path| muztazh.begin("GET", &format!("/maven/central/{path}"), &[]));
+    let mut asked = [LARGE, wrong].map(|path| worker.begin("GET", &format!("/maven/central/{path}"), &[]));
     for begun in &mut asked {
         begun.wait_for(200_000);
     }
+    assert_eq!(worker.r2.keys("maven/"), [""; 0]);
     world.central.mood(Mood::Well);
     let [got_right, got_wrong] = asked.map(support::Begun::end);
     assert_eq!((got_right.status, got_right.header("x-cache"), got_right.header("etag")), (200, "miss", ""));
+    assert_eq!((got_right.header("x-keep"), got_right.header("content-length")), ("200 no-store", large.len().to_string().as_str()));
     assert!(got_right.body == large.as_bytes(), "{} bytes", got_right.body.len());
     assert!(got_wrong.body.len() <= large.len() - (64 << 10), "{} bytes", got_wrong.body.len());
     assert_eq!(got_wrong.header("content-length"), large.len().to_string());
-    // A `miss` still, if the fetch hasn't quite ended, but not another one.
-    assert!(get(&muztazh, "central", right).body == large.as_bytes());
-    assert_eq!(world.central.asked(&format!("/{right}")), 1);
-    assert_eq!(get(&muztazh, "central", wrong).status, 502);
+    // Once for R2, and once for the client that couldn't wait.
+    assert!(get(&worker, "central", LARGE).body == large.as_bytes());
+    assert_eq!(world.central.asked(&format!("/{LARGE}")), 2);
+    assert_eq!(get(&worker, "central", wrong).status, 502);
+    assert_eq!(worker.r2.keys("maven/"), [format!("maven/central/{LARGE}")]);
 }
 
 #[test]
-fn a_plugins_large_file_is_sent_while_it_arrives() {
+fn a_plugins_large_file_is_sent_while_it_arrives_and_one_cut_off_has_no_end() {
     let world = world("maven-large-plugin");
-    let muztazh = world.muztazh(&[]);
+    let worker = world.worker(&[("SLOW_SECONDS", "1")]);
     let large = b"a large plugin ".repeat(100_000);
-    world.put_plugin("hello-1.0.jar", &large);
-    world.plugin_files.mood(Mood::Pauses);
-    let path = format!("{PLUGIN}/hello-1.0.jar");
-    let ask = format!("/maven/gradle-plugins/{path}");
-    let mut part = muztazh.begin("GET", &ask, &[("range", "bytes=0-9")]);
-    let mut begun = muztazh.begin("GET", &ask, &[]);
-    begun.wait_for(200_000);
-    assert!(part.is_silent());
-    world.plugin_files.mood(Mood::Well);
-    let answer = begun.end();
-    assert!(answer.status == 200 && answer.body == large, "{} bytes", answer.body.len());
-    assert_eq!(part.end().body, &large[..10]);
-    assert!(get(&muztazh, "gradle-plugins", &path).body == large);
-    assert_eq!(world.plugin_files.asked_at_all(), 1);
+    for (file, after, whole) in [("cut-off.jar", Mood::CutsOff, false), ("hello-1.0.jar", Mood::Well, true)] {
+        world.put_plugin(file, &large);
+        world.plugin_files.mood(Mood::Pauses);
+        let mut begun = worker.begin("GET", &format!("/maven/gradle-plugins/{PLUGIN}/{file}"), &[]);
+        begun.wait_for(200_000);
+        world.plugin_files.mood(after);
+        let answer = begun.end();
+        assert!(answer.status == 200 && (answer.body == large) == whole, "{} bytes", answer.body.len());
+    }
+    assert!(get(&worker, "gradle-plugins", &format!("{PLUGIN}/hello-1.0.jar")).body == large);
+}
+
+#[test]
+fn a_registry_that_never_begins_its_answer_is_given_up() {
+    let world = world("maven-no-answer");
+    let worker = world.worker(&[("SLOW_SECONDS", "1")]);
+    world.central.hold(true);
+    let start = Instant::now();
+    assert_eq!(get(&worker, "central", JAR).status, 502);
+    assert!(start.elapsed() < Duration::from_secs(29), "Gradle gives up after 30 s: {:?}", start.elapsed());
+    world.central.hold(false);
 }

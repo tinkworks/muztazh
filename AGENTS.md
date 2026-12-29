@@ -29,20 +29,22 @@ Fetches packages from public registries once, checks them, and serves them to ev
 
 - `worker/`: muztazh as a Cloudflare Worker. `worker-build/` packs it: WebAssembly, and the JavaScript around it,
   which is generated and never committed.
-  - `src/lib.rs`: the entry points: `answer` (the token) and `packages` (what is in R2), with Cloudflare's cache
-    between them.
-  - `src/one.rs`: the Durable Object that fetches a file or an index into R2, once for all who ask.
-  - `src/cargo.rs`: crates: which paths there are, the sparse index, and the hashes in it.
+  - `src/lib.rs`: the entry points: `answer` (the token) and `packages`, with Cloudflare's cache between them.
+  - `src/packages.rs`: what is behind the cache: answers from R2, for each format.
+  - `src/one.rs`: the Durable Object that fetches a file or an index into R2, once for all who ask, and notes what isn't
+    there.
+  - `src/file.rs`: where a file that never changes comes from, which checksum it must have, and how a slow one is passed
+    on.
+  - `src/asked.rs`: a path, in whichever format. `src/cargo.rs`: crates: which paths there are, the sparse index, and
+    the hashes in it. `src/maven.rs`: the same for Maven's repositories, and where the plugin portal sends on to.
   - `src/upstream.rs`: requests to registries.
   - `src/list.rs`: when the list of tokens is read again.
   - `src/cloudflare.rs`: R2, Durable Objects and settings, as Cloudflare's runtime has them.
   - `src/answer.rs`: what is in R2 as an HTTP answer.
 - `tokens/`: tokens, in the three ways clients send them, and their last days.
-- `src/`: the command line, and the server that Maven still has. It goes once the Worker serves Maven.
-  - `src/auth.rs`: the file of tokens, and how it is changed. `src/setup.rs`: makes a client use muztazh.
-  - `src/serve.rs`, `src/maven.rs`, `src/answer.rs`, `src/upstream.rs`, `src/rest.rs`: the server and its one format.
-  - `src/store.rs`, `src/arrival.rs`, `src/flight.rs`: its files on disk, sent while they arrive, and one fetch for all.
-- `tests/crates.rs`, `tests/tokens.rs`: the Worker in Cloudflare's runtime. `tests/maven.rs`: the server.
+- `src/`: the command line. `src/auth.rs`: the file of tokens, and how it is changed. `src/setup.rs`: makes a client use
+  muztazh.
+- `tests/crates.rs`, `tests/maven.rs`, `tests/tokens.rs`: the Worker in Cloudflare's runtime, with its real clients.
 - `tests/support/`: a fake registry that counts what it is asked, an R2 that can fail, and a running muztazh.
 - `docs/design.md`: the design, what is decided, and what is not built yet.
 
@@ -56,7 +58,7 @@ The order in `docs/design.md`.
 cargo fmt --check && cargo lint && cargo t
 ```
 
-The Maven tests need Gradle 9 on the `PATH`, or its path in `$GRADLE`. The Worker's need
+The tests need Gradle 9 on the `PATH`, or its path in `$GRADLE`, and
 [workerd](https://github.com/cloudflare/workerd/releases), or its path in `$WORKERD`.
 
 CI also runs `cargo deny`, repo-rules (`repo-rules.toml`), lock-rules, `cargo shear`, actionlint, zizmor,

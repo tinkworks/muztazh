@@ -9,7 +9,7 @@ use std::collections::HashMap;
 use std::io::{BufRead as _, BufReader, Read as _, Write as _};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+use std::process::Child;
 use std::sync::{Arc, Condvar, Mutex};
 
 /// An empty directory of this test's own.
@@ -141,7 +141,7 @@ fn head(stream: &TcpStream) -> Option<(String, HashMap<String, String>)> {
     Some((path, headers))
 }
 
-/// The server, or the Worker.
+/// The Worker, running.
 pub(crate) struct Muztazh {
     pub(crate) child: Child,
     pub(crate) address: SocketAddr,
@@ -155,23 +155,6 @@ impl Drop for Muztazh {
 }
 
 impl Muztazh {
-    pub(crate) fn start(dir: &Path, args: &[&str]) -> Muztazh {
-        let mut child = Command::new(env!("CARGO_BIN_EXE_muztazh"))
-            .args(["serve", "--listen", "127.0.0.1:0", "--dir"])
-            .arg(dir)
-            .args(args)
-            .stdout(Stdio::piped())
-            .spawn()
-            .expect("run muztazh");
-        let mut out = BufReader::new(child.stdout.take().expect("its output"));
-        let mut line = String::new();
-        out.read_line(&mut line).expect("its first line");
-        let address = line.trim().strip_prefix("listening on http://").expect("an address").parse().expect("an address");
-        // Read on, or its log fills the pipe and it stands still.
-        std::thread::spawn(move || std::io::copy(&mut out, &mut std::io::sink()));
-        Muztazh { child, address }
-    }
-
     pub(crate) fn get(&self, path: &str, headers: &[(&str, &str)]) -> Answer {
         self.ask("GET", path, headers)
     }
@@ -236,9 +219,4 @@ impl Answer {
     pub(crate) fn header(&self, name: &str) -> &str {
         self.headers.get(name).map_or("", String::as_str)
     }
-}
-
-/// How many files are kept, unfinished ones too.
-pub(crate) fn files_in(dir: &Path) -> usize {
-    std::fs::read_dir(dir).map_or(0, |entries| entries.flatten().map(|e| if e.path().is_dir() { files_in(&e.path()) } else { 1 }).sum())
 }

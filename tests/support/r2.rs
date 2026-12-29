@@ -1,5 +1,5 @@
 //! R2, as far as the Worker uses it: `head`, `get` and `put` as Cloudflare's runtime asks for them, in memory. A `put` is
-//! kept only if it is whole and fits its SHA-256, as R2 does it.
+//! kept only if it is whole and fits the checksum that came with it, as R2 does it.
 
 use std::collections::HashMap;
 use std::io::{BufRead as _, BufReader, Read as _, Write as _};
@@ -7,8 +7,8 @@ use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::sync::{Arc, Condvar, Mutex};
 
 use serde_json::{Value, json};
-
-use super::world::sha256;
+use sha1::Sha1;
+use sha2::{Digest as _, Sha256, Sha512};
 
 #[derive(Default)]
 struct State {
@@ -110,8 +110,13 @@ impl R2 {
             return stream.write_all(error(500, 10001, "We encountered an internal error. Please try again.").as_bytes()).ok();
         }
         if method == "put" {
-            if asked["sha256"].as_str().is_some_and(|sum| sum != sha256(&content)) {
-                let why = "The SHA-256 checksum you specified did not match what we received.";
+            let sums = [
+                ("sha1", format!("{:x}", Sha1::digest(&content))),
+                ("sha256", format!("{:x}", Sha256::digest(&content))),
+                ("sha512", format!("{:x}", Sha512::digest(&content))),
+            ];
+            if sums.iter().any(|(name, sum)| asked[name].as_str().is_some_and(|given| given != sum)) {
+                let why = "The checksum you specified did not match what we received.";
                 return stream.write_all(error(400, 10037, why).as_bytes()).ok();
             }
             state.objects.insert(key.to_owned(), (content, asked["customFields"].clone()));
@@ -119,7 +124,7 @@ impl R2 {
         let Some((content, notes)) = state.objects.get(key) else {
             return stream.write_all(error(404, 10007, "The specified key does not exist.").as_bytes()).ok();
         };
-        let sum = sha256(content);
+        let sum = format!("{:x}", Sha256::digest(content));
         let (etag, notes) = (&sum[..32], if notes.is_array() { notes.clone() } else { json!([]) });
         let about = json!({
             "name": key, "version": etag, "size": content.len(), "etag": etag, "uploaded": 0, "httpFields": {}, "customFields": notes, "checksums": {},
