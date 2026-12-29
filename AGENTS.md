@@ -5,7 +5,7 @@ Fetches packages from public registries once, checks them, and serves them to ev
 ## Rules
 
 - Work on a branch and open a pull request. Never push to `main`.
-- Never send or keep a package file that wasn't checked against what its registry publishes.
+- Never keep a package file, or send the end of one, that wasn't checked against what its registry publishes.
 - An upstream that doesn't answer is a 502, never a 404: a client must not conclude that a package is gone. Only a 404
   that upstream itself gave is repeated, for a day at most.
 - Nothing a client sends picks the host that is asked. A name becomes a path only after a check of every byte.
@@ -29,6 +29,7 @@ Fetches packages from public registries once, checks them, and serves them to ev
 - `src/maven.rs`: Maven repositories: lists of versions, files and their checksums, and what isn't there.
 - `src/rest.rs`: how long an upstream is waited for, and left alone after a failure.
 - `src/store.rs`: files on disk. A blob has its name only when it is whole, hashed and synced.
+- `src/arrival.rs`: a file sent while it arrives, its last piece only when it was checked.
 - `src/flight.rs`: one fetch for all who ask at the same time.
 - `src/upstream.rs`: requests to registries.
 - `src/answer.rs`: a file as an HTTP answer: ranges, conditions, how long it may be kept.

@@ -12,6 +12,7 @@ use hyper::{Method, Response, StatusCode};
 use tokio::fs::File;
 use tokio::io::{AsyncReadExt as _, AsyncSeekExt as _, SeekFrom};
 
+use crate::arrival::Arriving;
 use crate::fail::Fail;
 
 pub(crate) type Body = UnsyncBoxBody<Bytes, io::Error>;
@@ -40,11 +41,17 @@ impl Source {
     }
 }
 
+pub(crate) enum Content {
+    /// It is here, and that long.
+    Here(File, u64),
+    /// For who asked for the whole file only.
+    Arriving(Arriving),
+}
+
 pub(crate) struct Found {
-    pub(crate) file: File,
-    pub(crate) length: u64,
-    /// With its quotes.
-    pub(crate) etag: String,
+    pub(crate) content: Content,
+    /// With its quotes. A file that is still arriving has none.
+    pub(crate) etag: Option<String>,
     pub(crate) content_type: &'static str,
     /// How long a client may keep it without asking, or `None` for a file that never changes.
     pub(crate) max_age: Option<u64>,
@@ -104,6 +111,11 @@ fn names(header: &str, etag: &str) -> bool {
     header.trim() == "*" || header.split(',').any(|tag| plain(tag) == plain(etag))
 }
 
+/// Whether a request is for a whole file, so that one still arriving will do.
+pub(crate) fn whole(method: &Method, asked: &HeaderMap) -> bool {
+    method == Method::GET && !asked.contains_key(header::RANGE)
+}
+
 pub(crate) async fn file(method: &Method, asked: &HeaderMap, found: Found, shared: bool) -> Result<Response<Body>, Fail> {
     let asked = |name: header::HeaderName| asked.get(name).and_then(|v| v.to_str().ok());
     // `private` when a token was needed: a cache in between that knows nothing of tokens must not hand it on.
@@ -112,24 +124,45 @@ pub(crate) async fn file(method: &Method, asked: &HeaderMap, found: Found, share
         Some(seconds) => format!("{who}, max-age={seconds}"),
         None => format!("{who}, max-age=31536000, immutable"),
     };
-    let mut response =
-        Response::builder().header(header::ETAG, &found.etag).header(header::CACHE_CONTROL, keep).header("x-cache", found.source.name());
-    if asked(header::IF_NONE_MATCH).is_some_and(|tags| names(tags, &found.etag)) {
+    let mut response = Response::builder().header(header::CACHE_CONTROL, keep).header("x-cache", found.source.name());
+    if let Some(etag) = &found.etag {
+        response = response.header(header::ETAG, etag);
+    }
+    if let (Some(tags), Some(etag)) = (asked(header::IF_NONE_MATCH), &found.etag)
+        && names(tags, etag)
+    {
         return finish(response.status(StatusCode::NOT_MODIFIED), None);
     }
-    response = response.header(header::ACCEPT_RANGES, "bytes").header(header::CONTENT_TYPE, found.content_type);
+    response = response.header(header::CONTENT_TYPE, found.content_type);
+    let (mut file, length) = match found.content {
+        Content::Here(file, length) => {
+            response = response.header(header::ACCEPT_RANGES, "bytes");
+            (file, length)
+        }
+        // No `Accept-Ranges`, and the formats give it no tag: who is cut off has to start again, because what came may
+        // be wrong, and would be joined to the right rest.
+        Content::Arriving(arriving) => {
+            let response = response.header(header::CONTENT_LENGTH, arriving.length);
+            let pieces = try_unfold(arriving, |mut arriving| async move {
+                let piece = arriving.next().await?;
+                Ok::<_, io::Error>(piece.map(|piece| (Frame::data(piece), arriving)))
+            });
+            return finish(response, Some(StreamBody::new(pieces).boxed_unsync()));
+        }
+    };
     // With an `If-Range` for another version, a part would be glued to the wrong rest.
-    let range = asked(header::RANGE).filter(|_| method == Method::GET && asked(header::IF_RANGE).is_none_or(|tag| tag == found.etag));
-    let (start, count) = match part(range, found.length) {
-        Part::Whole => (0, found.length),
+    let range = asked(header::RANGE)
+        .filter(|_| method == Method::GET && asked(header::IF_RANGE).is_none_or(|tag| Some(tag) == found.etag.as_deref()));
+    let (start, count) = match part(range, length) {
+        Part::Whole => (0, length),
         Part::Outside => {
             let mut response = text(StatusCode::RANGE_NOT_SATISFIABLE, "past the end\n".to_owned());
-            let range = HeaderValue::from_str(&format!("bytes */{}", found.length));
+            let range = HeaderValue::from_str(&format!("bytes */{length}"));
             response.headers_mut().insert(header::CONTENT_RANGE, range.map_err(|error| Fail::Internal(error.to_string()))?);
             return Ok(response);
         }
         Part::Some(start, count) => {
-            let range = format!("bytes {start}-{}/{}", start + count - 1, found.length);
+            let range = format!("bytes {start}-{}/{}", start + count - 1, length);
             response = response.status(StatusCode::PARTIAL_CONTENT).header(header::CONTENT_RANGE, range);
             (start, count)
         }
@@ -138,7 +171,6 @@ pub(crate) async fn file(method: &Method, asked: &HeaderMap, found: Found, share
     if method == Method::HEAD {
         return finish(response, None);
     }
-    let mut file = found.file;
     file.seek(SeekFrom::Start(start)).await?;
     let pieces = try_unfold((file, count), |(mut file, left)| async move {
         if left == 0 {

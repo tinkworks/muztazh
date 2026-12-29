@@ -13,6 +13,7 @@ use hyper_util::client::legacy::connect::HttpConnector;
 use hyper_util::rt::{TokioExecutor, TokioTimer};
 use tokio::time::timeout;
 
+use crate::arrival::{LAST, Tell};
 use crate::fail::Fail;
 use crate::store::{Incoming, Store};
 
@@ -82,15 +83,15 @@ impl Upstream {
     }
 
     /// Fetches `url` into the store's unfinished files, at most `max` bytes. Tries twice: a kept connection that the
-    /// other side just closed is no answer about the file.
-    pub(crate) async fn get(&self, url: &str, known: &Known<'_>, max: u64, store: &Store) -> Result<Got, Fail> {
-        match self.once(url, known, max, store).await {
-            Err(Fail::Upstream(_)) => self.once(url, known, max, store).await,
+    /// other side just closed is no answer about the file. With `tell`, others hear where the file is arriving.
+    pub(crate) async fn get(&self, url: &str, known: &Known<'_>, max: u64, store: &Store, tell: Option<&Tell>) -> Result<Got, Fail> {
+        match self.once(url, known, max, store, tell).await {
+            Err(Fail::Upstream(_)) => self.once(url, known, max, store, tell).await,
             other => other,
         }
     }
 
-    async fn once(&self, url: &str, known: &Known<'_>, max: u64, store: &Store) -> Result<Got, Fail> {
+    async fn once(&self, url: &str, known: &Known<'_>, max: u64, store: &Store, tell: Option<&Tell>) -> Result<Got, Fail> {
         let mut request = Request::get(url).header(header::USER_AGENT, AGENT);
         if let Some(etag) = known.etag {
             request = request.header(header::IF_NONE_MATCH, etag);
@@ -103,7 +104,7 @@ impl Upstream {
             .map_err(|_| Fail::Upstream(format!("{url}: no answer in {} s", HEAD.as_secs())))?
             .map_err(|error| Fail::Upstream(format!("{url}: {error}")))?;
         match response.status() {
-            StatusCode::OK => receive(url, response, max, store).await,
+            StatusCode::OK => receive(url, response, max, store, tell).await,
             StatusCode::NOT_MODIFIED if known.etag.is_some() || known.last_modified.is_some() => Ok(Got::Same),
             status if status.is_redirection() && response.headers().contains_key(header::LOCATION) => {
                 let to = response.headers().get(header::LOCATION).and_then(|v| v.to_str().ok()).unwrap_or("");
@@ -116,12 +117,20 @@ impl Upstream {
     }
 }
 
-async fn receive(url: &str, response: Response<Body>, max: u64, store: &Store) -> Result<Got, Fail> {
+async fn receive(url: &str, response: Response<Body>, max: u64, store: &Store, tell: Option<&Tell>) -> Result<Got, Fail> {
     let text = |name: header::HeaderName| response.headers().get(name).and_then(|v| v.to_str().ok()).map(str::to_owned);
     let (etag, last_modified) = (text(header::ETAG), text(header::LAST_MODIFIED));
     let sha1 = text(header::HeaderName::from_static("x-checksum-sha1"));
     let mut body = response.into_body();
+    // The length that the HTTP library holds the body to. Of a chunked one there is none, whatever the header says.
+    let promised = hyper::body::Body::size_hint(&body).exact().filter(|length| *length <= max);
     let mut file = store.incoming().await?;
+    // Of a smaller one nothing could be sent before its end.
+    if let (Some(tell), Some(length)) = (tell, promised)
+        && length > LAST
+    {
+        tell.send_replace(Some(file.arrival(length)));
+    }
     let mut length = 0_u64;
     loop {
         let frame = timeout(STEP, body.frame())

@@ -47,9 +47,12 @@ mek's jobs, grotz's builds in iad ─────┘         │
 - **Indexes** (which versions exist) are kept 5 minutes, then checked upstream with `If-None-Match`.
 - **One fetch for many.** Requests for the same file at the same time wait for one download. It goes on if the
   client that started it leaves. CloudFront does the same at each edge.
-- **Nothing unchecked is sent.** The whole file is fetched and compared before its first byte goes out. For a large
-  file this delays the first byte, and CloudFront gives up after a set time. So large files (Maven, Bazel) will be
-  sent while they arrive, holding back the last piece until the hash is right. That is not built.
+- **Nothing unchecked is sent whole.** A file that arrives within 2 seconds is compared before its first byte goes
+  out, and a wrong one is a 502. A larger or slower one is sent while it arrives, because clients and the edge give up
+  on an answer that doesn't begin. Its last 64 KB wait until the hash is right. If it isn't, the connection ends early:
+  the client has less than the `Content-Length` it was told, which is an error to it, and nothing is kept. Such an
+  answer has no `ETag` or `Accept-Ranges`, so that a client doesn't join what came to the rest of a later answer. One
+  that asks for the rest all the same is only saved by its own checksum.
 
 ### Checksums
 
@@ -81,6 +84,19 @@ after another, so without it one that is down would stop them all.
   cache policy's minimum TTL is 0. With a higher one it would, and hand them to anyone: the minimum has to be 0.
 - **mek's jobs hold no secret.** `mek job` adds the token from outside the command, as it does for grotz's key.
 - **Pull requests from forks get no token**, because GitHub gives them no secrets. They use the public registries.
+
+Added by the owner on 2026-12-29, and not built:
+
+- **A token for everything that uses muztazh**, each its own: one for every repository's CI, builder and machine, not
+  one for each kind. A token has a name and an end date, can be withdrawn alone without a restart, and is shown once.
+  The log names the client of every request.
+- **Protection from floods of requests by Cloudflare.** A request without a good token ends there and never reaches the
+  server, and the server has no public address to go around it by: it opens a tunnel out to Cloudflare.
+- **Open: whether Cloudflare takes CloudFront's place or stands before it.** Proposed: takes its place. A Worker there
+  can check the token before the cache is asked, which settles the point about `Authorization` above, and the files are
+  in R2 already. With both, each request passes two networks, and CloudFront's own address has to be closed too. The
+  Worker can be Rust. On the plans below Enterprise its cache holds files up to 512 MB; larger ones come from R2 or the
+  server each time.
 
 ### When muztazh is down
 
@@ -163,7 +179,7 @@ in it would be shared.
 ## Order
 
 1. Crates (prototype done), and Bazel's use of them.
-2. Maven: Central, Google, the Gradle plugin portal (prototype done); then sending while fetching.
+2. Maven: Central, Google, the Gradle plugin portal and sending while fetching (prototype done).
 3. What the first deploy needs: R2, a size limit on the machine's disk, the edge token check, the hold on new
    versions, `muztazh setup`, metrics and the cost alarm.
 4. Plain downloads from a list of hosts, for Bazel's archives and toolchains.

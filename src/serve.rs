@@ -133,8 +133,9 @@ impl Server {
     }
 
     async fn file(&self, request: &Request<Incoming>, path: &str) -> Result<Response<Body>, Fail> {
+        let whole = answer::whole(request.method(), request.headers());
         if let Some(path) = path.strip_prefix("/maven/") {
-            let found = self.maven.get(path).await?;
+            let found = self.maven.get(path, whole).await?;
             return answer::file(request.method(), request.headers(), found, self.tokens.is_none()).await;
         }
         let path = path.strip_prefix("/cargo/").ok_or(Fail::Missing)?;
@@ -144,7 +145,7 @@ impl Server {
             response.headers_mut().insert(header::CONTENT_TYPE, HeaderValue::from_static("application/json"));
             return Ok(response);
         }
-        let found = self.cargo.get(path).await?;
+        let found = self.cargo.get(path, whole).await?;
         answer::file(request.method(), request.headers(), found, self.tokens.is_none()).await
     }
 }

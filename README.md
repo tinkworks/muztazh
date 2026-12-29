@@ -67,9 +67,14 @@ cargo sends its token from `CARGO_REGISTRIES_MUZTAZH_TOKEN` or `cargo login --re
 
 ## What it promises
 
-- A package file whose checksum isn't the one its registry publishes is never sent or kept, nor is one that was
-  cut off or has no published checksum: the answer is a 502.
+- A package file whose checksum isn't the one its registry publishes is never kept, or sent to its end, nor is one
+  that was cut off or has no published checksum: the answer is a 502.
 - Requests for the same file at the same time are one request upstream.
+- A file that takes over 2 seconds is sent while it arrives, all but its last 64 KB, which wait for the checksum. If it
+  doesn't fit, or the file is cut off, the client's download ends early, and that is an error to it: it has to start
+  again, not go on from where it was.
+- Nothing is sent before the end of a file of 64 KB or less, or one whose registry doesn't say how long it is, nor to a
+  `HEAD` or `Range` request.
 - While upstream is down, what is here is still served: a package file always, an index for at most 7 days after its
   last check (`--stale-limit`). "No such file" from a Maven repository is kept too, for at most a day,
   because builds ask one repository after another.
@@ -80,7 +85,6 @@ cargo sends its token from `CARGO_REGISTRIES_MUZTAZH_TOKEN` or `cargo login --re
 - Lists of versions have no checksum that is sure to be of the same version of the list. One is checked against the
   header of its own answer when there is one, and otherwise only for being such a list.
 - Nothing is ever deleted: the directory grows.
-- A file is fetched whole before its first byte is sent.
 - Google's lists of all its packages (`master-index.xml`, `group-index.xml`), which Android Studio reads, aren't served.
 - TLS is left to what is in front of it.
 

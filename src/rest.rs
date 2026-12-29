@@ -13,9 +13,9 @@ const REST: u64 = 30;
 /// The longest a fetch is waited for when there is a copy to answer with. The fetch goes on, for who asks next.
 const WAIT_WITH_COPY: Duration = Duration::from_secs(5);
 /// The longest a fetch may take of an index or list of versions, and of a package file: one that trickles in must not
-/// hold up all who ask for it for ever.
+/// hold up all who ask for it for ever. A large file is sent on while it arrives, so it may take long.
 pub(crate) const WAIT_INDEX: Duration = Duration::from_secs(120);
-pub(crate) const WAIT_FILE: Duration = Duration::from_secs(600);
+pub(crate) const WAIT_FILE: Duration = Duration::from_secs(3600);
 
 /// Seconds since 1970.
 pub(crate) fn now() -> u64 {

@@ -351,3 +351,67 @@ fn with_tokens_only_who_has_one_is_served() {
     assert!(!cargo(&home, &app).arg("fetch").output().unwrap().status.success());
     passed(&cargo(&home, &app).arg("fetch").env("CARGO_REGISTRIES_MUZTAZH_TOKEN", "for-this-test").output().unwrap());
 }
+
+/// A registry that has stopped halfway through a crate of over a megabyte.
+fn halfway(name: &str) -> (World, Muztazh, Vec<u8>) {
+    let world = world(name);
+    let large = b"a large crate ".repeat(100_000);
+    world.registry.put(INDEX, index(&[("1.0.0", &large)]));
+    world.registry.put(FILE, large.clone());
+    let muztazh = world.muztazh(&[]);
+    assert_eq!(muztazh.get(ASK_INDEX, &[]).status, 200);
+    world.registry.mood(Mood::Pauses);
+    (world, muztazh, large)
+}
+
+#[test]
+fn a_large_file_reaches_all_who_ask_while_it_arrives() {
+    let (world, muztazh, large) = halfway("arriving");
+    let mut first = muztazh.begin("GET", ASK_FILE, &[]);
+    first.wait_for(200_000);
+    let mut part = muztazh.begin("GET", ASK_FILE, &[("range", "bytes=0-9")]);
+    let mut head = muztazh.begin("HEAD", ASK_FILE, &[]);
+    // One that asked for the whole after them has some of it by now.
+    let mut second = muztazh.begin("GET", ASK_FILE, &[]);
+    second.wait_for(200_000);
+    assert!(part.is_silent() && head.is_silent());
+    world.registry.mood(Mood::Well);
+    for begun in [first, second] {
+        let answer = begun.end();
+        assert_eq!((answer.status, answer.header("x-cache")), (200, "miss"));
+        assert_eq!((answer.header("etag"), answer.header("accept-ranges")), ("", ""));
+        assert_eq!(answer.header("content-length"), large.len().to_string());
+        assert!(answer.body == large, "{} bytes", answer.body.len());
+    }
+    let part = part.end();
+    assert_eq!((part.status, part.body.as_slice()), (206, &large[..10]));
+    let head = head.end();
+    assert_eq!((head.status, head.header("content-length")), (200, large.len().to_string().as_str()));
+    assert_eq!(world.registry.asked(FILE), 1);
+}
+
+#[test]
+fn a_large_file_that_is_wrong_or_cut_off_never_gets_to_its_end() {
+    let ends = |name: &str, end: Mood, wrong: bool| {
+        let (world, muztazh, large) = halfway(name);
+        if wrong {
+            let mut other = large.clone();
+            other[0] ^= 1;
+            world.registry.put(FILE, other);
+        }
+        let mut begun = muztazh.begin("GET", ASK_FILE, &[]);
+        begun.wait_for(200_000);
+        world.registry.mood(end);
+        let answer = begun.end();
+        assert_eq!(answer.header("content-length"), large.len().to_string());
+        assert!(answer.body.len() <= large.len() - (64 << 10), "{} bytes", answer.body.len());
+        // After the fetch has ended: this one asks anew, and fails before its first byte.
+        assert_eq!(muztazh.get(ASK_FILE, &[]).status, 502);
+        let store = world.dir.join("store");
+        assert_eq!((files_in(&store.join("blobs")), files_in(&store.join("incoming"))), (1, 0));
+    };
+    std::thread::scope(|scope| {
+        scope.spawn(|| ends("arriving-wrong", Mood::Well, true));
+        scope.spawn(|| ends("arriving-cut-off", Mood::CutsOff, false));
+    });
+}

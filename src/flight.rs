@@ -6,13 +6,38 @@
 use std::collections::HashMap;
 use std::future::Future;
 use std::sync::{Arc, Mutex, PoisonError};
+use std::time::Duration;
 
 use tokio::sync::watch;
+use tokio::time::timeout;
 
+use crate::arrival::{Arrival, Arriving, Tell};
 use crate::fail::Fail;
 
+/// How long a file is waited for before it is sent on while it arrives. A small one is whole by then, and if it is wrong
+/// the answer can still say so.
+const SOON: Duration = Duration::from_secs(2);
+
 type Answer<T> = Option<Result<T, Fail>>;
-type Waiting<T> = Arc<Mutex<HashMap<String, watch::Receiver<Answer<T>>>>>;
+type Waiting<T> = Arc<Mutex<HashMap<String, Flight<T>>>>;
+
+struct Flight<T> {
+    answer: watch::Receiver<Answer<T>>,
+    arrival: watch::Receiver<Option<Arrival>>,
+}
+
+impl<T> Clone for Flight<T> {
+    fn clone(&self) -> Flight<T> {
+        Flight { answer: self.answer.clone(), arrival: self.arrival.clone() }
+    }
+}
+
+/// What a flight for a file brings.
+pub(crate) enum Landing<T> {
+    Done(T),
+    /// The work goes on, and the file can be sent while it does.
+    Arriving(Arriving),
+}
 
 pub(crate) struct Flights<T> {
     waiting: Waiting<T>,
@@ -40,24 +65,58 @@ impl<T: Clone + Send + Sync + 'static> Flights<T> {
     where
         F: Future<Output = Result<T, Fail>> + Send + 'static,
     {
-        let mut answer = {
-            let mut waiting = self.waiting.lock().unwrap_or_else(PoisonError::into_inner);
-            if let Some(answer) = waiting.get(key) {
-                answer.clone()
-            } else {
-                let (tell, answer) = watch::channel(None);
-                waiting.insert(key.to_owned(), answer.clone());
-                let landed = Landed { waiting: Arc::clone(&self.waiting), key: key.to_owned() };
-                tokio::spawn(async move {
-                    let result = work.await;
-                    // The key goes first: who comes after this starts anew, and finds what was kept.
-                    drop(landed);
-                    let _ = tell.send(Some(result));
-                });
-                answer
+        self.join(key, |_| work).landed().await
+    }
+
+    /// The same for a file. If `whole` was asked for and it takes long, the file as it arrives.
+    pub(crate) async fn file<F>(&self, key: &str, whole: bool, work: impl FnOnce(Tell) -> F) -> Result<Landing<T>, Fail>
+    where
+        F: Future<Output = Result<T, Fail>> + Send + 'static,
+    {
+        let mut flight = self.join(key, work);
+        if whole && timeout(SOON, flight.answer.wait_for(Option::is_some)).await.is_err() {
+            let Flight { answer, arrival } = &mut flight;
+            let arrival = tokio::select! {
+                biased;
+                _ = answer.wait_for(Option::is_some) => None,
+                // One that ended without being kept is the first try's.
+                Ok(arrival) = arrival.wait_for(|a| a.as_ref().is_some_and(Arrival::goes_on)) => arrival.clone(),
+            };
+            if let Some(arrival) = arrival
+                && let Some(arriving) = arrival.open().await?
+            {
+                return Ok(Landing::Arriving(arriving));
             }
-        };
-        let result = match answer.wait_for(Option::is_some).await {
+        }
+        flight.landed().await.map(Landing::Done)
+    }
+
+    fn join<F>(&self, key: &str, work: impl FnOnce(Tell) -> F) -> Flight<T>
+    where
+        F: Future<Output = Result<T, Fail>> + Send + 'static,
+    {
+        let mut waiting = self.waiting.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(flight) = waiting.get(key) {
+            return flight.clone();
+        }
+        let ((tell, answer), (tell_arrival, arrival)) = (watch::channel(None), watch::channel(None));
+        let flight = Flight { answer, arrival };
+        waiting.insert(key.to_owned(), flight.clone());
+        let landed = Landed { waiting: Arc::clone(&self.waiting), key: key.to_owned() };
+        let work = work(tell_arrival);
+        tokio::spawn(async move {
+            let result = work.await;
+            // The key goes first: who comes after this starts anew, and finds what was kept.
+            drop(landed);
+            let _ = tell.send(Some(result));
+        });
+        flight
+    }
+}
+
+impl<T: Clone> Flight<T> {
+    async fn landed(mut self) -> Result<T, Fail> {
+        let result = match self.answer.wait_for(Option::is_some).await {
             Ok(result) => result.clone(),
             Err(_) => None,
         };

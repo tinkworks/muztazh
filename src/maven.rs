@@ -11,9 +11,10 @@ use serde::{Deserialize, Serialize};
 use sha1::Sha1;
 use sha2::{Digest as _, Sha256, Sha512};
 
-use crate::answer::{Found, Source};
+use crate::answer::{Content, Found, Source};
+use crate::arrival::{Arriving, Tell};
 use crate::fail::Fail;
-use crate::flight::Flights;
+use crate::flight::{Flights, Landing};
 use crate::rest::{Rest, WAIT_FILE, WAIT_INDEX, now};
 use crate::store::{Incoming, Record, Store, digest, hex, is_sha256};
 use crate::upstream::{Got, Known, Upstream, check_base};
@@ -83,6 +84,12 @@ impl Note {
             Note::Missing { checked } | Note::Moved { checked, .. } => *checked,
         }
     }
+}
+
+/// A path's file.
+enum Reached {
+    Here(Record, Source),
+    Arriving(Arriving),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -200,8 +207,8 @@ impl Maven {
         Ok(Maven { inner: Arc::new(inner), flights: Flights::new() })
     }
 
-    /// What is at `path` below `/maven/`.
-    pub(crate) async fn get(&self, path: &str) -> Result<Found, Fail> {
+    /// What is at `path` below `/maven/`. A package file may still be arriving if `whole` was asked for.
+    pub(crate) async fn get(&self, path: &str, whole: bool) -> Result<Found, Fail> {
         let (name, path) = path.split_once('/').ok_or(Fail::Missing)?;
         let repo = self.inner.repo(name).ok_or(Fail::Missing)?;
         // Some clients escape these.
@@ -217,26 +224,44 @@ impl Maven {
                 Some(record) => (self.inner.sum_of(&record, sum).await?, Source::Hit),
                 None => self.record(repo, &path, kind).await?,
             },
+            Kind::File => match self.reach(repo, &path, kind, whole).await? {
+                Reached::Here(record, source) => (record, source),
+                Reached::Arriving(file) => {
+                    // Its SHA-256, which is the tag here, isn't known before its end.
+                    let (content, source) = (Content::Arriving(file), Source::Miss);
+                    return Ok(Found { content, etag: None, content_type: content_type(&path), max_age: None, source });
+                }
+            },
             _ => self.record(repo, &path, kind).await?,
         };
         let blob = self.inner.store.blob(&record.sha256).await?;
         let (file, length) = blob.ok_or_else(|| Fail::Internal(format!("{} is gone from the store", record.sha256)))?;
         Ok(Found {
-            file,
-            length,
-            etag: format!("\"{}\"", record.sha256),
+            content: Content::Here(file, length),
+            etag: Some(format!("\"{}\"", record.sha256)),
             content_type: content_type(&path),
             max_age: (kind != Kind::File).then_some(self.inner.ttl),
             source,
         })
     }
 
-    /// The record of a file, from the repository asked or the one it sends on to.
     async fn record(&self, repo: usize, path: &str, kind: Kind) -> Result<(Record, Source), Fail> {
+        match self.reach(repo, path, kind, false).await? {
+            Reached::Here(record, source) => Ok((record, source)),
+            Reached::Arriving(_) => Err(Fail::Internal(format!("{path}: only package files are sent while they arrive"))),
+        }
+    }
+
+    /// A file, from the repository asked or the one it sends on to.
+    async fn reach(&self, repo: usize, path: &str, kind: Kind, whole: bool) -> Result<Reached, Fail> {
         let (mut at, mut old) = (repo, false);
         for _ in 0..2 {
-            match self.note(at, path, kind).await? {
-                (Note::File(record), source) => return Ok((record, source)),
+            let note = match self.note(at, path, kind, whole).await? {
+                Landing::Done(note) => note,
+                Landing::Arriving(file) => return Ok(Reached::Arriving(file)),
+            };
+            match note {
+                (Note::File(record), source) => return Ok(Reached::Here(record, source)),
                 // The plugin portal sends on what it doesn't have, so this is its "no such file" too, and as old.
                 (Note::Missing { .. }, _) if old => {
                     return Err(Fail::Upstream(format!("{path}: {} last said long ago that it isn't there", self.inner.repos[repo].name)));
@@ -251,17 +276,17 @@ impl Maven {
         Err(Fail::Upstream(format!("{path}: sent on more than once")))
     }
 
-    async fn note(&self, repo: usize, path: &str, kind: Kind) -> Result<(Note, Source), Fail> {
+    async fn note(&self, repo: usize, path: &str, kind: Kind, whole: bool) -> Result<Landing<(Note, Source)>, Fail> {
         if let Some(note) = self.inner.settled(repo, path, kind).await? {
-            return Ok((note, Source::Hit));
+            return Ok(Landing::Done((note, Source::Hit)));
         }
         let copy = self.inner.kept(repo, path).await?.filter(|note| self.inner.usable(note));
         let inner = Arc::clone(&self.inner);
         let owned = path.to_owned();
         let key = key(&self.inner.repos[repo], path);
-        let fetch = self.flights.run(&key, async move { inner.fetch(repo, &owned, kind).await });
+        let fetch = self.flights.file(&key, whole, |tell| async move { inner.fetch(repo, &owned, kind, &tell).await });
         let Some(copy) = copy else { return fetch.await };
-        self.inner.repos[repo].rest.unless(path, fetch).await.unwrap_or(Ok((copy, Source::Stale)))
+        self.inner.repos[repo].rest.unless(path, fetch).await.unwrap_or(Ok(Landing::Done((copy, Source::Stale))))
     }
 }
 
@@ -309,7 +334,7 @@ impl Inner {
         Ok(settled.then_some(note))
     }
 
-    async fn fetch(&self, repo: usize, path: &str, kind: Kind) -> Result<(Note, Source), Fail> {
+    async fn fetch(&self, repo: usize, path: &str, kind: Kind, tell: &Tell) -> Result<(Note, Source), Fail> {
         // Another fetch may have ended between the look and this one's start.
         if let Some(note) = self.settled(repo, path, kind).await? {
             return Ok((note, Source::Hit));
@@ -317,7 +342,7 @@ impl Inner {
         let kept = self.kept(repo, path).await?;
         let limit = if kind == Kind::File { WAIT_FILE } else { WAIT_INDEX };
         let late = |_| Fail::Upstream(format!("{}: not all of it came in {} s", self.url(repo, path), limit.as_secs()));
-        let got = tokio::time::timeout(limit, self.ask(repo, path, kind, kept)).await.map_err(late).flatten();
+        let got = tokio::time::timeout(limit, self.ask(repo, path, kind, kept, tell)).await.map_err(late).flatten();
         match &got {
             Ok((note, _)) => {
                 // A full disk loses the note, not the answer: the next request asks upstream again.
@@ -334,7 +359,7 @@ impl Inner {
         format!("{}/{}", self.repos[repo].base, path.replace('+', "%2B"))
     }
 
-    async fn ask(&self, repo: usize, path: &str, kind: Kind, kept: Option<Note>) -> Result<(Note, Source), Fail> {
+    async fn ask(&self, repo: usize, path: &str, kind: Kind, kept: Option<Note>, tell: &Tell) -> Result<(Note, Source), Fail> {
         let url = self.url(repo, path);
         let checked = now();
         let kept = kept.and_then(|note| if let Note::File(record) = note { Some(record) } else { None });
@@ -345,34 +370,35 @@ impl Inner {
             Kind::Sum(_) => MAX_SUM,
             Kind::File => MAX_FILE,
         };
-        let (mut file, etag, last_modified, sha1) = match self.upstream.get(&url, &known, max, &self.store).await {
-            Err(Fail::Missing) => return Ok((Note::Missing { checked }, Source::Miss)),
-            Err(fail) => {
-                // Here and not for any failure: where the portal keeps plugins may be down while it is up.
-                if matches!(fail, Fail::Upstream(_)) {
-                    self.repos[repo].rest.begin();
+        let (mut file, etag, last_modified, sha1) =
+            match self.upstream.get(&url, &known, max, &self.store, (kind == Kind::File).then_some(tell)).await {
+                Err(Fail::Missing) => return Ok((Note::Missing { checked }, Source::Miss)),
+                Err(fail) => {
+                    // Here and not for any failure: where the portal keeps plugins may be down while it is up.
+                    if matches!(fail, Fail::Upstream(_)) {
+                        self.repos[repo].rest.begin();
+                    }
+                    return Err(fail);
                 }
-                return Err(fail);
-            }
-            Ok(Got::Moved(to)) => {
-                if kind == Kind::File
-                    && self.repos[repo].name == PLUGINS
-                    && let Some(sha256) = plugin_file(&self.plugin_files, path, &to)
-                {
-                    let record = self.plugin(&to, sha256).await?;
-                    return Ok((Note::File(Record { checked, ..record }), Source::Miss));
+                Ok(Got::Moved(to)) => {
+                    if kind == Kind::File
+                        && self.repos[repo].name == PLUGINS
+                        && let Some(sha256) = plugin_file(&self.plugin_files, path, &to)
+                    {
+                        let record = self.plugin(&to, sha256, tell).await?;
+                        return Ok((Note::File(Record { checked, ..record }), Source::Miss));
+                    }
+                    // Only to the same path of another repository here: an answer doesn't pick the host that is asked.
+                    let other = (0..self.repos.len()).find(|other| *other != repo && self.url(*other, path) == to);
+                    let other = other.ok_or_else(|| Fail::Upstream(format!("{url}: sent on to {to}")))?;
+                    return Ok((Note::Moved { to: self.repos[other].name.to_owned(), checked }, Source::Miss));
                 }
-                // Only to the same path of another repository here: an answer doesn't pick the host that is asked.
-                let other = (0..self.repos.len()).find(|other| *other != repo && self.url(*other, path) == to);
-                let other = other.ok_or_else(|| Fail::Upstream(format!("{url}: sent on to {to}")))?;
-                return Ok((Note::Moved { to: self.repos[other].name.to_owned(), checked }, Source::Miss));
-            }
-            Ok(Got::Same) => {
-                let record = kept.ok_or_else(|| Fail::Upstream(format!("{url}: not modified, though nothing was named")))?;
-                return Ok((Note::File(Record { checked, ..record }), Source::Checked));
-            }
-            Ok(Got::File { file, etag, last_modified, sha1 }) => (file, etag, last_modified, sha1),
-        };
+                Ok(Got::Same) => {
+                    let record = kept.ok_or_else(|| Fail::Upstream(format!("{url}: not modified, though nothing was named")))?;
+                    return Ok((Note::File(Record { checked, ..record }), Source::Checked));
+                }
+                Ok(Got::File { file, etag, last_modified, sha1 }) => (file, etag, last_modified, sha1),
+            };
         match kind {
             Kind::Metadata | Kind::MetadataSum(_) => {
                 let text = file.read().await?;
@@ -400,8 +426,8 @@ impl Inner {
     }
 
     /// Fetches a file from where the plugin portal keeps it, if it has the SHA-256 that the portal named.
-    async fn plugin(&self, url: &str, sha256: &str) -> Result<Record, Fail> {
-        match self.upstream.get(url, &Known::default(), MAX_FILE, &self.store).await {
+    async fn plugin(&self, url: &str, sha256: &str, tell: &Tell) -> Result<Record, Fail> {
+        match self.upstream.get(url, &Known::default(), MAX_FILE, &self.store, Some(tell)).await {
             Ok(Got::File { file, .. }) => match self.store.keep(*file, Some(sha256)).await {
                 Ok(sha256) => Ok(Record { sha256, etag: None, last_modified: None, checked: 0 }),
                 Err(Fail::Mismatch(why)) => Err(Fail::Mismatch(format!("{url}: {why}"))),
@@ -424,7 +450,7 @@ impl Inner {
                 break;
             }
             let url = self.url(repo, &format!("{path}{}", sum.suffix()));
-            match self.upstream.get(&url, &Known::default(), MAX_SUM, &self.store).await {
+            match self.upstream.get(&url, &Known::default(), MAX_SUM, &self.store, None).await {
                 Ok(Got::File { file: mut text, .. }) => {
                     let read = sum.read(&text.read().await?);
                     published = Some((sum, read.ok_or_else(|| Fail::Upstream(format!("{url}: not a checksum")))?));

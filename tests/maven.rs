@@ -387,3 +387,51 @@ fn the_portal_is_asked_while_its_file_host_is_down() {
     assert_eq!(get(&muztazh, "gradle-plugins", &format!("{PLUGIN}/hello-1.0.jar")).status, 502);
     assert_eq!(get(&muztazh, "gradle-plugins", LIST).header("x-cache"), "checked");
 }
+
+#[test]
+fn a_large_file_is_sent_while_it_arrives_and_its_end_only_when_it_is_right() {
+    let world = world("maven-large");
+    let muztazh = world.muztazh(&[]);
+    let large = "a large jar ".repeat(100_000);
+    let (right, wrong) = ("org/example/large/1.0/large-1.0.jar", "org/example/large/1.1/large-1.1.jar");
+    for (path, sum) in [(right, sha1(&large)), (wrong, sha1("another"))] {
+        world.central.put(&format!("/{path}"), large.as_str());
+        world.central.put(&format!("/{path}.sha1"), sum);
+    }
+    world.central.mood(Mood::Pauses);
+    let mut asked = [right, wrong].map(|path| muztazh.begin("GET", &format!("/maven/central/{path}"), &[]));
+    for begun in &mut asked {
+        begun.wait_for(200_000);
+    }
+    world.central.mood(Mood::Well);
+    let [got_right, got_wrong] = asked.map(support::Begun::end);
+    assert_eq!((got_right.status, got_right.header("x-cache"), got_right.header("etag")), (200, "miss", ""));
+    assert!(got_right.body == large.as_bytes(), "{} bytes", got_right.body.len());
+    assert!(got_wrong.body.len() <= large.len() - (64 << 10), "{} bytes", got_wrong.body.len());
+    assert_eq!(got_wrong.header("content-length"), large.len().to_string());
+    // A `miss` still, if the fetch hasn't quite ended, but not another one.
+    assert!(get(&muztazh, "central", right).body == large.as_bytes());
+    assert_eq!(world.central.asked(&format!("/{right}")), 1);
+    assert_eq!(get(&muztazh, "central", wrong).status, 502);
+}
+
+#[test]
+fn a_plugins_large_file_is_sent_while_it_arrives() {
+    let world = world("maven-large-plugin");
+    let muztazh = world.muztazh(&[]);
+    let large = b"a large plugin ".repeat(100_000);
+    world.put_plugin("hello-1.0.jar", &large);
+    world.plugin_files.mood(Mood::Pauses);
+    let path = format!("{PLUGIN}/hello-1.0.jar");
+    let ask = format!("/maven/gradle-plugins/{path}");
+    let mut part = muztazh.begin("GET", &ask, &[("range", "bytes=0-9")]);
+    let mut begun = muztazh.begin("GET", &ask, &[]);
+    begun.wait_for(200_000);
+    assert!(part.is_silent());
+    world.plugin_files.mood(Mood::Well);
+    let answer = begun.end();
+    assert!(answer.status == 200 && answer.body == large, "{} bytes", answer.body.len());
+    assert_eq!(part.end().body, &large[..10]);
+    assert!(get(&muztazh, "gradle-plugins", &path).body == large);
+    assert_eq!(world.plugin_files.asked_at_all(), 1);
+}
