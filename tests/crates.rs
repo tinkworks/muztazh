@@ -429,9 +429,9 @@ fn add(file: &Path, name: &str) -> String {
 
 /// Asks with `token` until the answer is `want`: the server looks at its file every few seconds.
 fn becomes(muztazh: &Muztazh, token: &str, want: u16) {
-    let start = std::time::Instant::now();
+    let start = Instant::now();
     while muztazh.get("/cargo/index/config.json", &[("authorization", token)]).status != want {
-        assert!(start.elapsed() < std::time::Duration::from_secs(20), "never {want}");
+        assert!(start.elapsed() < Duration::from_secs(20), "never {want}");
         std::thread::yield_now();
     }
 }
