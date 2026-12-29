@@ -812,6 +812,17 @@ fn a_file_isnt_let_through_while_its_list_is_old() {
     assert_eq!(get(&fresh, "central", &jar_of("1.1")).status, 200);
 }
 
+/// Its registry has just begun to send it, so it isn't missing any more.
+#[test]
+fn a_file_that_came_isnt_missing_because_its_list_is_down() {
+    let world = world("maven-came");
+    let worker = world.worker(&[("INDEX_SECONDS", "0")]);
+    assert_eq!(get(&worker, "central", &jar_of("1.2")).status, 404);
+    world.publish("1.2", -6);
+    world.central.put(&format!("/{LIST}"), "<html>Back soon</html>");
+    assert_eq!(get(&worker, "central", &jar_of("1.2")).status, 502);
+}
+
 /// The plugin portal's lists are in the order of letters, where a release comes before its candidates.
 #[test]
 fn gradle_takes_an_older_version_in_whatever_order_the_list_is() {
