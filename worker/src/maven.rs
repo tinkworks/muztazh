@@ -212,6 +212,7 @@ impl Asked {
     }
 }
 
+<<<<<<< HEAD
 /// A list of versions as text, or why it is none: an error page must not become one.
 pub(crate) fn check(text: &[u8]) -> Result<&str, String> {
     let text = std::str::from_utf8(text).ok().filter(|text| text.contains("<metadata") && text.contains("</metadata>"));
@@ -278,6 +279,13 @@ pub(crate) fn without(text: &str, is_held: impl Fn(&str) -> bool) -> String {
         }
     }
     out
+=======
+/// Whether this is a list of versions, or why not: an error page must not become one. It doesn't say when each version was
+/// published.
+pub(crate) fn check(text: &[u8]) -> Result<Option<String>, String> {
+    let has = |part: &[u8]| text.windows(part.len()).any(|w| w == part);
+    if has(b"<metadata") && has(b"</metadata>") { Ok(None) } else { Err("not a list of versions".to_owned()) }
+>>>>>>> origin/main
 }
 
 /// The SHA-256 in an address where the plugin portal keeps `path`, or `None` if it isn't one:

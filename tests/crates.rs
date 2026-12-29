@@ -264,6 +264,20 @@ fn a_time_that_is_none_changes_nothing_for_the_other_versions() {
     }
 }
 
+/// Without the note of how new its newest version is, nobody knows that there is nothing to mark.
+#[test]
+fn an_index_without_its_note_is_marked() {
+    let world = world("hold-no-note");
+    let text = index_of(&[("1.0.0", &world.file, -9), ("1.0.1", b"one", 0)]);
+    world.registry.put(INDEX, text.clone());
+    let worker = world.worker(&[]);
+    let first = worker.get(ASK_INDEX);
+    worker.r2.put(KEPT_INDEX, text);
+    let again = worker.get(ASK_INDEX);
+    assert!(again.header("x-cache") == "hit" && again.body == first.body, "{again:?}");
+    assert!(String::from_utf8(again.body).unwrap().contains("\"yanked\":true"));
+}
+
 /// `swc_core`'s has 17 MB.
 #[test]
 fn a_very_large_index_is_marked_too() {
