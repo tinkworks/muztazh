@@ -233,12 +233,19 @@ impl Maven {
 
     /// The record of a file, from the repository asked or the one it sends on to.
     async fn record(&self, repo: usize, path: &str, kind: Kind) -> Result<(Record, Source), Fail> {
-        let mut at = repo;
+        let (mut at, mut old) = (repo, false);
         for _ in 0..2 {
             match self.note(at, path, kind).await? {
                 (Note::File(record), source) => return Ok((record, source)),
+                // The plugin portal sends on what it doesn't have, so this is its "no such file" too, and as old.
+                (Note::Missing { .. }, _) if old => {
+                    return Err(Fail::Upstream(format!("{path}: {} last said long ago that it isn't there", self.inner.repos[repo].name)));
+                }
                 (Note::Missing { .. }, _) => return Err(Fail::Missing),
-                (Note::Moved { to, .. }, _) => at = self.inner.repo(&to).ok_or_else(|| Fail::Internal(format!("no repository {to}")))?,
+                (Note::Moved { to, checked }, _) => {
+                    old = now().saturating_sub(checked) >= MISSING_LIMIT;
+                    at = self.inner.repo(&to).ok_or_else(|| Fail::Internal(format!("no repository {to}")))?;
+                }
             }
         }
         Err(Fail::Upstream(format!("{path}: sent on more than once")))
@@ -318,10 +325,6 @@ impl Inner {
                     eprintln!("muztazh: the record of {path}: {error}");
                 }
             }
-            Err(fail @ Fail::Upstream(_)) => {
-                eprintln!("muztazh: {fail}");
-                self.repos[repo].rest.begin();
-            }
             Err(fail) => eprintln!("muztazh: {fail}"),
         }
         got
@@ -344,7 +347,13 @@ impl Inner {
         };
         let (mut file, etag, last_modified, sha1) = match self.upstream.get(&url, &known, max, &self.store).await {
             Err(Fail::Missing) => return Ok((Note::Missing { checked }, Source::Miss)),
-            Err(fail) => return Err(fail),
+            Err(fail) => {
+                // Here and not for any failure: where the portal keeps plugins may be down while it is up.
+                if matches!(fail, Fail::Upstream(_)) {
+                    self.repos[repo].rest.begin();
+                }
+                return Err(fail);
+            }
             Ok(Got::Moved(to)) => {
                 if kind == Kind::File
                     && self.repos[repo].name == PLUGINS

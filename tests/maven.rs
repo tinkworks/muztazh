@@ -357,3 +357,33 @@ fn a_checksum_fits_the_file_here() {
     let sum = get(&muztazh, "central", &format!("{JAR}.sha256"));
     assert_eq!(sum.body, format!("{:x}", Sha256::digest(JAR_TEXT)).as_bytes());
 }
+
+#[test]
+fn the_portals_no_such_file_gets_no_older_than_a_day() {
+    let world = world("maven-portal-missing");
+    let muztazh = world.muztazh(&["--index-ttl", "0"]);
+    let path = "org/example/later/1.0/later-1.0.jar";
+    world.plugins.put_with(&format!("/{path}"), "", &format!("location: {}/{path}\r\n", world.central.url));
+    assert_eq!(get(&muztazh, "gradle-plugins", path).status, 404);
+    world.plugins.mood(Mood::Down);
+    assert_eq!(get(&muztazh, "gradle-plugins", path).status, 404, "the portal said so not long ago");
+    // Two days later.
+    let dir = world.dir.join("store/records/maven/gradle-plugins");
+    let dir = std::fs::read_dir(dir).unwrap().next().unwrap().unwrap().path();
+    let record = std::fs::read_dir(dir).unwrap().next().unwrap().unwrap().path();
+    let mut note: serde_json::Value = serde_json::from_slice(&std::fs::read(&record).unwrap()).unwrap();
+    note["checked"] = (note["checked"].as_u64().unwrap() - 2 * 24 * 3600).into();
+    std::fs::write(&record, note.to_string()).unwrap();
+    assert_eq!(get(&muztazh, "gradle-plugins", path).status, 502, "it may have been published since");
+}
+
+#[test]
+fn the_portal_is_asked_while_its_file_host_is_down() {
+    let world = world("maven-file-host-down");
+    let muztazh = world.muztazh(&["--index-ttl", "0"]);
+    world.plugins.put(&format!("/{LIST}"), list(&["1.0"]));
+    assert_eq!(get(&muztazh, "gradle-plugins", LIST).header("x-cache"), "miss");
+    world.plugin_files.mood(Mood::Down);
+    assert_eq!(get(&muztazh, "gradle-plugins", &format!("{PLUGIN}/hello-1.0.jar")).status, 502);
+    assert_eq!(get(&muztazh, "gradle-plugins", LIST).header("x-cache"), "checked");
+}
