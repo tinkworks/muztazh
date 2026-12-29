@@ -243,12 +243,13 @@ impl Inner {
     /// What was noted about a path, unless it is of a file that is gone from the store.
     async fn kept(&self, repo: usize, path: &str) -> Result<Option<Note>, Fail> {
         let note = self.store.record::<Note>(&key(&self.repos[repo], path)).await?;
-        if let Some(Note::File(record)) = &note
-            && self.store.blob(&record.sha256).await?.is_none()
-        {
-            return Ok(None);
-        }
-        Ok(note)
+        let Some(Note::File(record)) = &note else { return Ok(note) };
+        let here = if path.ends_with(METADATA) {
+            self.store.read(&record.sha256).await?.is_some()
+        } else {
+            self.store.blob(&record.sha256).await?.is_some()
+        };
+        Ok(if here { note } else { None })
     }
 
     /// The note that answers without asking upstream.

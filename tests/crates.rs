@@ -309,8 +309,11 @@ fn a_damaged_index_is_fetched_again_and_never_a_missing_crate() {
     let muztazh = world.muztazh(&[]);
     assert_eq!(muztazh.get(ASK_INDEX, &[]).status, 200);
     let sum = sha256(index(&[("1.0.0", &world.file)]).as_bytes());
-    std::fs::write(world.dir.join("store/blobs").join(&sum[..2]).join(&sum), "{").unwrap();
+    let blob = world.dir.join("store/blobs").join(&sum[..2]).join(&sum);
+    std::fs::write(&blob, "{").unwrap();
     assert_eq!(muztazh.get(ASK_FILE, &[]).body, world.file);
+    std::fs::write(&blob, "{").unwrap();
+    assert_eq!(muztazh.get(ASK_INDEX, &[]).body, index(&[("1.0.0", &world.file)]).as_bytes());
 }
 
 #[test]

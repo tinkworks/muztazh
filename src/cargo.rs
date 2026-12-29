@@ -178,16 +178,10 @@ impl Cargo {
     /// it may be newer, so upstream is asked before the answer is no.
     async fn checksum(&self, name: &str, version: &str) -> Result<String, Fail> {
         let key = key(&name.to_ascii_lowercase());
-        if let Some(record) = self.inner.kept(&key).await? {
-            match self.inner.find(&record, name, version).await {
-                Ok(Some(sha256)) => return Ok(sha256),
-                Ok(None) => {}
-                // Damaged. With its record, upstream would only say that it hasn't changed.
-                Err(fail) => {
-                    eprintln!("muztazh: {fail}");
-                    self.inner.store.forget(&key).await?;
-                }
-            }
+        if let Some(record) = self.inner.kept(&key).await?
+            && let Some(sha256) = self.inner.find(&record, name, version).await?
+        {
+            return Ok(sha256);
         }
         self.checksum_now(name, version).await
     }
@@ -229,7 +223,7 @@ impl Inner {
     /// The record of an index file that is still here: without it, it is no copy.
     async fn kept(&self, key: &str) -> Result<Option<Record>, Fail> {
         let Some(record) = self.store.record::<Record>(key).await? else { return Ok(None) };
-        Ok(self.store.blob(&record.sha256).await?.is_some().then_some(record))
+        Ok(self.store.read(&record.sha256).await?.is_some().then_some(record))
     }
 
     async fn blob(&self, sha256: &str) -> Result<(tokio::fs::File, u64), Fail> {
@@ -238,10 +232,7 @@ impl Inner {
 
     /// The SHA-256 that an index file kept here has for a version, if the file is here and has it.
     async fn find(&self, record: &Record, name: &str, version: &str) -> Result<Option<String>, Fail> {
-        use tokio::io::AsyncReadExt as _;
-        let Some((mut file, _)) = self.store.blob(&record.sha256).await? else { return Ok(None) };
-        let mut text = Vec::new();
-        file.read_to_end(&mut text).await?;
+        let Some(text) = self.store.read(&record.sha256).await? else { return Ok(None) };
         let versions = versions(&text, &name.to_ascii_lowercase());
         let versions = versions.map_err(|why| Fail::Internal(format!("the index of {name} kept here: {why}")))?;
         // By the exact name: `Serde` is no crate, though its index file is found.

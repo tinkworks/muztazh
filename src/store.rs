@@ -125,6 +125,22 @@ impl Store {
         }
     }
 
+    /// A small blob's content. One that the disk damaged is taken away: it isn't here, and is fetched again.
+    pub(crate) async fn read(&self, sha256: &str) -> io::Result<Option<Vec<u8>>> {
+        use tokio::io::AsyncReadExt as _;
+        let Some((mut file, _)) = self.blob(sha256).await? else { return Ok(None) };
+        let mut content = Vec::new();
+        file.read_to_end(&mut content).await?;
+        if hex(&Sha256::digest(&content)) == sha256 {
+            return Ok(Some(content));
+        }
+        eprintln!("muztazh: {sha256} is damaged");
+        match tokio::fs::remove_file(self.blob_path(sha256)).await {
+            Err(error) if error.kind() != io::ErrorKind::NotFound => Err(error),
+            _ => Ok(None),
+        }
+    }
+
     pub(crate) async fn incoming(&self) -> io::Result<Incoming> {
         let path = self.dir.join("incoming").join(self.next.fetch_add(1, Ordering::Relaxed).to_string());
         // Made in one go: who stops waiting for it drops the whole, and the file goes with it.
@@ -164,13 +180,6 @@ impl Store {
             Ok(text) => Ok(serde_json::from_slice(&text).ok()),
             Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
             Err(error) => Err(error),
-        }
-    }
-
-    pub(crate) async fn forget(&self, key: &str) -> io::Result<()> {
-        match tokio::fs::remove_file(self.record_path(key)).await {
-            Err(error) if error.kind() != io::ErrorKind::NotFound => Err(error),
-            _ => Ok(()),
         }
     }
 
