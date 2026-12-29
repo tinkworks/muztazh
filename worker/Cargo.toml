@@ -1,0 +1,27 @@
+[package]
+name = "muztazh-worker"
+description = "muztazh as a Cloudflare Worker: checks the token, fetches packages once, and keeps them in R2."
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+# One fetch, waited for by all who ask.
+futures-util = { version = "0.3", default-features = false, features = ["std"] }
+js-sys = { version = "0.3", default-features = false }
+muztazh-tokens = { path = "../tokens" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+# The version that `worker-build` reads.
+wasm-bindgen = { version = "=0.2.131", default-features = false, features = ["std"] }
+wasm-bindgen-futures = { version = "0.4", default-features = false, features = ["std"] }
+web-sys = { version = "0.3", default-features = false, features = ["std", "AbortController", "AbortSignal", "Headers", "ReadableStream", "Request", "RequestCache", "RequestInit", "RequestRedirect", "Response", "ResponseInit", "Url", "console"] }
+
+[lints]
+workspace = true

@@ -1,6 +1,6 @@
 //! Who may ask. Each package client sends its token in its own way: cargo as the whole header, npm as `Bearer`, the
-//! rest as the password of `Basic`. Only the tokens' SHA-256 are kept. The server and the Worker in front of it both
-//! read tokens with this, so that they never disagree about one.
+//! rest as the password of `Basic`. Only the tokens' SHA-256 are kept. The Worker reads the list that
+//! the command line writes.
 
 pub mod date;
 
@@ -8,12 +8,6 @@ use std::collections::HashMap;
 
 use sha2::{Digest as _, Sha256};
 
-/// Where the Worker gets the list of tokens from the server.
-pub const LIST: &str = "/tokens";
-/// The header that says when the server made that list, in seconds since 1970. `Date` won't do: a cache may set its own.
-pub const MADE: &str = "x-muztazh-made";
-/// The header in which the Worker names whose request it passes on, by the SHA-256 of its token.
-pub const ON_BEHALF: &str = "x-muztazh-token";
 /// How a refusal asks for a token, in the way each client understands: cargo reads its own scheme, the rest `Basic`.
 pub const ASK_FOR_TOKEN: [&str; 2] = ["Cargo", "Basic realm=\"muztazh\""];
 
@@ -70,22 +64,9 @@ impl Tokens {
         self.0.is_empty()
     }
 
-    /// Whether this client has a token, ended or not.
-    pub fn has(&self, name: &str) -> bool {
-        self.0.values().any(|client| client.name == name)
-    }
-
     /// Every client's name and last day.
     pub fn clients(&self) -> impl Iterator<Item = (&str, u64)> {
         self.0.values().map(|client| (client.name.as_str(), client.until))
-    }
-
-    /// The lines of all but one client, for `parse`, with `-` for every name.
-    pub fn nameless_without(&self, name: &str) -> String {
-        let others = self.0.iter().filter(|(_, client)| client.name != name);
-        let mut lines: Vec<_> = others.map(|(sha256, client)| format!("- {sha256} {}\n", date::write(client.until))).collect();
-        lines.sort();
-        lines.concat()
     }
 }
 
@@ -94,7 +75,6 @@ impl Who<'_> {
     pub fn refusal(&self) -> Option<String> {
         match self {
             Who::Client(_) => None,
-            Who::Ended("-", until) => Some(format!("this token was good until {}\n", date::write(*until))),
             Who::Ended(name, until) => Some(format!("the token of {name} was good until {}\n", date::write(*until))),
             Who::Unknown => Some("a token is needed\n".to_owned()),
         }
@@ -206,16 +186,5 @@ mod tests {
         for bad in ["Z", "Zg", "Zg=", "Z===", "Zm9*"] {
             assert_eq!(base64(bad), None, "{bad}");
         }
-    }
-
-    #[test]
-    fn the_list_for_the_worker_names_nobody_and_leaves_its_own_token_out() {
-        let line = |name: &str| format!("{name} {} 2027-01-01\n", sha256(name));
-        let list = Tokens::parse(&["a/b", "edge", "c"].map(line).concat()).unwrap().nameless_without("edge");
-        assert!(list.lines().all(|line| line.starts_with("- ")), "{list}");
-        let list = Tokens::parse(&list).unwrap();
-        assert_eq!(["a/b", "edge", "c"].map(|name| list.who(&sha256(name), 0)), [Who::Client("-"), Who::Unknown, Who::Client("-")]);
-        let refusal = list.who(&sha256("c"), 99_999).refusal();
-        assert_eq!(refusal.as_deref(), Some("this token was good until 2027-01-01\n"));
     }
 }

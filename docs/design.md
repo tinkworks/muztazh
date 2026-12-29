@@ -1,15 +1,14 @@
 # Design
 
-Status: **approved on 2026-12-29.** The crates and Maven formats exist as a prototype. Nothing is deployed, and of
-what follows, the object store, the edge token check, `muztazh setup` for all but Gradle and the hold on new versions
-are not built.
+Status: **a Cloudflare Worker and nothing else, decided on 2026-12-29.** Crates are served by the Worker. Maven still
+has the server of the prototype, and moves next. Nothing is deployed, and of what follows, the cost alarm,
+`muztazh setup` for all but Gradle and the hold on new versions are not built.
 
 ## The design
 
-One Rust program on a Fly machine in `iad`, with its files in Cloudflare R2, and Cloudflare in front of it for
-everyone outside Fly. No AWS service is used. mek and grotz reach the program over Fly's private
-network, where traffic within a region is free. Every request needs a token. Formats come one at a time: crates,
-Maven, plain downloads for Bazel, Python, npm, Go.
+One Rust program that runs as a Cloudflare Worker, with its files in Cloudflare R2. There is no server, no disk and no
+AWS service. Every request needs a token. Formats come one at a time: crates, Maven, plain downloads for Bazel, Python,
+npm, Go.
 
 It serves CI, builders and developers' machines, for every repository under active development. If it is down, builds
 use the public registries.
@@ -20,9 +19,9 @@ Read from both repositories on 2026-12-28.
 
 | | How it fetches today | What it needs from here |
 | --- | --- | --- |
-| mek's jobs | A fetch phase with the network on, then the command runs offline. What it fetched is packed and kept in a bucket for each repository, so a changed lockfile downloads everything again | crates, Maven and Bazel's downloads close by. No secret may be on the job's machine |
+| mek's jobs | A fetch phase with the network on, then the command runs offline. What it fetched is packed and kept in a bucket for each repository, so a changed lockfile downloads everything again | crates, Maven and Bazel's downloads. No secret may be on the job's machine |
 | mek's boxes | `--net registries` allows 13 package hosts through mek's own proxy | One host in place of 13, later |
-| GitHub Actions | Each run downloads from the public registries, or restores a cache kept for its repository | One cache for all repositories, through Cloudflare |
+| GitHub Actions | Each run downloads from the public registries, or restores a cache kept for its repository | One cache for all repositories |
 | Developers' machines | From the public registries | The same, with a token for each machine |
 | grotz | Nothing: its actions have no network. Whoever builds on it (a laptop, CI, mek) fetches first, with Bazel | Bazel's downloads: crates, Maven files, archives, toolchains |
 
@@ -36,23 +35,38 @@ for *packages* and doesn't replace it.
 ## How it works
 
 ```
-laptop, GitHub runner ──> Cloudflare ──┐
-                                       ├──> muztazh on Fly (iad) ──> crates.io, Maven Central, ...
-mek's jobs, grotz's builds in iad ─────┘         │
-         (private network)                       └──> R2: blobs by SHA-256
+client ──> answer ──> Cloudflare's cache ──> packages ──> R2
+          (token)                               │
+                                                └──> One, for what isn't in R2 ──> crates.io, Maven Central, ...
 ```
 
-- **Files that never change** (a crate, a jar, a wheel) are kept under their SHA-256 and sent with
-  `immutable`. The blob gets its name only after all of it is written, hashed and synced.
-- **Indexes** (which versions exist) are kept 5 minutes, then checked upstream with `If-None-Match`.
-- **One fetch for many.** Requests for the same file at the same time wait for one download. It goes on if the
-  client that started it leaves.
-- **Nothing unchecked is sent whole.** A file that arrives within 2 seconds is compared before its first byte goes
-  out, and a wrong one is a 502. A larger or slower one is sent while it arrives, because clients and the edge give up
-  on an answer that doesn't begin. Its last 64 KB wait until the hash is right. If it isn't, the connection ends early:
-  the client has less than the `Content-Length` it was told, which is an error to it, and nothing is kept. Such an
-  answer has no `ETag` or `Accept-Ranges`, so that a client doesn't join what came to the rest of a later answer. One
-  that asks for the rest all the same is only saved by its own checksum.
+`answer` and `packages` are two entry points of one Worker, and `One` is a Durable Object.
+
+- **`answer` checks the token**, and reads the path. What names nothing ends here. It asks the cache without the token,
+  and with one spelling of the path, so that a file is one entry in it.
+- **`packages` answers from R2.** What it answers is what Cloudflare's cache keeps: a file for ever, an index for as
+  long as it is good, an error never.
+- **One fetch for many.** Of the Durable Object with a file's name there is one in the world, so all who miss the same
+  file at the same time wait for one download. It goes on if the client that started it leaves. The object sends the
+  file into R2, and every client gets it from there.
+- **Files that never change** (a crate, a jar, a wheel) are kept under their SHA-256 and sent with `immutable`.
+- **Nothing unchecked is kept or sent.** R2 is told the checksum before the file. It compares while the file arrives,
+  and an object has its name only when all of it is there and fits. Otherwise the answer is a 502.
+- **Indexes** (which versions exist) are good for 5 minutes, then checked upstream with `If-None-Match`. The Durable
+  Object knows when that was last done, and tells the cache how much of the 5 minutes is left. After that the
+  cache has to ask again (`must-revalidate`): it would otherwise answer an error with what it had, for ever and
+  unmarked.
+- **A crate's address has its hash**: cargo puts the SHA-256 from its index into it. So the address is good for ever,
+  and a version that is deleted and published again is another address. Bazel names only the version. For it the hash
+  is looked up in the index here, and the answer is good for 5 minutes.
+
+### Large files
+
+Built for crates, a client waits until the whole file is in R2, which for the size of a crate is soon enough. Clients
+give up after about 30 seconds without a byte, so a file of hundreds of MB has to be sent while it arrives. That comes
+with Maven: the file is kept in pieces that can be read while the rest arrives, and its last piece is held until the
+checksum is right. If it isn't, the connection ends early: the client has less than the `Content-Length` it was told,
+which is an error to it.
 
 ### Checksums
 
@@ -74,47 +88,32 @@ after another, so without it one that is down would stop them all.
 
 ### Who may ask
 
-- **Closed.** Every request needs a token; the server refuses to start on a public address without them. An open
-  proxy would pay for strangers' downloads.
-- The server keeps SHA-256s of the tokens, not the tokens.
+- **Closed.** Every request needs a token, before the cache is asked. Without a list of tokens the Worker answers 503.
+  An open proxy would pay for strangers' downloads.
+- **Everything that uses muztazh has a token of its own**: every repository's CI, every builder and every machine. A
+  token has a name and a last day, is shown once, and is withdrawn alone (`muztazh token`). The log names the client of
+  every request.
+- **The list of tokens** is an object in R2, `tokens`: names, SHA-256s and last days, never a token. No path that a
+  client asks for leads to it. A Worker's instance uses the list it has for 5 seconds, and for 10 at most while it
+  asks for a new one: that is how long a withdrawn token is good.
+- If R2 doesn't give the list, an instance goes on with the one it has until that is an hour old, so that what is in the
+  cache is still served. After that, or without a list, the answer is 503, never 401 or 404.
 - Clients send tokens in three ways (cargo: the bare header; npm: `Bearer`; the rest: `Basic`). All three work.
-- **A cached file never reaches the server**, so the token is checked at the edge, by a Cloudflare Worker with the
-  same hashes, before the cache is asked. Answers to a client that comes without the Worker are marked `private`, which
-  a shared cache must not keep.
 - **mek's jobs hold no secret.** `mek job` adds the token from outside the command, as it does for grotz's key.
 - **Pull requests from forks get no token**, because GitHub gives them no secrets. They use the public registries.
 
-- **Everything that uses muztazh has a token of its own**: every repository's CI, every builder and every machine. A
-  token has a name and a last day, is shown once, and is withdrawn alone, without a restart (`muztazh token`). The log
-  names the client of every request.
+### What Cloudflare does
 
-### Cloudflare in front
-
-Decided on 2026-12-29, in place of CloudFront. The Worker is built and tested in Cloudflare's runtime (`workerd`);
-nothing is deployed.
-
-- It protects from floods of requests. One without a good token ends there, and never reaches the server. Only
-  `/healthz` needs none, and the cache keeps its answer for 5 seconds.
-- The server has no public address to go around it by: it opens a tunnel out to Cloudflare.
-- The Worker (`edge/`) checks the token, takes it off the request, and only then asks the cache. It asks with a token
-  of its own, and names the client by the hash of the client's token. The server looks that hash up again. So whatever
-  isn't in the cache follows a withdrawal within 5 seconds, and the log names the client.
-- **The list of tokens** is a page of the server that only the Worker's token opens: hashes and last days, no names.
-  The Worker keeps it 5 seconds, and so does Cloudflare's cache, so that a flood of made-up tokens is one request in 5
-  seconds from each of Cloudflare's places. With the 5 seconds between two looks at the file, a withdrawal takes 15 at
-  most: the server says when it made the list, and the Worker counts from then, wherever the list lay in between. One
-  that is 10 seconds old is used only if the server doesn't give a newer one within 3 seconds, and then for up to 10
-  more before it has to answer again. A single slow answer is enough for that, and after a quiet time that list may be
-  as old as an hour. If the server's clock is ahead, a withdrawal takes up to 5 seconds longer. The other choice was
-  Workers KV: one more store, a Cloudflare credential on the server, and up to a minute.
-- Without the server the Worker uses its last list until that is an hour old, so that what is in the cache is still
-  served. After that, or without a list, it answers 503, never 401 or 404. Indexes are in the cache for 5 minutes, so a
-  build that starts from nothing soon needs the public registries.
-- A file that is still arriving, and so isn't checked yet, is `private` for the Worker too: the cache gets it the next
-  time.
-- On the plans below Enterprise its cache holds files up to 512 MB. Larger ones come from R2 or the server each time.
-- **To be tested when it is deployed**, because `workerd` has no cache: that a second request is a hit, that the list
-  is kept for 5 seconds and no longer, with the server gone too, and how the cache answers ranges.
+- It protects from floods of requests. One without a good token ends in `answer`: it reads the list at most, and only an
+  instance that has no new one does.
+- The route has to **fail closed**: where a Worker's limits are reached, Cloudflare can otherwise leave it out.
+- The answers to clients are `private`, because a cache between here and them knows nothing of tokens. Cloudflare's
+  own, behind the check, gets them as `public`.
+- **To be tested when it is deployed**, because `workerd` has no cache: that a second request is a hit, that a client
+  without a token gets nothing that is in the cache, how the cache answers ranges and conditions, and what the largest
+  file is that it keeps. Larger ones come from R2 each time.
+- Cloudflare gives a Durable Object 30 seconds to end what it does when it updates its runtime or the Worker. A fetch
+  that is cut off by that starts again with the next request.
 
 ### When muztazh is down
 
@@ -153,7 +152,7 @@ A private package name must never be looked up on a public registry, where a str
 | Client | Setting |
 | --- | --- |
 | cargo | `~/.cargo/config.toml`: `source.crates-io.replace-with`. Lockfiles don't change (tested) |
-| Bazel | `--downloader_config=FILE` with a `rewrite` line or two for each host (README; tested by hand); the token from `~/.netrc` or `--credential_helper` (not tested) |
+| Bazel | `--downloader_config=FILE` with a `rewrite` line or two for each host (README; tested by hand, on the prototype's server); the token from `~/.netrc` or `--credential_helper` (not tested) |
 | Gradle | `muztazh setup gradle` writes an init script into `~/.gradle/init.d` that replaces the repositories' addresses (tested) |
 | uv | `UV_DEFAULT_INDEX`, and `~/.netrc`. Its lockfile records the index's address: to be tested before promising no change |
 | npm | `registry=` in `~/.npmrc` |
@@ -161,23 +160,28 @@ A private package name must never be looked up on a public registry, where a str
 
 Only cargo's, Bazel's and Gradle's rows have been tried.
 
-`config.json` tells cargo one address for the files. Through `mek job` the address is another than through Cloudflare,
-so the server will take a list of its own addresses and answer with the one that was asked. Not built.
+`config.json` tells cargo the address for the files: the one that the index was asked at.
 
 ## Choices
 
+### Why only a Worker
+
+The other choices were a Fly machine or a Cloudflare Container, with a disk, behind the Worker. The Worker was needed
+in any case, to check the token before the cache. Alone it leaves nothing to keep running, to patch or to size, no
+address to go around it by, and no second copy of a file to keep right. What a server would add is a fetch that lives
+longer than 30 seconds past an update, and files on a disk next to it; a Worker has its files in R2 at the same place,
+and R2's checksums do what the server's own code did.
+
+What it gives up: mek's and grotz's machines reach it through the internet and not a private network, and a registry
+that limits requests by address sees Cloudflare's, which others use too. To be watched when it is deployed.
+
 ### Where files live
 
-In R2. Its transfer out is free, so a file that the edge doesn't hold costs only Fly's transfer. Files outlive the
-machine, and a second machine can use the same store. The other choices were a Fly volume (nothing to build, but
-one machine's disk, and several times the price for a GB) and S3 (a second AWS service).
-
-The machine's disk stays as a small cache of files used lately, which is what the prototype has now. A file is hashed
-before it is stored, and again when it comes back from R2. If R2 doesn't answer, the file is fetched from upstream.
+In R2. Its transfer out is free.
 
 ### Cost
 
-There is an alarm on the month's expected cost, and no limit that turns clients away.
+There will be an alarm on the month's expected cost, and no limit that turns clients away.
 
 ### Language
 
@@ -191,14 +195,18 @@ in it would be shared.
 - The proof of caching: the second client builds while the registry is down, and the count hasn't moved.
 - The same tests cover a wrong hash, a file cut off halfway, 40 requests at once, an upstream that is down, and a
   missing token.
+- The Worker runs in Cloudflare's runtime (`workerd`) with a small R2 of the tests' own, that can be told to fail, to
+  hang and to lose a file. Before a release, once with Cloudflare's own simulator of R2 (`wrangler dev`).
 - By hand, before a release: a real project's lockfile against the real registry. On 2026-12-28, mek's `Cargo.lock`
-  (399 crates) with `cargo fetch --locked`: the first run was 782 misses, the second, from an empty cargo home, 782 hits.
+  (399 crates) with `cargo fetch --locked`, on the prototype's server: the first run was 782 misses, the second, from
+  an empty cargo home, 782 hits. On 2026-12-29, this repository's own `Cargo.lock` (126 crates) on the Worker with
+  Cloudflare's simulator of R2: all of them came, and again from an empty cargo home without a request to crates.io.
 
 ## Order
 
-1. Crates (prototype done), and Bazel's use of them.
-2. Maven: Central, Google, the Gradle plugin portal and sending while fetching (prototype done).
-3. What the first deploy needs: R2, a size limit on the machine's disk, the edge token check (built), the hold on new
-   versions, `muztazh setup`, metrics and the cost alarm.
+1. Crates: done as a Worker.
+2. Maven: Central, Google and the Gradle plugin portal, with files sent while they arrive. Done as a server; the
+   Worker is next, and the server goes with it.
+3. What the first deploy needs: the hold on new versions, `muztazh setup`, metrics and the cost alarm.
 4. Plain downloads from a list of hosts, for Bazel's archives and toolchains.
 5. Python, npm, Go.

@@ -2,6 +2,7 @@
 //!
 //! Gradle is the one on the `PATH`, or `$GRADLE`. GitHub's runners have it.
 
+#[expect(dead_code, reason = "some of it is for the Worker's tests")]
 mod support;
 
 use std::path::PathBuf;

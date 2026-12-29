@@ -3,7 +3,6 @@
 mod answer;
 mod arrival;
 mod auth;
-mod cargo;
 mod fail;
 mod flight;
 mod maven;
@@ -112,27 +111,15 @@ struct Serve {
     /// Where fetched files are kept
     #[arg(long)]
     dir: PathBuf,
-    /// The address clients use, when it isn't the one listened on
-    #[arg(long)]
-    url: Option<String>,
     /// Who may ask: a file that `muztazh token` writes
     #[arg(long)]
     tokens: Option<PathBuf>,
-    /// The client in --tokens that is the Cloudflare Worker in front of this server
-    #[arg(long, value_name = "NAME", requires = "tokens")]
-    edge: Option<String>,
     /// Seconds an index is served without asking upstream whether it changed
     #[arg(long, default_value_t = 300)]
     index_ttl: u64,
     /// Seconds an index is still served after its last check while upstream doesn't answer
     #[arg(long, default_value_t = 7 * 24 * 3600)]
     stale_limit: u64,
-    /// The sparse index of crates
-    #[arg(long, default_value = "https://index.crates.io")]
-    cargo_index: String,
-    /// The crate files, as `<this>/NAME/NAME-VERSION.crate`
-    #[arg(long, default_value = "https://static.crates.io/crates")]
-    cargo_files: String,
     /// Maven Central
     #[arg(long, default_value = "https://repo.maven.apache.org/maven2")]
     maven_central: String,
@@ -157,10 +144,7 @@ fn main() -> ExitCode {
     let config = serve::Config {
         listen: args.listen,
         dir: args.dir,
-        url: args.url,
         tokens: args.tokens,
-        edge: args.edge,
-        cargo: cargo::Config { index: args.cargo_index, files: args.cargo_files, ttl, stale },
         maven: maven::Config {
             central: args.maven_central,
             google: args.maven_google,

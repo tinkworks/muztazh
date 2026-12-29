@@ -1,0 +1,140 @@
+//! What Cloudflare gives a Worker, as far as it is used here: R2, Durable Objects, the Worker's other entry points, and
+//! its settings.
+
+use std::future::Future;
+use std::pin::pin;
+
+use futures_util::future::{Either, select};
+use js_sys::{Date, Object, Promise, Reflect};
+use wasm_bindgen::prelude::*;
+use web_sys::{AbortController, ReadableStream, RequestInit, Response, Url};
+
+use crate::fail::Fail;
+
+#[wasm_bindgen]
+extern "C" {
+    /// The settings and what they name: `wrangler.toml`.
+    #[derive(Clone)]
+    pub(crate) type Env;
+    #[wasm_bindgen(method, getter, js_name = FILES)]
+    pub(crate) fn files(this: &Env) -> Bucket;
+    #[wasm_bindgen(method, getter, js_name = ONE)]
+    fn one(this: &Env) -> Objects;
+
+    /// R2: <https://developers.cloudflare.com/r2/api/workers/workers-api-reference/>.
+    pub(crate) type Bucket;
+    /// `null` if there is none.
+    #[wasm_bindgen(method, catch)]
+    pub(crate) async fn head(this: &Bucket, key: &str) -> Result<Option<Kept>, JsValue>;
+    #[wasm_bindgen(method, catch)]
+    pub(crate) async fn get(this: &Bucket, key: &str) -> Result<Option<Kept>, JsValue>;
+    /// The object has its key only once all of it is there, and fits the checksum in `how`.
+    #[wasm_bindgen(method, catch)]
+    pub(crate) async fn put(this: &Bucket, key: &str, value: &JsValue, how: &Object) -> Result<JsValue, JsValue>;
+
+    pub(crate) type Kept;
+    #[wasm_bindgen(method, getter)]
+    pub(crate) fn size(this: &Kept) -> f64;
+    /// With its quotes.
+    #[wasm_bindgen(method, getter, js_name = httpEtag)]
+    pub(crate) fn etag(this: &Kept) -> String;
+    #[wasm_bindgen(method, getter)]
+    pub(crate) fn body(this: &Kept) -> Option<ReadableStream>;
+    #[wasm_bindgen(method, getter, js_name = customMetadata)]
+    pub(crate) fn notes(this: &Kept) -> JsValue;
+    #[wasm_bindgen(method, catch)]
+    pub(crate) async fn text(this: &Kept) -> Result<JsValue, JsValue>;
+
+    type Objects;
+    #[wasm_bindgen(method, js_name = getByName)]
+    fn named(this: &Objects, name: &str) -> Service;
+
+    /// What answers requests: a Durable Object, or another entry point of this Worker.
+    pub(crate) type Service;
+    #[wasm_bindgen(method, catch)]
+    pub(crate) async fn fetch(this: &Service, url: &str, how: &RequestInit) -> Result<Response, JsValue>;
+
+    /// What a Worker is given with each request.
+    pub(crate) type Context;
+    #[wasm_bindgen(method, getter)]
+    pub(crate) fn exports(this: &Context) -> Exports;
+    pub(crate) type Exports;
+    #[wasm_bindgen(method, getter, js_name = Packages)]
+    pub(crate) fn packages(this: &Exports) -> Service;
+
+    /// What a Durable Object is given once.
+    pub(crate) type State;
+    #[wasm_bindgen(method, getter)]
+    pub(crate) fn storage(this: &State) -> Storage;
+    #[wasm_bindgen(method, js_name = waitUntil)]
+    pub(crate) fn wait_until(this: &State, work: &Promise);
+    pub(crate) type Storage;
+    #[wasm_bindgen(method, catch)]
+    pub(crate) async fn get(this: &Storage, key: &str) -> Result<JsValue, JsValue>;
+    #[wasm_bindgen(method, catch)]
+    pub(crate) async fn put(this: &Storage, key: &str, value: f64) -> Result<JsValue, JsValue>;
+
+    #[wasm_bindgen(js_namespace = scheduler, catch)]
+    async fn wait(milliseconds: u32, how: &Object) -> Result<JsValue, JsValue>;
+}
+
+impl Env {
+    pub(crate) fn var(&self, name: &str) -> Option<String> {
+        Reflect::get(self, &name.into()).ok()?.as_string()
+    }
+
+    /// A setting in seconds, as milliseconds.
+    pub(crate) fn seconds(&self, name: &str, otherwise: f64) -> Result<f64, Fail> {
+        let Some(text) = self.var(name) else { return Ok(otherwise * 1000.0) };
+        let seconds = text.parse::<u32>().map_err(|_| Fail::Internal(format!("{name}: {text} is no number of seconds")))?;
+        Ok(f64::from(seconds) * 1000.0)
+    }
+
+    /// The address of a registry: `https`, or plain `http` to this machine for tests.
+    pub(crate) fn base(&self, name: &str, otherwise: &str) -> Result<String, Fail> {
+        let Some(text) = self.var(name) else { return Ok(otherwise.to_owned()) };
+        let url = Url::new(&text).map_err(|_| Fail::Internal(format!("{name}: {text} is no address")))?;
+        let local = matches!(url.hostname().as_str(), "127.0.0.1" | "localhost" | "[::1]");
+        if url.protocol() == "https:" || url.protocol() == "http:" && local {
+            Ok(text.trim_end_matches('/').to_owned())
+        } else {
+            Err(Fail::Internal(format!("{name}: {text}: an upstream needs https")))
+        }
+    }
+
+    /// Asks the Durable Object with this path for its name. One that Cloudflare just moved or updated fails once.
+    pub(crate) async fn ask_one(&self, path: &str, query: &str) -> Result<Response, JsValue> {
+        let (url, how) = (format!("https://one{path}{query}"), RequestInit::new());
+        match self.one().named(path).fetch(&url, &how).await {
+            Err(_) => self.one().named(path).fetch(&url, &how).await,
+            said => said,
+        }
+    }
+}
+
+/// Milliseconds since 1970.
+pub(crate) fn now() -> f64 {
+    Date::now()
+}
+
+pub(crate) fn object(entries: &[(&str, JsValue)]) -> Object {
+    let object = Object::new();
+    for (name, value) in entries {
+        // Fails only for an object that is frozen, or no object.
+        let _ = Reflect::set(&object, &(*name).into(), value);
+    }
+    object
+}
+
+/// What `work` ends with, or `None` if it takes longer.
+pub(crate) async fn within<T>(milliseconds: u32, work: impl Future<Output = T>) -> Result<Option<T>, JsValue> {
+    let done = AbortController::new()?;
+    let how = object(&[("signal", done.signal().into())]);
+    let got = match select(pin!(work), pin!(wait(milliseconds, &how))).await {
+        Either::Left((got, _)) => Some(got),
+        Either::Right(_) => None,
+    };
+    // Or it would go on counting, and a Durable Object is paid for until it has nothing left to wait for.
+    done.abort();
+    Ok(got)
+}
