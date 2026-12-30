@@ -218,6 +218,7 @@ async fn downloaded<T, F: Future<Output = Result<T, Fail>>>(
 ) -> Result<T, Fail> {
     let (coming, with, hold) = (&coming, &with, &Hold::now(env).await?);
     let (mut at, mut url, nothing) = (asked.clone(), asked.url(env)?, Known::default());
+    let mut is_file = false;
     for _ in 0..HOPS {
         let (from, of, name) = (&url, &at, upstream::shown(&url));
         let got = upstream::get(from, &nothing, WAIT_FILE, |got| async move {
@@ -234,21 +235,28 @@ async fn downloaded<T, F: Future<Output = Result<T, Fail>>>(
                 return Err(hold.refusal(&repo, tag, &uploaded));
             }
             fits(name, &response)?;
-            let sum = match md5(&response)? {
-                Some(md5) => Some((Sum::Md5, md5)),
-                None => match asked.gradle_sum(env)? {
-                    Some(url) => Some((Sum::Sha256, checksum(&url, Sum::Sha256).await?.ok_or_else(|| no_checksum(name))?)),
-                    None => None,
-                },
+            let sum = match asked.gradle_sum(env)? {
+                Some(url) => Some((Sum::Sha256, checksum(&url, Sum::Sha256).await?.ok_or_else(|| no_checksum(name))?)),
+                None => md5(&response)?.map(|md5| (Sum::Md5, md5)),
             };
+            // An error or a login, which would be here for good.
+            if sum.is_none() && response.headers().get("content-type")?.is_some_and(|kind| kind.starts_with("text/html")) {
+                drop_rest(&response).await;
+                return Err(Fail::Upstream(format!("{name}: a page and no file")));
+            }
             with(Begun { url: name.to_owned(), response, sum }).await.map(Ok)
         });
-        let to = match got.await? {
-            Ok(done) => return Ok(done),
-            Err(to) => to,
+        let to = match got.await {
+            Ok(Ok(done)) => return Ok(done),
+            Ok(Err(to)) => to,
+            // GitHub has just said that this release has it.
+            Err(Fail::Missing) if is_file && at.release().is_some() => {
+                return Err(Fail::Upstream(format!("{name}: not there, though GitHub says so")));
+            }
+            Err(fail) => return Err(fail),
         };
         match at.sent_on(env, &to)? {
-            To::File(file) => url = file,
+            To::File(file) => (url, is_file) = (file, true),
             To::Other(other) => (url, at) = (other.url(env)?, other),
         }
     }

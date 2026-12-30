@@ -9,8 +9,8 @@ use wasm_bindgen::{JsCast as _, JsValue};
 pub(crate) enum Fail {
     /// Upstream says there is no such file, or the path names nothing.
     Missing,
-    /// It is there, and too new. This is what the client is told.
-    Held(String),
+    /// It is there, and isn't given out: too new, or something that changes. This is what the client is told.
+    Refused(String),
     /// Upstream couldn't be reached, answered with an error, or sent what isn't the file. Nothing of it is kept.
     Upstream(String),
     /// muztazh's own fault, or Cloudflare's.
@@ -21,7 +21,7 @@ impl Fail {
     pub(crate) fn status(&self) -> u16 {
         match self {
             Fail::Missing => 404,
-            Fail::Held(_) => 403,
+            Fail::Refused(_) => 403,
             Fail::Upstream(_) => 502,
             Fail::Internal(_) => 500,
         }
@@ -32,7 +32,7 @@ impl fmt::Display for Fail {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Fail::Missing => f.write_str("not found"),
-            Fail::Held(why) => f.write_str(why),
+            Fail::Refused(why) => f.write_str(why),
             Fail::Upstream(why) => write!(f, "upstream: {why}"),
             Fail::Internal(why) => write!(f, "internal: {why}"),
         }

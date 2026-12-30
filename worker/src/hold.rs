@@ -37,7 +37,9 @@ impl Through {
                 [format, name, version]
                     if matches!(format, "cargo" | "maven" | "github") && name != "*" && (version == "*" || !version.contains('*')) =>
                 {
-                    all.push([format, name, version].map(str::to_owned));
+                    // To GitHub names in capitals are the same.
+                    let name = if format == "github" { name.to_ascii_lowercase() } else { name.to_owned() };
+                    all.push([format.to_owned(), name, version.to_owned()]);
                 }
                 _ => bad.push(at + 1),
             }
@@ -110,7 +112,7 @@ impl Hold {
 
     pub(crate) fn refusal(&self, name: &str, version: &str, published: &str) -> Fail {
         let until = time(Date::parse(published) + self.milliseconds);
-        Fail::Held(format!(
+        Fail::Refused(format!(
             "{name} {version} was published at {published}. muztazh holds new versions, and lets this one through at {until}"
         ))
     }

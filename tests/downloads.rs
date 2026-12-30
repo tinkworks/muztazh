@@ -93,7 +93,9 @@ fn a_download_is_fetched_once_from_where_its_host_sends_on_to() {
             let answer = worker.get(path);
             assert_eq!((answer.status, answer.header("x-cache")), (200, source), "{path}");
             assert_eq!(String::from_utf8(answer.body.clone()).unwrap(), *content);
-            assert_eq!(answer.header("x-keep"), "200 public, max-age=31536000, immutable");
+            // One that nobody has a checksum for may have to be deleted.
+            let keep = if *content == "the source" { "max-age=3600, must-revalidate" } else { "max-age=31536000, immutable" };
+            assert_eq!(answer.header("x-keep"), format!("200 public, {keep}"));
         }
         // The second time nobody is there to ask.
         world.mood(Mood::Down);
@@ -135,11 +137,24 @@ fn a_damaged_download_is_an_error_and_not_kept() {
         // A signature in an address isn't for everybody.
         assert!(answer.status == 502 && !String::from_utf8_lossy(&answer.body).contains("sig="), "{path}");
     }
-    // Gradle without its checksum, too.
+    // Gradle's own checksum counts, and not what another host has of a file.
+    world.releases.put_with("/kept/2", "forged", &microsoft("forged"));
+    assert_eq!(worker.get(&damaged[1]).status, 502);
     world.releases.put("/kept/2", "gradle");
+    let missing = ask("services.gradle.org", "distributions/gradle-2.0-bin.zip");
+    world.gradle.put("/distributions/gradle-2.0-bin.zip", "gradle");
+    assert_eq!(worker.get(&missing).status, 502);
     world.gradle_files.put(&format!("/{GRADLE}.sha256"), "<html>");
     assert_eq!(worker.get(&damaged[1]).status, 502);
-    // And one that nobody has a checksum for, cut off.
+    // A page in place of a file that nobody has a checksum for, and one that is too large.
+    for headers in ["content-type: text/html; charset=utf-8\r\n", "content-length: 2147483649\r\n"] {
+        world.bazel.put_with("/c.zip", "<html>", headers);
+        assert_eq!(worker.get(&ask("mirror.bazel.build", "c.zip")).status, 502, "{headers}");
+    }
+    // One that GitHub says is there, and isn't.
+    send_on(&world.github, "o/r/releases/download/v2/tool.zip", &world.releases, "kept/none");
+    assert_eq!(worker.get(&ask("github.com", "o/r/releases/download/v2/tool.zip")).status, 502);
+    // And one cut off.
     world.releases.put("/kept/1?sig=x", "the tool");
     world.mood(Mood::CutsOff);
     for path in [&damaged[0], &ask("github.com", ARCHIVE)] {
@@ -173,6 +188,9 @@ fn a_host_sends_on_only_to_where_it_has_its_files() {
         bad(&world.github, RELEASE, &to, &path);
     }
     // Gradle's are in one repository, and Bazel's hosts have theirs themselves.
+    send_on(&world.github, RELEASE, &world.releases, "kept/1?sig=x");
+    assert_eq!(worker.get(&path).body, b"the tool");
+    worker.r2.take(&path[1..]);
     bad(&world.gradle, GRADLE, &format!("{own}/{RELEASE}"), &ask("services.gradle.org", GRADLE));
     bad(&world.bazel, "a/b.zip", &format!("{}/kept/2", world.releases.url), &ask("mirror.bazel.build", "a/b.zip"));
     bad(&world.bazel, SOURCE, &format!("{}/kept/2", world.releases.url), &ask("bcr.bazel.build", SOURCE));
@@ -191,6 +209,38 @@ fn a_repository_that_was_renamed_is_found() {
     world.github.put_with("/old/r/archive/refs/tags/v1.tar.gz", "", &format!("location: /{ARCHIVE}\r\n"));
     assert_eq!(worker.get(&ask("github.com", "old/r/releases/download/v1/tool.zip")).body, b"the tool");
     assert_eq!(worker.get(&ask("github.com", "old/r/archive/refs/tags/v1.tar.gz")).body, b"the source");
+}
+
+/// A branch's archive looks like a tag's. Kept, it would be the same for ever.
+#[test]
+fn what_changes_is_refused() {
+    let world = world("downloads-branch");
+    let worker = world.worker(&[]);
+    let commit = "7fd1a60b01f91b314f59955a4e4d4e80d8edf11d";
+    for (name, to) in [("next", "refs/heads/next"), ("refs/pull/1/head", "refs/pull/1/head"), ("none", "none"), ("7fd1a60", commit)] {
+        let there = format!("o/r/zip/{to}");
+        send_on(&world.github, &format!("o/r/archive/{name}.zip"), &world.archives, &there);
+        world.archives.put(&format!("/{there}"), "packed");
+    }
+    let get = |name: &str| {
+        let answer = worker.get(&ask("github.com", &format!("o/r/archive/{name}.zip")));
+        format!("{} {}", answer.status, String::from_utf8(answer.body).unwrap())
+    };
+    assert_eq!(get("next"), "403 refs/heads/next changes, and a file here never does: name a tag or a commit\n");
+    assert!(get("refs/pull/1/head").starts_with("403 refs/pull/1/head changes"));
+    assert_eq!((get("none"), get("7fd1a60")), ("404 not found\n".to_owned(), "200 packed".to_owned()));
+    assert_eq!(worker.r2.keys("download/"), ["download/github.com/o/r/archive/7fd1a60.zip"]);
+}
+
+#[test]
+fn a_tag_with_a_slash_or_a_plus_is_found_however_it_is_written() {
+    let world = world("downloads-tag");
+    let worker = world.worker(&[]);
+    send_on(&world.github, "o/r/releases/download/a/v1%2B2/tool.zip", &world.releases, "kept/1?sig=x");
+    for tag in ["a/v1+2", "a%2Fv1%2B2", "a%2fv1%2b2"] {
+        assert_eq!(worker.get(&ask("github.com", &format!("o/r/releases/download/{tag}/tool.zip"))).body, b"the tool", "{tag}");
+    }
+    assert_eq!(world.releases.asked("/kept/1?sig=x"), 1);
 }
 
 #[test]
@@ -213,7 +263,7 @@ fn a_release_of_today_is_held() {
         drop(worker);
         world.worker(&[("INDEX_SECONDS", "0")])
     };
-    worker.r2.put("let-through", "github o/* v1\n");
+    worker.r2.put("let-through", "github O/* v1\n");
     assert_eq!(worker.get(&ask("github.com", RELEASE)).body, b"the tool");
     assert_eq!(worker.get(&ask("services.gradle.org", GRADLE)).status, 403);
 }

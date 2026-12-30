@@ -2,8 +2,8 @@
 
 Fetches packages from public registries once, checks them, and serves them to every build.
 
-A prototype: a Cloudflare Worker that serves Rust crates and Maven repositories. Bazel's other downloads, Python, npm
-and Go are planned ([docs/design.md](docs/design.md)). It is not deployed anywhere.
+A prototype: a Cloudflare Worker that serves Rust crates, Maven repositories and Bazel's downloads. Python, npm and Go
+are planned ([docs/design.md](docs/design.md)). It is not deployed anywhere.
 
 ## On Cloudflare
 
@@ -46,7 +46,7 @@ A changed file keeps its owner and mode, but not an access list. A link to the f
 ### New versions wait 3 days
 
 A version of a crate or of a Maven package is let through 3 days after it was published, and a file of a release on
-GitHub 3 days after it was uploaded. Until then cargo and Gradle don't pick it, and a build that names it fails with a 403 that says until when. cargo shows that text. Gradle shows
+GitHub 3 days after it was uploaded (Gradle's are releases of `gradle/gradle-distributions` there). Until then cargo and Gradle don't pick it, and a build that names it fails with a 403 that says until when. cargo shows that text. Gradle shows
 only the address; ask for it with a token to see the text.
 
 In crates' index such a version is marked as yanked, so `cargo update --precise` and `cargo install --version` say that
@@ -111,7 +111,7 @@ Put this into `muztazh.cfg`, with your address, and `common --downloader_config=
 ```
 rewrite bcr.bazel.build/(.*) https://ADDRESS/download/bcr.bazel.build/$1
 rewrite (mirror|releases).bazel.build/(.*) https://ADDRESS/download/$1.bazel.build/$2
-rewrite github.com/([^/]+/[^/]+/(?:releases/download|archive)/.*) https://ADDRESS/download/github.com/$1
+rewrite github.com/([^/]+/[^/]+/(?:releases/download|archive(?!/refs/heads))/.*) https://ADDRESS/download/github.com/$1
 rewrite services.gradle.org/(distributions/.*) https://ADDRESS/download/services.gradle.org/$1
 rewrite static.crates.io/crates/([^/]+)/([^/]+)/download https://ADDRESS/cargo/crates/$1/$1-$2.crate
 rewrite static.crates.io/crates/([^/]+)/([^/]+\.crate) https://ADDRESS/cargo/crates/$1/$2
@@ -123,6 +123,10 @@ rewrite plugins.gradle.org/m2/(.*) https://ADDRESS/maven/gradle-plugins/$1
 
 The token goes into `~/.netrc`, as `machine ADDRESS login token password TOKEN`.
 
+With these lines Bazel asks only muztazh. With a second line for the same addresses, as
+`rewrite github.com/(.*) github.com/$1` after the third, it goes on to the public address whenever muztazh has no file for
+it: in an outage, and also for a release that is held, or a branch.
+
 ### Plain downloads
 
 `/download/HOST/PATH` is a file of one of these hosts, and of no other:
@@ -131,7 +135,7 @@ The token goes into `~/.netrc`, as `machine ADDRESS login token password TOKEN`.
 | --- | --- |
 | `bcr.bazel.build` | Bazel's registry of modules. All of it is checked after 5 minutes, like an index |
 | `mirror.bazel.build`, `releases.bazel.build` | all files |
-| `github.com` | `OWNER/REPO/releases/download/TAG/FILE`, and `OWNER/REPO/archive/…` as `.tar.gz` or `.zip`, but not of a branch |
+| `github.com` | `OWNER/REPO/releases/download/TAG/FILE`, and `OWNER/REPO/archive/…` as `.tar.gz` or `.zip`, of a tag or a commit. A branch is a 403 that says so: it changes |
 | `services.gradle.org` | `distributions/FILE` |
 
 ### Where an answer came from
@@ -174,7 +178,7 @@ GROUP BY registry, status, cache ORDER BY requests DESC
 ## What it promises
 
 - A package file whose checksum isn't the one its registry publishes is never kept, or sent to its end, nor is one
-  that was cut off or has no published checksum: the answer is a 502.
+  that was cut off or has no published checksum: the answer is a 502. Plain downloads are the exception: see the limits.
 - Requests for the same file at the same time are one request upstream, but for the slow ones below.
 - While upstream is down, what is here is still served: a package file always, an index for at most 7 days after its
   last check. "No such file" from a Maven repository is kept too, for at most a day, because builds ask one repository
@@ -190,8 +194,13 @@ GROUP BY registry, status, cache ORDER BY requests DESC
 - Lists of versions have no checksum that is sure to be of the same version of the list. One is checked against the
   header of its own answer when there is one, and otherwise only for being such a list.
 - Nothing is ever deleted.
-- Of a plain download the first copy is the one that stays. GitHub's archives have no checksum and no date: they aren't
-  compared with anything, aren't held, and can't be over 32 MB. Bazel compares each file with the hash its build names.
+- Many plain downloads have no checksum that muztazh could check: GitHub's archives, and more than half of the release
+  files on GitHub that were looked at, Bazel's own and `uv` among them. Of these it refuses only a web page in place of a
+  file, and one that is cut off. The first copy stays, and Bazel compares it with the hash that its build names. If that
+  says that a copy is wrong, delete it from the bucket, and it is gone for every client an hour later:
+  `wrangler r2 object delete muztazh/download/HOST/PATH --remote`.
+- GitHub's archives have no date, so they aren't held, and no length, so one over 32 MB isn't kept: it is an error, or,
+  if it takes longer than 8 seconds, fetched for each client again.
 - Google's lists of all its packages (`master-index.xml`, `group-index.xml`), which Android Studio reads, aren't served.
 - A file that its registry sends more slowly than about 2.5 MB a second, over the first two minutes, may never get into
   R2. Clients still get it, each from its registry.

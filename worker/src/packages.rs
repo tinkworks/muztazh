@@ -101,6 +101,8 @@ async fn crate_file(env: &Env, head: bool, asked: &Asked, cargo: &cargo::Asked) 
     }
 }
 
+/// For how many seconds a file without a checksum is good.
+const UNCHECKED: &str = "3600";
 const GZIP: &str = "application/gzip";
 
 /// An index file, with the versions marked that are held.
@@ -262,7 +264,7 @@ async fn see_to(env: &Env, asked: &Asked, query: &str) -> Result<Said, Fail> {
     let why = text.trim_end().split_once(": ").map_or("", |(_, why)| why).to_owned();
     Err(match said.status() {
         404 => Fail::Missing,
-        403 => Fail::Held(text.trim_end().to_owned()),
+        403 => Fail::Refused(text.trim_end().to_owned()),
         502 => Fail::Upstream(why),
         _ => Fail::Internal(why),
     })
@@ -298,6 +300,9 @@ async fn file(env: &Env, head: bool, asked: &Asked, key: &str, kind: &str, keep:
     let mut source = "hit".to_owned();
     for _ in 0..2 {
         if let Some(found) = find(env, head, key).await? {
+            // What nobody had a checksum for may turn out to be wrong, and be deleted from R2: then it has to end elsewhere too.
+            let is_checked = Sum::ALL.iter().any(|sum| found.note(sum.name()).is_some());
+            let keep = if is_checked { keep } else { &for_now(UNCHECKED) };
             return Ok(Found::Here(kept(&found, kind, keep, &source)?));
         }
         let said = see_to(env, asked, "");
@@ -389,7 +394,7 @@ pub(crate) async fn listed(env: &Env, file: &maven::Asked) -> Result<Option<Stri
     if old {
         return Err(Fail::Upstream(format!("{name} {version} isn't in the list of versions kept here")));
     }
-    Err(Fail::Held(format!(
+    Err(Fail::Refused(format!(
         "{name} {version} isn't in its list of versions yet, so nobody knows how new it is. muztazh holds new versions"
     )))
 }

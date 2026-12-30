@@ -78,6 +78,10 @@ impl Asked {
         for (escaped, plain) in [("%2B", "+"), ("%2b", "+"), ("%7E", "~"), ("%7e", "~"), ("%40", "@")] {
             path = path.replace(escaped, plain);
         }
+        // To GitHub a tag's slash is the same like this.
+        if host == Host::GitHub {
+            path = path.replace("%2F", "/").replace("%2f", "/");
+        }
         let good = |part: &str| {
             !part.is_empty() && part != "." && part != ".." && part.bytes().all(|b| b.is_ascii_alphanumeric() || b"._-+~@".contains(&b))
         };
@@ -111,7 +115,7 @@ impl Asked {
         Ok(format!("{}/{}", self.host.base(env)?, self.path.replace('+', "%2B")))
     }
 
-    /// The repository and the tag, if this is a file of a release on GitHub. A tag may have slashes.
+    /// The repository, in small letters, and the tag, if this is a file of a release on GitHub. A tag may have slashes.
     pub(crate) fn release(&self) -> Option<(String, &str)> {
         if self.host != Host::GitHub {
             return None;
@@ -119,7 +123,7 @@ impl Asked {
         let mut parts = self.path.splitn(3, '/');
         let (owner, repo) = (parts.next()?, parts.next()?);
         let (tag, _) = parts.next()?.strip_prefix("releases/download/")?.rsplit_once('/')?;
-        Some((format!("{owner}/{repo}"), tag))
+        Some((format!("{owner}/{repo}").to_ascii_lowercase(), tag))
     }
 
     /// Where Gradle has the checksum of one of its files.
@@ -144,7 +148,10 @@ impl Asked {
             Host::Gradle => Some(gradle_files(env)?),
             Host::Registry | Host::Mirror | Host::Bazel => None,
         };
-        if files.and_then(below).is_some() {
+        if let Some(path) = files.and_then(below) {
+            if self.host == Host::GitHub && self.release().is_none() {
+                is_fixed(&path)?;
+            }
             return Ok(To::File(whole));
         }
         // A repository that was renamed, and Gradle's releases.
@@ -162,18 +169,29 @@ fn gradle_files(env: &Env) -> Result<String, Fail> {
     env.base("DOWNLOAD_GRADLE_FILES", "https://downloads.gradle.org")
 }
 
-/// `OWNER/REPO/releases/download/TAG/FILE`, or `OWNER/REPO/archive/` and a tag or a commit. Not what is known to change: a
-/// branch, by the names that most have.
+/// `OWNER/REPO/releases/download/TAG/FILE`, or `OWNER/REPO/archive/` and a tag or a commit. A branch looks the same: only
+/// where GitHub sends on to says which it is.
 fn is_on_github(path: &str) -> bool {
     let mut parts = path.splitn(4, '/');
     let (Some(_), Some(_), Some(kind), Some(rest)) = (parts.next(), parts.next(), parts.next(), parts.next()) else { return false };
     match kind {
         "releases" => rest.strip_prefix("download/").is_some_and(|rest| rest.contains('/')),
-        "archive" => {
-            let name = ARCHIVES.into_iter().find_map(|ending| rest.strip_suffix(ending));
-            name.is_some_and(|name| !name.is_empty() && !name.starts_with("refs/heads/") && !matches!(name, "main" | "master" | "HEAD"))
-        }
+        "archive" => ARCHIVES.iter().any(|ending| rest.strip_suffix(ending).is_some_and(|name| !name.is_empty())),
         _ => false,
+    }
+}
+
+/// Whether GitHub packs an archive of what never changes: `OWNER/REPO/tar.gz/refs/tags/TAG`, or a whole commit's number in
+/// place of the last three.
+fn is_fixed(path: &str) -> Result<(), Fail> {
+    let name = path.splitn(4, '/').nth(3).unwrap_or_default();
+    if name.starts_with("refs/tags/") || name.len() == 40 && name.bytes().all(|b| b.is_ascii_hexdigit()) {
+        Ok(())
+    } else if name.starts_with("refs/") {
+        Err(Fail::Refused(format!("{name} changes, and a file here never does: name a tag or a commit")))
+    } else {
+        // GitHub knows no such name, and says so only there.
+        Err(Fail::Missing)
     }
 }
 
@@ -214,12 +232,12 @@ mod tests {
             "mirror.bazel.build/a/../b",
             "mirror.bazel.build/a//b",
             "mirror.bazel.build/a%2fb",
+            "github.com/o/r/archive/a%2F..%2Fb.zip",
+            "github.com/o/r/archive/a%252Fb.zip",
             "mirror.bazel.build/a b",
             "github.com/o/r",
             "github.com/o/r/releases/latest/download/f.zip",
             "github.com/o/r/releases/download/f.zip",
-            "github.com/o/r/archive/main.tar.gz",
-            "github.com/o/r/archive/refs/heads/x.zip",
             "github.com/o/r/archive/.zip",
             "github.com/o/r/archive/v1",
             "github.com/o/r/raw/v1/f.zip",
@@ -235,8 +253,24 @@ mod tests {
     fn a_release_is_known_by_its_repository_and_tag() {
         let of = |path: &str| Asked::read(&format!("/download/{path}")).unwrap().release().map(|(repo, tag)| format!("{repo} {tag}"));
         assert_eq!(of("github.com/o/r/releases/download/jdk-27%2B4/f.zip").as_deref(), Some("o/r jdk-27+4"));
-        assert_eq!(of("github.com/o/r/releases/download/a/1/f.zip").as_deref(), Some("o/r a/1"));
+        for tag in ["a/1", "a%2F1", "a%2f1"] {
+            assert_eq!(of(&format!("github.com/O/r/releases/download/{tag}/f.zip")).as_deref(), Some("o/r a/1"));
+        }
         assert_eq!(of("github.com/o/r/archive/v1.zip"), None);
         assert_eq!(of("mirror.bazel.build/o/r/releases/download/v1/f.zip"), None);
+    }
+
+    #[test]
+    fn only_a_tag_and_a_commit_never_change() {
+        let commit = "7fd1a60b01f91b314f59955a4e4d4e80d8edf11d";
+        for name in ["refs/tags/v1", "refs/tags/a/v1", commit] {
+            assert_eq!(is_fixed(&format!("o/r/tar.gz/{name}")), Ok(()), "{name}");
+        }
+        for name in ["refs/heads/test", "refs/heads/refs/tags/v1", "refs/pull/1/head"] {
+            assert!(matches!(is_fixed(&format!("o/r/zip/{name}")), Err(Fail::Refused(why)) if why.starts_with(name)), "{name}");
+        }
+        for name in ["none", &commit[1..], ""] {
+            assert_eq!(is_fixed(&format!("o/r/zip/{name}")), Err(Fail::Missing), "{name}");
+        }
     }
 }

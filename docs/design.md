@@ -91,7 +91,7 @@ nobody has asked for 15.
 | npm | `dist.integrity` in the package's document |
 | Python | the hash in the simple API |
 | Go | the sum database. `go` checks it too, and its requests to the database go through here |
-| Plain downloads | the MD5 that Google's storage (Bazel's hosts) and most of GitHub's release files name in the answer, or Gradle's `.sha256` file. It finds a damaged file. GitHub's archives have nothing: the first copy stays, and Bazel compares each file with the hash its build names |
+| Plain downloads | Gradle's `.sha256` file, or the MD5 that Google's storage (Bazel's hosts) names in the answer, and GitHub for some release files. An MD5 finds a damaged file. The other release files (8 of 13 looked at) and GitHub's archives have nothing: the first copy stays, for an hour at a time in Cloudflare's cache, and Bazel compares each file with the hash its build names |
 
 ### When upstream is down
 
@@ -131,7 +131,7 @@ after another, so without it one that is down would stop them all.
 
 ### When muztazh is down
 
-Bazel can try the public address after a rewritten one. cargo, Gradle, npm and uv ask only the address in their
+Bazel tries the public address after a rewritten one if it has a second line for it (README; tested by hand). cargo, Gradle, npm and uv ask only the address in their
 configuration. So `muztazh setup` asks `/healthz` first, then whether the token is good, and sets a client up only then.
 Otherwise it takes out what it had set up before, and the client uses the public registries. In CI that is at the start
 of each job. On a machine that is kept, somebody has to run it in an outage. A token that is refused is an error,
