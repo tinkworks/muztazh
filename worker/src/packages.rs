@@ -101,8 +101,8 @@ async fn crate_file(env: &Env, head: bool, asked: &Asked, cargo: &cargo::Asked) 
     }
 }
 
-/// For how many seconds a file without a checksum is good.
-const UNCHECKED: &str = "3600";
+/// For how many seconds a file is good that may have to be deleted.
+const MAY_GO: &str = "3600";
 const GZIP: &str = "application/gzip";
 
 /// An index file, with the versions marked that are held.
@@ -300,9 +300,10 @@ async fn file(env: &Env, head: bool, asked: &Asked, key: &str, kind: &str, keep:
     let mut source = "hit".to_owned();
     for _ in 0..2 {
         if let Some(found) = find(env, head, key).await? {
-            // What nobody had a checksum for may turn out to be wrong, and be deleted from R2: then it has to end elsewhere too.
+            // What nobody had a checksum for may turn out to be wrong, and a file on GitHub may be replaced under its tag. It is
+            // deleted from R2 then, and has to end elsewhere too.
             let is_checked = Sum::ALL.iter().any(|sum| found.note(sum.name()).is_some());
-            let keep = if is_checked { keep } else { &for_now(UNCHECKED) };
+            let keep = if is_checked && !asked.is_on_github() { keep } else { &for_now(MAY_GO) };
             return Ok(Found::Here(kept(&found, kind, keep, &source)?));
         }
         let said = see_to(env, asked, "");

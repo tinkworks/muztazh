@@ -186,15 +186,16 @@ fn is_on_github(path: &str) -> bool {
 /// `BRANCH~1` too, so a commit counts only if `asked` names that one, in full or by its start.
 fn is_fixed(asked: &str, to: &str) -> Result<(), Fail> {
     let last = |path: &str| path.splitn(4, '/').nth(3).unwrap_or_default().to_owned();
-    let (file, to) = (last(asked), last(to));
+    let (file, to) = (last(asked), last(to).replace("%2B", "+"));
     let name = ARCHIVES.iter().find_map(|ending| file.strip_suffix(ending)).unwrap_or(&file);
     let is_commit = to.len() == 40 && to.bytes().all(|b| b.is_ascii_hexdigit());
     if to.starts_with("refs/tags/") || to.starts_with("tags/") || is_commit && to.starts_with(&name.to_ascii_lowercase()) {
         Ok(())
-    } else if is_commit || to.starts_with("refs/") || to.starts_with("heads/") {
+    } else if is_commit || to != name || ["refs/", "heads/", "pull/"].iter().any(|kind| to.starts_with(kind)) {
+        // Another name is that of a branch that was renamed.
         Err(Fail::Refused(format!("{name} changes, and a file here never does: name a tag or a commit")))
     } else {
-        // GitHub knows no such name, and says so only there.
+        // A name that GitHub doesn't know. It says so only there.
         Err(Fail::Missing)
     }
 }
@@ -283,6 +284,8 @@ mod tests {
             ("refs/tags/v1", "refs/heads/refs/tags/v1"),
             ("heads/test", "heads/test"),
             ("refs/pull/1/head", "refs/pull/1/head"),
+            ("pull/1/head", "pull/1/head"),
+            ("master", "main"),
             ("HEAD", commit),
             ("@", commit),
             ("test~1", commit),
@@ -291,8 +294,8 @@ mod tests {
         ] {
             assert!(matches!(fixed(name, to), Err(Fail::Refused(why)) if why.starts_with(&format!("{name} changes"))), "{name}");
         }
-        for name in ["none", &commit[1..]] {
-            assert_eq!(fixed(name, name), Err(Fail::Missing), "{name}");
+        for (name, to) in [("none", "none"), ("v1+2", "v1%2B2"), (&commit[1..], &commit[1..])] {
+            assert_eq!(fixed(name, to), Err(Fail::Missing), "{name}");
         }
     }
 }

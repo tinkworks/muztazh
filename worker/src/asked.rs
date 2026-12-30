@@ -1,7 +1,7 @@
 //! What a path names, in whichever format.
 
 use crate::cargo;
-use crate::download;
+use crate::download::{self, Host};
 use crate::maven::{self, Repo};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -34,6 +34,11 @@ impl Asked {
             Asked::Maven(asked) => asked.repo.name(),
             Asked::Download(asked) => asked.host.name(),
         }
+    }
+
+    /// Whether it is a plain download from GitHub.
+    pub(crate) fn is_on_github(&self) -> bool {
+        matches!(self, Asked::Download(asked) if asked.host == Host::GitHub)
     }
 
     /// Whether what it names never changes.
