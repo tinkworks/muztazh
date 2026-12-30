@@ -9,13 +9,13 @@ Merging a pull request never releases anything.
 This file, `.github/workflows/release.yml` and `.github/workflows/green.yml` are those of every tool made from
 tinkworks/rust-build. Change them there (`.claude/skills/new-tool/`) and copy them to all the tools with
 `releases.py add`. Only this is different here, because there is more than one crate: the workflow names the crate
-`muztazh`, whose binary is released, and publishes `muztazh-tokens` before it. The Worker isn't part of a release: it
-is deployed from this repository.
+`muztazh`, whose binary is released, and publishes `muztazh-tokens` and `muztazh` together. So does this file, where it
+is about crates. The Worker isn't part of a release: it is deployed from this repository.
 
 The workflows read GitHub and write to it; [release-plan](https://github.com/tinkworks/release-plan) makes their
-decisions, at the version `main`'s `ci/tools.txt` pins (0.4.9 or later): `gather` the lock, tag and CI facts
+decisions, at the version `main`'s `ci/tools.txt` pins (0.5.1 or later): `gather` the lock, tag and CI facts
 from GitHub, `lock` what to do about a lock, `pick` which commit to release, `bump --open-pr` the version `main`
-moves to and its pull request, `publish-crate` the crates.io trusted-publishing step, `brew` the Homebrew formula,
+moves to and its pull request, `publish` what crates.io doesn't have yet, `brew` the Homebrew formula,
 and, in `ci.yml`, `scope` whether the bump pull request only moves versions. Its README says exactly what each one
 answers.
 
@@ -55,7 +55,7 @@ already higher.
    A lock that is there already is first put to `release-plan lock` (see "When a release fails").
 3. **It checks C again, under the lock**, with `pick` on C alone and the tags GitHub has then. If a newer release
    went out in the meantime, the run deletes its lock and stops.
-4. **It builds** the three archives, and the crate from its package.
+4. **It builds** the three archives, and both crates from their packages.
 5. **It tags C** `v<version>`, with the App's token, then makes the GitHub release. The tag is annotated
    `release: run <id>`: on GitHub a job can push a tag and still fail, so only the tag says which run released a
    version, and a later run asks it. A tool with an action (a `binary.json` and a built `pin` subcommand, as
@@ -187,14 +187,15 @@ Once, by the owner:
 3. Add a tag ruleset for `v*` that refuses moving or deleting a tag, and lets the App create one. The release
    makes annotated tags; don't tag a version by hand.
 4. Add an environment called `crates-io` that only `main` can use.
-5. Pin release-plan 0.4.9 or later in `ci/tools.txt` (`releases.py pin`).
+5. Pin release-plan 0.5.1 or later in `ci/tools.txt` (`releases.py pin`): older ones leave crates of this repository
+   behind in `Cargo.lock`.
 6. Optional: the repository variables `RELEASE_MAX_COMMITS` (10) and `RELEASE_MAX_HOURS` (24). See "Sizing the
    limits".
 7. Merge the release files with version 0.1.0 and dispatch Release. It makes the GitHub release, and only warns
    about crates.io: trusted publishing can't create a crate.
-8. Publish that commit by hand, with a crates.io token that can only publish new crates and expires in a day.
-   Revoke it afterwards.
-9. In the crate's settings on crates.io, add a trusted publisher: this repository, workflow `release.yml`,
+8. Publish that commit by hand, `muztazh-tokens` first and then `muztazh`, with a crates.io token that can only publish
+   new crates and expires in a day. Revoke it afterwards.
+9. In the settings of each of the two crates on crates.io, add a trusted publisher: this repository, workflow `release.yml`,
    environment `crates-io`. Then turn on "Require trusted publishing for all new versions", so that a leaked token
    can't publish.
 10. For Homebrew, add an environment called `release` that only `main` can use (not `v*` tags: anybody who can push

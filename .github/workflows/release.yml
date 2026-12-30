@@ -544,9 +544,6 @@ jobs:
     permissions:
       contents: read
       id-token: write
-    env:
-      NAME: ${{ needs.pick.outputs.name }}
-      VERSION: ${{ needs.pick.outputs.version }}
     steps:
       - name: Hold the lock
         env:
@@ -560,13 +557,31 @@ jobs:
           persist-credentials: false
           ref: ${{ needs.pick.outputs.c }}
       - run: rustup show active-toolchain || rustup toolchain install
-      # A rerun of a published version does nothing.
-      - name: Publish
+      # Trusted publishing can't create a crate: until the first version of each is out, this only warns.
+      - name: What can be published
+        id: crates
         run: |
           set -euo pipefail
           PLAN=$(PINNED_DIR="$RUNNER_TEMP/tools" scripts/pinned-binary.sh tinkworks/release-plan)
-          # What `muztazh` needs comes first. cargo waits until crates.io has it.
-          for name in muztazh-tokens "$NAME"; do "$PLAN" publish-crate --name "$name" --version "$VERSION"; done
+          echo "plan=$PLAN" >>"$GITHUB_OUTPUT"
+          new=$("$PLAN" publish unpublished | tr '\n' ' ')
+          if [[ -n "$new" ]]; then
+            echo "::warning::not on crates.io yet: ${new}(publish the first version by hand, see RELEASING.md). Nothing was published."
+          else
+            echo "ready=true" >>"$GITHUB_OUTPUT"
+          fi
+      # One short-lived token for both crates.
+      - id: auth
+        if: steps.crates.outputs.ready == 'true'
+        uses: rust-lang/crates-io-auth-action@3268eb413133e2960fa4ae0e963ca76380c54cd9 # v1.0.6
+      # One `cargo publish` of what crates.io doesn't have: cargo sorts the crates by what they need, and a rerun
+      # skips those that are out.
+      - name: Publish
+        if: steps.crates.outputs.ready == 'true'
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ steps.auth.outputs.token }}
+          PLAN: ${{ steps.crates.outputs.plan }}
+        run: '"$PLAN" publish publish'
 
   # The Homebrew formula in tinkworks/homebrew-tap, for a stable version of a tool that the tap has already. Two jobs:
   # this one renders it and runs the tap's own check, without the tap's token; `homebrew` pushes it. The release never
