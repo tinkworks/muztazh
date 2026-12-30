@@ -5,13 +5,13 @@ use std::future::Future;
 use std::pin::pin;
 
 use futures_util::future::{Either, select};
-use js_sys::{Date, Object, Promise, Reflect, Uint8Array};
+use js_sys::{Array, Date, Object, Promise, Reflect, Uint8Array};
 use muztazh_tokens::hex;
 use wasm_bindgen::prelude::*;
 use wasm_bindgen_futures::JsFuture;
-use web_sys::{AbortController, ReadableStream, RequestInit, Response, Url, WritableStream};
+use web_sys::{AbortController, ReadableStream, RequestInit, Response, Url, WritableStream, console};
 
-use crate::fail::Fail;
+use crate::fail::{Fail, said};
 
 #[wasm_bindgen]
 extern "C" {
@@ -22,6 +22,9 @@ extern "C" {
     pub(crate) fn files(this: &Env) -> Bucket;
     #[wasm_bindgen(method, getter, js_name = ONE)]
     fn one(this: &Env) -> Objects;
+    /// `None` where it isn't set up, as in most tests.
+    #[wasm_bindgen(method, getter, js_name = METRICS)]
+    fn metrics(this: &Env) -> Option<Dataset>;
 
     /// R2: <https://developers.cloudflare.com/r2/api/workers/workers-api-reference/>.
     pub(crate) type Bucket;
@@ -46,6 +49,12 @@ extern "C" {
     fn notes(this: &Kept) -> JsValue;
     #[wasm_bindgen(method, catch)]
     pub(crate) async fn text(this: &Kept) -> Result<JsValue, JsValue>;
+
+    /// Analytics Engine: <https://developers.cloudflare.com/analytics/analytics-engine/>.
+    type Dataset;
+    /// Returns at once. Cloudflare writes it later.
+    #[wasm_bindgen(method, catch, js_name = writeDataPoint)]
+    fn write(this: &Dataset, point: &Object) -> Result<(), JsValue>;
 
     type Objects;
     #[wasm_bindgen(method, js_name = getByName)]
@@ -121,6 +130,23 @@ impl Env {
             Ok(text.trim_end_matches('/').to_owned())
         } else {
             Err(Fail::Internal(format!("{name}: {text}: an upstream needs https")))
+        }
+    }
+
+    /// Notes a request for the metrics: `about` in the order that README.md has it. A client gets its answer without this too.
+    pub(crate) fn count(&self, client: &str, about: &[&str], numbers: &[f64]) {
+        let Some(metrics) = self.metrics() else { return };
+        let point = Object::new();
+        let list = |texts: &[&str]| texts.iter().map(|text| JsValue::from(*text)).collect::<Array>();
+        // What it samples by, and of at most 96 bytes. A name is ASCII.
+        let index = client.get(..96).unwrap_or(client);
+        let numbers = numbers.iter().map(|number| JsValue::from(*number)).collect::<Array>();
+        let done = Reflect::set(&point, &"indexes".into(), &list(&[index]))
+            .and_then(|_| Reflect::set(&point, &"blobs".into(), &list(&[&[client], about].concat())))
+            .and_then(|_| Reflect::set(&point, &"doubles".into(), &numbers))
+            .and_then(|_| metrics.write(&point));
+        if let Err(error) = done {
+            console::error_1(&format!("metrics: {}", said(&error)).into());
         }
     }
 

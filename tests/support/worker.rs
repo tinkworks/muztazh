@@ -22,7 +22,19 @@ export const Packages = { async fetch(request, env, context) {
   headers.set("x-keep", `${got.status} ${got.headers.get("cache-control")}`);
   return new Response(got.body, { status: got.status, headers });
 } };
-export default main;
+// The metrics, which workerd has no place for, in a header.
+export default { async fetch(request, env, context) {
+  if (!env.SHOW_METRICS) return main.fetch(request, env, context);
+  const points = [];
+  const METRICS = { writeDataPoint(point) {
+    if (env.SHOW_METRICS === "broken") throw new Error("no metrics today");
+    points.push(point);
+  } };
+  const got = await main.fetch(request, { ...env, METRICS }, context);
+  const headers = new Headers(got.headers);
+  headers.set("x-metrics", JSON.stringify(points));
+  return new Response(got.body, { status: got.status, headers });
+} };
 "#;
 
 /// `$WORKERD`, or the one on the `PATH`.

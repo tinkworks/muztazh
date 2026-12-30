@@ -25,6 +25,11 @@ class_name = "One"
 tag = "v1"
 new_sqlite_classes = ["One"]
 
+# A line for each request of a client: README.md, "Metrics".
+[[analytics_engine_datasets]]
+binding = "METRICS"
+dataset = "muztazh"
+
 # Cloudflare's cache is behind the check of the token: only what `Packages` answers goes into it.
 [cache]
 enabled = false

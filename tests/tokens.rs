@@ -213,3 +213,85 @@ fn changes_at_once_are_all_made() {
     let text = std::fs::read_to_string(&file).unwrap();
     assert!(text.lines().count() == 8 && !text.contains("old"), "{text}");
 }
+
+#[test]
+fn each_request_of_a_client_is_a_line_of_the_metrics() {
+    let world = world("metrics");
+    let worker = world.worker(&[("SHOW_METRICS", "yes")]);
+    let file = world.ask_file();
+    // The numbers are the milliseconds until the answer and its length.
+    let line = |method: &str, path: &str, headers: &[(&str, &str)]| {
+        let answer = worker.ask(method, path, headers);
+        let points: Vec<serde_json::Value> = serde_json::from_str(answer.header("x-metrics")).unwrap();
+        let [point] = &points[..] else { panic!("{points:?}") };
+        assert_eq!(point["indexes"], serde_json::json!(["ci"]));
+        let time = point["doubles"][0].as_f64().unwrap();
+        assert!((0.0..10_000.0).contains(&time), "{time}");
+        let about: Vec<_> = point["blobs"].as_array().unwrap().iter().map(|text| text.as_str().unwrap()).collect();
+        format!("{} {}", about.join(" "), point["doubles"][1])
+    };
+    let size = world.file.len();
+    assert_eq!(line("GET", &file, &[]), format!("ci GET crates 200 miss {size}"));
+    assert_eq!(line("HEAD", &file, &[]), "ci HEAD crates 200 hit 0");
+    let etag = worker.get(&file).header("etag").to_owned();
+    assert_eq!(line("GET", &file, &[("if-none-match", &etag)]), "ci GET crates 304 hit 0");
+    assert!(line("GET", CONFIG, &[]).starts_with("ci GET - 200 - "));
+    assert!(line("GET", "/nothing", &[]).starts_with("ci GET - 404 - "));
+    world.registry.mood(support::Mood::Down);
+    assert!(line("GET", "/maven/central/a/b/1/b-1.jar", &[]).starts_with("ci GET central 502 - "));
+    for (repo, path) in [("google", "/maven/google/a/b/1/b-1.jar"), ("gradle-plugins", "/maven/gradle-plugins/a/b/1/b-1.jar")] {
+        assert!(line("GET", path, &[]).starts_with(&format!("ci GET {repo} 502 - ")));
+    }
+    // Who has no token can't fill them.
+    let nobody = worker.muztazh.get(&file, &[]);
+    assert_eq!((nobody.status, nobody.header("x-metrics")), (401, "[]"));
+    // Nor does a client wait for them, or get less.
+    let broken = world.worker(&[("SHOW_METRICS", "broken")]);
+    assert_eq!(broken.get(&file).status, 502);
+    world.registry.mood(support::Mood::Well);
+    assert_eq!(broken.get(&file).body, world.file);
+}
+
+/// The time is all that the client waited, for the list of tokens too.
+#[test]
+fn the_metrics_have_the_time_a_client_waited() {
+    let world = world("metrics-time");
+    let worker = world.worker(&[("SHOW_METRICS", "yes")]);
+    // The second is a little less, because the request takes a moment to get there.
+    let (wait, least) = (Duration::from_millis(700), Duration::from_millis(500));
+    let time = |path: &str, hold: &dyn Fn(bool)| {
+        hold(true);
+        let (start, begun) = (Instant::now(), worker.begin("GET", path, &[]));
+        #[expect(clippy::disallowed_methods, reason = "the time itself is what is tested")]
+        std::thread::sleep(wait);
+        hold(false);
+        let answer = begun.end();
+        let points: serde_json::Value = serde_json::from_str(answer.header("x-metrics")).unwrap();
+        let time = Duration::from_secs_f64(points[0]["doubles"][0].as_f64().unwrap() / 1000.0);
+        // The Worker's clock has whole milliseconds, so its time may be one too long.
+        assert!(answer.status == 200 && time <= start.elapsed() + Duration::from_millis(1), "{} {time:?}", answer.status);
+        time
+    };
+    assert!(time(CONFIG, &|held| worker.r2.hold(held)) > least);
+    assert!(time(&world.ask_file(), &|held| world.registry.hold(held)) > least);
+}
+
+/// Analytics Engine takes an index of 96 bytes at most, and a name may have 100.
+#[test]
+fn a_long_name_is_counted_too() {
+    let world = world("metrics-long");
+    let worker = world.worker(&[("SHOW_METRICS", "yes")]);
+    let name = "a".repeat(100);
+    let token = add(&world.dir.join("tokens"), &name);
+    publish(&world, &worker);
+    let start = Instant::now();
+    let points = loop {
+        let answer = worker.muztazh.get(CONFIG, &[("authorization", &token)]);
+        if answer.status == 200 {
+            break answer.header("x-metrics").to_owned();
+        }
+        assert!(start.elapsed() < Duration::from_secs(11));
+    };
+    let points: serde_json::Value = serde_json::from_str(&points).unwrap();
+    assert_eq!((&points[0]["indexes"][0], &points[0]["blobs"][0]), (&name[..96].into(), &name.into()));
+}
