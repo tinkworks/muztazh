@@ -9,6 +9,7 @@ use crate::answer::{FOR_EVER, IS, SECONDS, X_CACHE, changed, for_now, kept, pass
 use crate::asked::{Asked, Is};
 use crate::cargo;
 use crate::cloudflare::{Env, Kept, hash_of, within};
+use crate::download;
 use crate::fail::Fail;
 use crate::file::{Opened, open, pass_on};
 use crate::hold::Hold;
@@ -52,6 +53,19 @@ async fn look_for(request: &Request, env: &Env) -> Result<Response, Fail> {
             Found::In(repo, ..) => Err(Fail::Internal(format!("{} is in {}", asked.path(), repo.name()))),
         },
         Asked::Maven(maven) => in_repositories(env, head, maven.clone()).await,
+        Asked::Download(download) => {
+            let (key, kind) = (&download.key(), download::content_type(&download.path));
+            let found = if download.is_file() {
+                file(env, head, &asked, key, kind, FOR_EVER).await?
+            } else {
+                index(env, head, &asked, key, kind).await?
+            };
+            match found {
+                Found::Here(response) => Ok(response),
+                Found::Missing(..) => Err(Fail::Missing),
+                Found::In(repo, ..) => Err(Fail::Internal(format!("{} is in {}", asked.path(), repo.name()))),
+            }
+        }
     }
 }
 

@@ -6,6 +6,7 @@ use std::io::{BufRead as _, BufReader, Read as _, Write as _};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::sync::{Arc, Condvar, Mutex};
 
+use md5::Md5;
 use serde_json::{Value, json};
 use sha1::Sha1;
 use sha2::{Digest as _, Sha256, Sha512};
@@ -127,6 +128,8 @@ impl R2 {
         }
         if method == "put" {
             let sums = [
+                // The one that `workerd` sends like this.
+                ("md5", base64(&Md5::digest(&content))),
                 ("sha1", format!("{:x}", Sha1::digest(&content))),
                 ("sha256", format!("{:x}", Sha256::digest(&content))),
                 ("sha512", format!("{:x}", Sha512::digest(&content))),
@@ -154,4 +157,13 @@ impl R2 {
         drop(state);
         stream.write_all(&all).ok()
     }
+}
+
+pub(crate) fn base64(bytes: &[u8]) -> String {
+    const DIGITS: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let of = |three: &[u8]| {
+        let bits = (0..3).fold(0, |bits, at| (bits << 8) | u32::from(three.get(at).copied().unwrap_or(0)));
+        (0..4).map(|at| if at > three.len() { '=' } else { char::from(DIGITS[(bits >> (18 - 6 * at)) as usize & 63]) }).collect::<String>()
+    };
+    bytes.chunks(3).map(of).collect()
 }

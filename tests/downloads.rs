@@ -1,0 +1,238 @@
+//! Plain downloads in Cloudflare's own runtime, from hosts on this machine.
+
+#[expect(dead_code, reason = "some of it is for the formats' tests")]
+mod support;
+
+use md5::{Digest as _, Md5};
+use sha2::Sha256;
+use support::r2::base64;
+use support::worker::Worker;
+use support::{Mood, Registry, scratch};
+
+const RELEASE: &str = "o/r/releases/download/v1/tool.zip";
+const ARCHIVE: &str = "o/r/archive/refs/tags/v1.tar.gz";
+const SOURCE: &str = "modules/m/1.0/source.json";
+const GRADLE: &str = "distributions/gradle-1.0-bin.zip";
+
+struct World {
+    /// Bazel's three hosts.
+    bazel: Registry,
+    github: Registry,
+    /// Where GitHub has the files of releases, and where it packs archives.
+    releases: Registry,
+    archives: Registry,
+    gradle: Registry,
+    gradle_files: Registry,
+    dir: std::path::PathBuf,
+}
+
+/// As Google's storage says it, beside another.
+fn google(content: &str) -> String {
+    format!("x-goog-hash: crc32c=1kFuMg==,md5={}\r\n", base64(&Md5::digest(content)))
+}
+
+fn microsoft(content: &str) -> String {
+    format!("x-ms-blob-content-md5: {}\r\n", base64(&Md5::digest(content)))
+}
+
+fn send_on(from: &Registry, path: &str, to: &Registry, there: &str) {
+    from.put_with(&format!("/{path}"), "", &format!("location: {}/{there}\r\n", to.url));
+}
+
+fn world(name: &str) -> World {
+    let new = Registry::start;
+    let world =
+        World { bazel: new(), github: new(), releases: new(), archives: new(), gradle: new(), gradle_files: new(), dir: scratch(name) };
+    world.bazel.put_with(&format!("/{SOURCE}"), "{\"url\": 1}", &google("{\"url\": 1}"));
+    send_on(&world.github, RELEASE, &world.releases, "kept/1?sig=x");
+    world.releases.put_with("/kept/1?sig=x", "the tool", &microsoft("the tool"));
+    send_on(&world.github, ARCHIVE, &world.archives, "o/r/tar.gz/refs/tags/v1");
+    // It is packed when it is asked for, so nobody knows its length.
+    world.archives.put_with("/o/r/tar.gz/refs/tags/v1", "a\r\nthe source\r\n0\r\n\r\n", "no-length: 1\r\ntransfer-encoding: chunked\r\n");
+    // Gradle's goes over GitHub, and only Gradle has its checksum.
+    let release = "gradle/gradle-distributions/releases/download/v1.0.0/gradle-1.0-bin.zip";
+    send_on(&world.gradle, GRADLE, &world.github, release);
+    send_on(&world.github, release, &world.releases, "kept/2");
+    world.releases.put("/kept/2", "gradle");
+    world.gradle_files.put(&format!("/{GRADLE}.sha256"), format!("{:x}", Sha256::digest("gradle")));
+    world
+}
+
+impl World {
+    fn worker(&self, settings: &[(&str, &str)]) -> Worker {
+        let mut all = vec![("DOWNLOAD_REGISTRY", self.bazel.url.as_str()), ("DOWNLOAD_MIRROR", &self.bazel.url)];
+        all.extend([("DOWNLOAD_BAZEL", self.bazel.url.as_str()), ("DOWNLOAD_GITHUB", &self.github.url)]);
+        all.extend([("DOWNLOAD_GITHUB_RELEASES", self.releases.url.as_str()), ("DOWNLOAD_GITHUB_ARCHIVES", &self.archives.url)]);
+        all.extend([("DOWNLOAD_GRADLE", self.gradle.url.as_str()), ("DOWNLOAD_GRADLE_FILES", &self.gradle_files.url)]);
+        all.extend(settings);
+        Worker::start(&self.dir, &all)
+    }
+
+    fn mood(&self, mood: Mood) {
+        for host in [&self.bazel, &self.github, &self.releases, &self.archives, &self.gradle, &self.gradle_files] {
+            host.mood(mood);
+        }
+    }
+}
+
+fn ask(host: &str, path: &str) -> String {
+    format!("/download/{host}/{path}")
+}
+
+#[test]
+fn a_download_is_fetched_once_from_where_its_host_sends_on_to() {
+    let world = world("downloads");
+    let worker = world.worker(&[]);
+    let all = [
+        (ask("github.com", RELEASE), "the tool"),
+        (ask("github.com", ARCHIVE), "the source"),
+        (ask("services.gradle.org", GRADLE), "gradle"),
+    ];
+    for source in ["miss", "hit"] {
+        for (path, content) in &all {
+            let answer = worker.get(path);
+            assert_eq!((answer.status, answer.header("x-cache")), (200, source), "{path}");
+            assert_eq!(String::from_utf8(answer.body.clone()).unwrap(), *content);
+            assert_eq!(answer.header("x-keep"), "200 public, max-age=31536000, immutable");
+        }
+        // The second time nobody is there to ask.
+        world.mood(Mood::Down);
+    }
+    assert_eq!(world.releases.asked("/kept/1?sig=x"), 1);
+    // Who has no token gets nothing.
+    assert_eq!(worker.muztazh.get(&all[0].0, &[]).status, 401);
+}
+
+#[test]
+fn what_bazels_registry_says_is_checked_when_due() {
+    let world = world("downloads-registry");
+    let worker = world.worker(&[("INDEX_SECONDS", "0")]);
+    let path = ask("bcr.bazel.build", SOURCE);
+    let answer = worker.get(&path);
+    assert_eq!((answer.status, answer.header("content-type"), &answer.body[..]), (200, "application/json", &b"{\"url\": 1}"[..]));
+    assert_eq!(worker.get(&path).header("x-cache"), "checked");
+    world.bazel.put_with(&format!("/{SOURCE}"), "{\"url\": 22}", &google("{\"url\": 22}"));
+    assert_eq!(worker.get(&path).body, b"{\"url\": 22}");
+    // One that came damaged isn't kept.
+    world.bazel.put_with(&format!("/{SOURCE}"), "{\"url\": 333}", &google("{\"url\": 334}"));
+    let answer = worker.get(&path);
+    assert_eq!((answer.header("x-cache"), &answer.body[..]), ("stale", &b"{\"url\": 22}"[..]));
+    assert_eq!(worker.get(&ask("bcr.bazel.build", "modules/none/metadata.json")).status, 404);
+}
+
+#[test]
+fn a_damaged_download_is_an_error_and_not_kept() {
+    let world = world("downloads-damaged");
+    let worker = world.worker(&[]);
+    world.releases.put_with("/kept/1?sig=x", "the t00l", &microsoft("the tool"));
+    world.releases.put("/kept/2", "grad1e");
+    world.bazel.put_with("/a/b.zip", "damaged", &google("whole"));
+    let damaged = [ask("github.com", RELEASE), ask("services.gradle.org", GRADLE), ask("mirror.bazel.build", "a/b.zip")];
+    for path in &damaged {
+        let answer = worker.get(path);
+        // A signature in an address isn't for everybody.
+        assert!(answer.status == 502 && !String::from_utf8_lossy(&answer.body).contains("sig="), "{path}");
+    }
+    // Gradle without its checksum, too.
+    world.releases.put("/kept/2", "gradle");
+    world.gradle_files.put(&format!("/{GRADLE}.sha256"), "<html>");
+    assert_eq!(worker.get(&damaged[1]).status, 502);
+    // And one that nobody has a checksum for, cut off.
+    world.releases.put("/kept/1?sig=x", "the tool");
+    world.mood(Mood::CutsOff);
+    for path in [&damaged[0], &ask("github.com", ARCHIVE)] {
+        assert_eq!(worker.get(path).status, 502, "{path}");
+    }
+    assert_eq!(worker.r2.keys("download/"), [""; 0]);
+}
+
+#[test]
+fn a_host_sends_on_only_to_where_it_has_its_files() {
+    let world = world("downloads-elsewhere");
+    let worker = world.worker(&[]);
+    let elsewhere = Registry::start();
+    elsewhere.put("/kept/1", "another");
+    let path = ask("github.com", RELEASE);
+    let bad = |from: &Registry, at: &str, to: &str, path: &str| {
+        from.put_with(&format!("/{at}"), "", &format!("location: {to}\r\n"));
+        let answer = worker.get(path);
+        assert_eq!(answer.status, 502, "{to}: {}", String::from_utf8_lossy(&answer.body));
+    };
+    let own = &world.github.url;
+    for to in [
+        format!("{}/kept/1", elsewhere.url),
+        format!("{}@{}/kept/1", world.releases.url, &elsewhere.url["http://".len()..]),
+        format!("{}/o/r/zip/v1", world.archives.url),
+        format!("{own}/login"),
+        format!("{own}/{ARCHIVE}"),
+        format!("{own}/{RELEASE}"),
+        "/login".to_owned(),
+    ] {
+        bad(&world.github, RELEASE, &to, &path);
+    }
+    // Gradle's are in one repository, and Bazel's hosts have theirs themselves.
+    bad(&world.gradle, GRADLE, &format!("{own}/{RELEASE}"), &ask("services.gradle.org", GRADLE));
+    bad(&world.bazel, "a/b.zip", &format!("{}/kept/2", world.releases.url), &ask("mirror.bazel.build", "a/b.zip"));
+    bad(&world.bazel, SOURCE, &format!("{}/kept/2", world.releases.url), &ask("bcr.bazel.build", SOURCE));
+    assert_eq!((elsewhere.asked_at_all(), worker.r2.keys("download/")), (0, vec![]));
+    // For ever in a circle.
+    let (one, two) = ("a/r/releases/download/v1/tool.zip", "b/r/releases/download/v1/tool.zip");
+    send_on(&world.github, one, &world.github, two);
+    bad(&world.github, two, &format!("{own}/{one}"), &ask("github.com", one));
+}
+
+#[test]
+fn a_repository_that_was_renamed_is_found() {
+    let world = world("downloads-renamed");
+    let worker = world.worker(&[]);
+    send_on(&world.github, "old/r/releases/download/v1/tool.zip", &world.github, RELEASE);
+    world.github.put_with("/old/r/archive/refs/tags/v1.tar.gz", "", &format!("location: /{ARCHIVE}\r\n"));
+    assert_eq!(worker.get(&ask("github.com", "old/r/releases/download/v1/tool.zip")).body, b"the tool");
+    assert_eq!(worker.get(&ask("github.com", "old/r/archive/refs/tags/v1.tar.gz")).body, b"the source");
+}
+
+#[test]
+fn a_release_of_today_is_held() {
+    let world = world("downloads-held");
+    let worker = world.worker(&[]);
+    // HTTP's own form of a time, and far enough ahead for any day this runs on.
+    let new = "last-modified: Fri, 01 Jan 2100 00:00:00 GMT\r\n";
+    world.releases.put_with("/kept/1?sig=x", "the tool", &format!("{}{new}", microsoft("the tool")));
+    world.releases.put_with("/kept/2", "gradle", new);
+    for (path, name) in
+        [(ask("github.com", RELEASE), "o/r v1 "), (ask("services.gradle.org", GRADLE), "gradle/gradle-distributions v1.0.0 ")]
+    {
+        let answer = worker.get(&path);
+        let why = String::from_utf8(answer.body).unwrap();
+        assert!(answer.status == 403 && why.starts_with(name), "{}: {why}", answer.status);
+    }
+    assert_eq!(worker.r2.keys("download/"), [""; 0]);
+    let worker = {
+        drop(worker);
+        world.worker(&[("INDEX_SECONDS", "0")])
+    };
+    worker.r2.put("let-through", "github o/* v1\n");
+    assert_eq!(worker.get(&ask("github.com", RELEASE)).body, b"the tool");
+    assert_eq!(worker.get(&ask("services.gradle.org", GRADLE)).status, 403);
+}
+
+#[test]
+fn a_large_download_is_sent_while_it_arrives() {
+    let world = world("downloads-large");
+    let worker = world.worker(&[("SLOW_SECONDS", "1")]);
+    let large = "a large tool ".repeat(100_000);
+    // One with a checksum, and one that nobody has one for.
+    for (at, headers) in [("a.zip", google(&large)), ("b.zip", String::new())] {
+        world.bazel.put_with(&format!("/{at}"), large.as_str(), &headers);
+    }
+    world.bazel.put_with("/wrong.zip", large.as_str(), &google("another"));
+    world.mood(Mood::Pauses);
+    let mut asked = ["a.zip", "b.zip", "wrong.zip"].map(|at| worker.begin("GET", &ask("mirror.bazel.build", at), &[]));
+    for begun in &mut asked {
+        begun.wait_for(200_000);
+    }
+    world.mood(Mood::Well);
+    let [first, second, wrong] = asked.map(support::Begun::end);
+    assert!(first.body == large.as_bytes() && second.body == large.as_bytes());
+    assert!(wrong.body.len() < large.len());
+}

@@ -6,7 +6,7 @@ use std::collections::VecDeque;
 use std::future::Future;
 
 use js_sys::{Reflect, Uint8Array};
-use muztazh_tokens::hex;
+use muztazh_tokens::{base64, hex};
 use wasm_bindgen::prelude::*;
 use wasm_bindgen_futures::{JsFuture, spawn_local};
 use web_sys::{ReadableStream, ReadableStreamDefaultReader, Response, WritableStream, WritableStreamDefaultWriter, console};
@@ -14,6 +14,7 @@ use web_sys::{ReadableStream, ReadableStreamDefaultReader, Response, WritableStr
 use crate::asked::Asked;
 use crate::cargo;
 use crate::cloudflare::{DigestStream, Env, FixedLengthStream, now, within};
+use crate::download::{self, To};
 use crate::fail::{Fail, said};
 use crate::hold::{self, Hold, seconds};
 use crate::maven::{self, Repo, Sum, plugin_file};
@@ -27,6 +28,8 @@ const MAX_FILE: f64 = 2.0 * 1024.0 * 1024.0 * 1024.0;
 pub(crate) const MAX_SUM: u32 = 4 << 10;
 /// Milliseconds all of a file may take, but for the time that its size gives it.
 const WAIT_FILE: u32 = 120_000;
+/// How many addresses a download is looked for at: Gradle's sends on to GitHub, and that to where it has the file.
+const HOPS: usize = 4;
 /// Milliseconds a checksum file may take.
 const WAIT_SUM: u32 = 10_000;
 /// Milliseconds without a byte, after which a file that is passed on is given up.
@@ -38,8 +41,8 @@ const BACK: u32 = 64 << 10;
 pub(crate) struct Begun {
     pub(crate) url: String,
     pub(crate) response: Response,
-    pub(crate) sum: Sum,
-    pub(crate) hex: String,
+    /// `None` if nobody says.
+    pub(crate) sum: Option<(Sum, String)>,
 }
 
 pub(crate) enum Opened<T> {
@@ -63,6 +66,7 @@ pub(crate) async fn open<T, F: Future<Output = Result<T, Fail>>>(
             known(&url, sha256, coming, with, async |_| Ok(())).await.map(Opened::Here)
         }
         Asked::Maven(asked) if asked.kind == maven::Kind::File => in_repository(env, asked, coming, with).await,
+        Asked::Download(asked) if asked.is_file() => downloaded(env, asked, coming, with).await.map(Opened::Here),
         _ => Err(Fail::Missing),
     }
 }
@@ -158,7 +162,7 @@ async fn known<T, F: Future<Output = Result<T, Fail>>>(
         coming();
         check(&response).await?;
         fits(url, &response)?;
-        with(Begun { url: url.to_owned(), response, sum: Sum::Sha256, hex: sha256.to_owned() }).await
+        with(Begun { url: url.to_owned(), response, sum: Some((Sum::Sha256, sha256.to_owned())) }).await
     })
     .await
 }
@@ -181,8 +185,8 @@ async fn in_repository<T, F: Future<Output = Result<T, Fail>>>(
             coming();
             old_enough(env, hold.as_ref(), asked, &response).await?;
             fits(url, &response)?;
-            let (sum, hex) = published(url, &response).await?;
-            with(Begun { url: url.clone(), response, sum, hex }).await.map(Ok)
+            let sum = Some(published(url, &response).await?);
+            with(Begun { url: url.clone(), response, sum }).await.map(Ok)
         })
         .await?
     };
@@ -205,6 +209,65 @@ async fn in_repository<T, F: Future<Output = Result<T, Fail>>>(
     asked.sent_on(env, &to).map(Opened::Moved)
 }
 
+/// A plain download, from wherever its host sends on to.
+async fn downloaded<T, F: Future<Output = Result<T, Fail>>>(
+    env: &Env,
+    asked: &download::Asked,
+    coming: impl Fn(),
+    with: impl Fn(Begun) -> F,
+) -> Result<T, Fail> {
+    let (coming, with, hold) = (&coming, &with, &Hold::now(env).await?);
+    let (mut at, mut url, nothing) = (asked.clone(), asked.url(env)?, Known::default());
+    for _ in 0..HOPS {
+        let (from, of, name) = (&url, &at, upstream::shown(&url));
+        let got = upstream::get(from, &nothing, WAIT_FILE, |got| async move {
+            let response = match got {
+                Got::Moved(to) => return Ok(Err(to)),
+                got => got.file(name)?,
+            };
+            coming();
+            // Of a release GitHub says when the file was uploaded, and of an archive nothing.
+            if let (Some(hold), Some((repo, tag)), Some(uploaded)) = (hold, of.release(), hold::published(&response)?)
+                && hold.has("github", &repo, tag, Some(&uploaded))
+            {
+                drop_rest(&response).await;
+                return Err(hold.refusal(&repo, tag, &uploaded));
+            }
+            fits(name, &response)?;
+            let sum = match md5(&response)? {
+                Some(md5) => Some((Sum::Md5, md5)),
+                None => match asked.gradle_sum(env)? {
+                    Some(url) => Some((Sum::Sha256, checksum(&url, Sum::Sha256).await?.ok_or_else(|| no_checksum(name))?)),
+                    None => None,
+                },
+            };
+            with(Begun { url: name.to_owned(), response, sum }).await.map(Ok)
+        });
+        let to = match got.await? {
+            Ok(done) => return Ok(done),
+            Err(to) => to,
+        };
+        match at.sent_on(env, &to)? {
+            To::File(file) => url = file,
+            To::Other(other) => (url, at) = (other.url(env)?, other),
+        }
+    }
+    Err(Fail::Upstream(format!("{}: sent on more than {} times", asked.path(), HOPS - 1)))
+}
+
+fn no_checksum(url: &str) -> Fail {
+    Fail::Upstream(format!("{url}: its repository has no checksum for it"))
+}
+
+/// The MD5 that Google's and Microsoft's storage name in the answer itself, for Bazel's hosts and GitHub's releases. It
+/// finds a damaged file; against a forged one, Bazel has a hash of its own.
+pub(crate) fn md5(response: &Response) -> Result<Option<String>, JsValue> {
+    let google = response.headers().get("x-goog-hash")?;
+    let google = google.as_deref().and_then(|all| all.split(',').find_map(|one| one.trim().strip_prefix("md5=")));
+    let microsoft = response.headers().get("x-ms-blob-content-md5")?;
+    Ok(google.or(microsoft.as_deref()).and_then(base64).filter(|md5| md5.len() == 16).map(|md5| hex(&md5)))
+}
+
 fn fits(url: &str, response: &Response) -> Result<(), Fail> {
     match length(response)? {
         Some(length) if length > MAX_FILE => Err(Fail::Upstream(format!("{url}: {length} bytes are too many"))),
@@ -218,24 +281,27 @@ async fn published(url: &str, response: &Response) -> Result<(Sum, String), Fail
         return Ok((Sum::Sha1, hex));
     }
     for sum in [Sum::Sha1, Sum::Sha256, Sum::Sha512] {
-        let url = &format!("{url}{}", sum.suffix());
-        let nothing = Known::default();
-        let text = upstream::get(url, &nothing, WAIT_SUM, |got| async move {
-            match got {
-                Got::File(response) => body(url, &response, MAX_SUM).await.map(Some),
-                _ => Ok(None),
-            }
-        });
-        match text.await {
-            Ok(Some(text)) => {
-                let hex = sum.read(&text).ok_or_else(|| Fail::Upstream(format!("{url}: not a checksum")))?;
-                return Ok((sum, hex));
-            }
-            Ok(None) | Err(Fail::Missing) => {}
-            Err(fail) => return Err(fail),
+        if let Some(hex) = checksum(&format!("{url}{}", sum.suffix()), sum).await? {
+            return Ok((sum, hex));
         }
     }
-    Err(Fail::Upstream(format!("{url}: its repository has no checksum for it")))
+    Err(no_checksum(url))
+}
+
+/// What a checksum file says, if there is one.
+async fn checksum(url: &str, sum: Sum) -> Result<Option<String>, Fail> {
+    let nothing = Known::default();
+    let text = upstream::get(url, &nothing, WAIT_SUM, |got| async move {
+        match got {
+            Got::File(response) => body(url, &response, MAX_SUM).await.map(Some),
+            _ => Ok(None),
+        }
+    });
+    match text.await {
+        Ok(Some(text)) => sum.read(&text).map(Some).ok_or_else(|| Fail::Upstream(format!("{url}: not a checksum"))),
+        Ok(None) | Err(Fail::Missing) => Ok(None),
+        Err(fail) => Err(fail),
+    }
 }
 
 /// Maven Central names a file's SHA-1 in the answer itself.
@@ -278,7 +344,9 @@ async fn pump(begun: &Begun, from: &ReadableStream, to: &WritableStream) -> Resu
 
 async fn move_all(begun: &Begun, reader: &ReadableStreamDefaultReader, writer: &WritableStreamDefaultWriter) -> Result<(), Fail> {
     let failed = |why: String| Fail::Upstream(format!("{}: {why}", begun.url));
-    let (hash, held, mut all) = (DigestStream::new(begun.sum.algorithm()), Cell::new(0), 0.0);
+    // Worked out without a checksum too, so that there is one way for both.
+    let sum = begun.sum.as_ref();
+    let (hash, held, mut all) = (DigestStream::new(sum.map_or(Sum::Sha256, |(sum, _)| *sum).algorithm()), Cell::new(0), 0.0);
     let hasher = hash.unchecked_ref::<WritableStream>().get_writer()?;
     let mut back = VecDeque::new();
     loop {
@@ -300,8 +368,8 @@ async fn move_all(begun: &Begun, reader: &ReadableStreamDefaultReader, writer: &
     }
     JsFuture::from(hasher.close()).await?;
     let ours = hex(&Uint8Array::new(&JsFuture::from(hash.digest()).await?).to_vec());
-    if ours != begun.hex {
-        return Err(failed(format!("its {} is {ours}, and it has to be {}", begun.sum.name(), begun.hex)));
+    if let Some((sum, hex)) = sum.filter(|(_, hex)| ours != *hex) {
+        return Err(failed(format!("its {} is {ours}, and it has to be {hex}", sum.name())));
     }
     for chunk in back {
         JsFuture::from(writer.write_with_chunk(&chunk)).await?;

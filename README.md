@@ -43,8 +43,8 @@ A changed file keeps its owner and mode, but not an access list. A link to the f
 
 ### New versions wait 3 days
 
-A version of a crate or of a Maven package is let through 3 days after it was published. Until then cargo and Gradle
-don't pick it, and a build that names it fails with a 403 that says until when. cargo shows that text. Gradle shows
+A version of a crate or of a Maven package is let through 3 days after it was published, and a file of a release on
+GitHub 3 days after it was uploaded. Until then cargo and Gradle don't pick it, and a build that names it fails with a 403 that says until when. cargo shows that text. Gradle shows
 only the address; ask for it with a token to see the text.
 
 In crates' index such a version is marked as yanked, so `cargo update --precise` and `cargo install --version` say that
@@ -56,6 +56,7 @@ To let a version through at once, put it on a list, a line for each:
 cargo serde 1.0.230
 cargo our-* *
 maven org.slf4j:slf4j-api 2.1.0
+github tinkworks/* *
 ```
 
 A name may end with `*`, and a version may be `*`. Anyone can publish a crate whose name starts with `our-`, so name
@@ -100,9 +101,13 @@ For anything else, the addresses are `/maven/central/`, `/maven/google/` and `/m
 
 ### With Bazel
 
-`bazel fetch --downloader_config=muztazh.cfg` sends downloads of crates and Maven files here, with this file:
+Put this into `muztazh.cfg`, with your address, and `common --downloader_config=muztazh.cfg` into `.bazelrc`:
 
 ```
+rewrite bcr.bazel.build/(.*) https://ADDRESS/download/bcr.bazel.build/$1
+rewrite (mirror|releases).bazel.build/(.*) https://ADDRESS/download/$1.bazel.build/$2
+rewrite github.com/([^/]+/[^/]+/(?:releases/download|archive)/.*) https://ADDRESS/download/github.com/$1
+rewrite services.gradle.org/(distributions/.*) https://ADDRESS/download/services.gradle.org/$1
 rewrite static.crates.io/crates/([^/]+)/([^/]+)/download https://ADDRESS/cargo/crates/$1/$1-$2.crate
 rewrite static.crates.io/crates/([^/]+)/([^/]+\.crate) https://ADDRESS/cargo/crates/$1/$2
 rewrite repo1?.maven(?:.apache)?.org/maven2/(.*) https://ADDRESS/maven/central/$1
@@ -110,6 +115,19 @@ rewrite maven.google.com/(.*) https://ADDRESS/maven/google/$1
 rewrite dl.google.com/dl/android/maven2/(.*) https://ADDRESS/maven/google/$1
 rewrite plugins.gradle.org/m2/(.*) https://ADDRESS/maven/gradle-plugins/$1
 ```
+
+The token goes into `~/.netrc`, as `machine ADDRESS login token password TOKEN`.
+
+### Plain downloads
+
+`/download/HOST/PATH` is a file of one of these hosts, and of no other:
+
+| Host | What |
+| --- | --- |
+| `bcr.bazel.build` | Bazel's registry of modules. All of it is checked after 5 minutes, like an index |
+| `mirror.bazel.build`, `releases.bazel.build` | all files |
+| `github.com` | `OWNER/REPO/releases/download/TAG/FILE`, and `OWNER/REPO/archive/…` as `.tar.gz` or `.zip`, but not of a branch |
+| `services.gradle.org` | `distributions/FILE` |
 
 ### Where an answer came from
 
@@ -141,6 +159,8 @@ doesn't answer).
 - Lists of versions have no checksum that is sure to be of the same version of the list. One is checked against the
   header of its own answer when there is one, and otherwise only for being such a list.
 - Nothing is ever deleted.
+- Of a plain download the first copy is the one that stays. GitHub's archives have no checksum and no date: they aren't
+  compared with anything, aren't held, and can't be over 32 MB. Bazel compares each file with the hash its build names.
 - Google's lists of all its packages (`master-index.xml`, `group-index.xml`), which Android Studio reads, aren't served.
 - A file that its registry sends more slowly than about 2.5 MB a second, over the first two minutes, may never get into
   R2. Clients still get it, each from its registry.

@@ -15,5 +15,5 @@ slow-timeout = { period = "30s", terminate-after = 4 }
 
 # Each has the Worker compiled first, and some wait for 10 seconds besides.
 [[profile.default.overrides]]
-filter = "binary(crates) | binary(maven) | binary(tokens)"
+filter = "binary(crates) | binary(downloads) | binary(maven) | binary(tokens)"
 slow-timeout = { period = "30s", terminate-after = 4 }

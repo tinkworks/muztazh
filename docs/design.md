@@ -1,7 +1,7 @@
 # Design
 
-Status: **a Cloudflare Worker and nothing else, decided on 2026-12-29.** It serves crates and
-Maven's repositories. Nothing is deployed, and of what follows, the cost alarm and `muztazh setup` for all but Gradle
+Status: **a Cloudflare Worker and nothing else, decided on 2026-12-29.** It serves crates,
+Maven's repositories and plain downloads. Nothing is deployed, and of what follows, the cost alarm and `muztazh setup` for all but Gradle
 are not built.
 
 ## The design
@@ -92,7 +92,7 @@ nobody has asked for 15.
 | npm | `dist.integrity` in the package's document |
 | Python | the hash in the simple API |
 | Go | the sum database. `go` checks it too, and its requests to the database go through here |
-| Plain downloads | nothing is published. The first copy's hash is kept, a later one that differs is refused, and Bazel checks its own |
+| Plain downloads | the MD5 that Google's storage (Bazel's hosts) and most of GitHub's release files name in the answer, or Gradle's `.sha256` file. It finds a damaged file. GitHub's archives have nothing: the first copy stays, and Bazel compares each file with the hash its build names |
 
 ### When upstream is down
 
@@ -203,14 +203,16 @@ A private package name must never be looked up on a public registry, where a str
 - A list of private names and prefixes is refused before any request leaves. Not built.
 - Hosting private packages is out of scope for now.
 - The upstream addresses are fixed in the configuration. A client can't name a host, and redirects are errors unless
-  the format lists the target. Plain downloads get a list of allowed hosts.
+  the format lists the target. Plain downloads have a list of hosts in the code (`worker/src/download.rs`), and for each
+  the hosts it may send on to: GitHub to where it has releases and archives, or to a repository's new name; Gradle to
+  its own files, or to its releases on GitHub.
 
 ## How clients are set up
 
 | Client | Setting |
 | --- | --- |
 | cargo | `~/.cargo/config.toml`: `source.crates-io.replace-with`. Lockfiles don't change (tested) |
-| Bazel | `--downloader_config=FILE` with a `rewrite` line or two for each host (README; tested by hand, on the prototype's server, which is gone); the token from `~/.netrc` or `--credential_helper` (not tested) |
+| Bazel | `--downloader_config=FILE` with a `rewrite` line or two for each host, and the token from `~/.netrc` (README; tested by hand with Bazel 9.4.0 and `wrangler dev`, with every other host blocked) |
 | Gradle | `muztazh setup gradle` writes an init script into `~/.gradle/init.d` that replaces the repositories' addresses (tested) |
 | uv | `UV_DEFAULT_INDEX`, and `~/.netrc`. Its lockfile records the index's address: to be tested before promising no change |
 | npm | `registry=` in `~/.npmrc` |
@@ -271,5 +273,5 @@ in it would be shared.
 1. Crates. Done.
 2. Maven: Central, Google and the Gradle plugin portal, with slow files sent while they arrive. Done.
 3. What the first deploy needs: the hold on new versions (done), `muztazh setup`, metrics and the cost alarm.
-4. Plain downloads from a list of hosts, for Bazel's archives and toolchains.
+4. Plain downloads from a list of hosts, for Bazel's archives and toolchains. Done.
 5. Python, npm, Go.

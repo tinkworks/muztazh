@@ -8,6 +8,7 @@ mod answer;
 mod asked;
 mod cargo;
 mod cloudflare;
+mod download;
 mod fail;
 mod file;
 mod hold;

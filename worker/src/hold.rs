@@ -21,7 +21,8 @@ const WAIT: u32 = 3_000;
 /// Seconds a version is held.
 const HOLD: f64 = 3.0 * 24.0 * 3600.0;
 
-/// Lines `FORMAT NAME VERSION`, as `cargo serde 1.0.230` and `maven org.slf4j:slf4j-api 2.1.0`. A name may end with `*`, and a version may be `*`.
+/// Lines `FORMAT NAME VERSION`, as `cargo serde 1.0.230`, `maven org.slf4j:slf4j-api 2.1.0` and
+/// `github bazelbuild/rules_cc 0.1.1`. A name may end with `*`, and a version may be `*`.
 #[derive(Default)]
 struct Through(Vec<[String; 3]>);
 
@@ -34,7 +35,7 @@ impl Through {
                 [] => {}
                 // `*` alone would be every package there is.
                 [format, name, version]
-                    if matches!(format, "cargo" | "maven") && name != "*" && (version == "*" || !version.contains('*')) =>
+                    if matches!(format, "cargo" | "maven" | "github") && name != "*" && (version == "*" || !version.contains('*')) =>
                 {
                     all.push([format, name, version].map(str::to_owned));
                 }

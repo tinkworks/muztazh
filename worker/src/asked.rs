@@ -1,17 +1,21 @@
 //! What a path names, in whichever format.
 
 use crate::cargo;
+use crate::download;
 use crate::maven::{self, Repo};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum Asked {
     Cargo(cargo::Asked),
     Maven(maven::Asked),
+    Download(download::Asked),
 }
 
 impl Asked {
     pub(crate) fn read(path: &str) -> Option<Asked> {
-        cargo::Asked::read(path).map(Asked::Cargo).or_else(|| maven::Asked::read(path).map(Asked::Maven))
+        let cargo = cargo::Asked::read(path).map(Asked::Cargo);
+        let maven = || maven::Asked::read(path).map(Asked::Maven);
+        cargo.or_else(maven).or_else(|| download::Asked::read(path).map(Asked::Download))
     }
 
     /// The path that names it, always the same one. It is also the name of its Durable Object.
@@ -19,6 +23,7 @@ impl Asked {
         match self {
             Asked::Cargo(asked) => asked.path(),
             Asked::Maven(asked) => asked.path(),
+            Asked::Download(asked) => asked.path(),
         }
     }
 
@@ -27,6 +32,7 @@ impl Asked {
         match self {
             Asked::Cargo(asked) => matches!(asked, cargo::Asked::File { .. }),
             Asked::Maven(asked) => asked.kind == maven::Kind::File,
+            Asked::Download(asked) => asked.is_file(),
         }
     }
 }
