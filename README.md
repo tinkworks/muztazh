@@ -6,6 +6,18 @@ A prototype: a Cloudflare Worker that serves Rust crates, Maven repositories and
 are planned ([docs/design.md](docs/design.md)). It was first deployed on
 2026-12-29, and no build uses it yet.
 
+## Install
+
+The command `muztazh` makes tokens and sets up clients. Each [release](https://github.com/tinkworks/muztazh/releases) has
+it for Linux (x86-64 and ARM, linked with musl) and for Macs with Apple's processors, as
+`muztazh-<target>-v<version>.tar.gz` with a `.sha256` beside it. Or build it:
+
+```bash
+cargo install --locked muztazh
+```
+
+The Worker isn't in a release. It is deployed from this repository.
+
 ## On Cloudflare
 
 ```bash
