@@ -200,7 +200,8 @@ GROUP BY registry, status, cache ORDER BY requests DESC
   says that a copy is wrong, delete it from the bucket, and it is gone for every client an hour later:
   `wrangler r2 object delete muztazh/download/HOST/PATH --remote`. PATH has `/` and `+` there, and not `%2F` and `%2B`.
 - A tag on GitHub that is moved (`v4`, `stable`), and a release file that is replaced under the same tag (`nightly`), stay
-  here as they were first fetched. Deleting one from the bucket, as above, gets the new one.
+  here as they were first fetched. Deleting one from the bucket, as above, gets the new one, but a
+  release file only once it is 3 days old, or on the `let-through` list.
 - GitHub's archives have no date, so they aren't held, and no length, so one over 32 MB isn't kept: it is an error, or,
   if it takes longer than 8 seconds, fetched for each client again.
 - Google's lists of all its packages (`master-index.xml`, `group-index.xml`), which Android Studio reads, aren't served.
