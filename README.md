@@ -16,6 +16,8 @@ packs the Worker into `target/cloudflare/`, where `worker/wrangler.toml` looks. 
 - An R2 bucket named `muztazh`, for the files, the indexes and the list of tokens.
 - A route for the whole of the address that clients use, set to **fail closed**. Failing open, Cloudflare would leave
   the Worker out when one of its limits is reached.
+- A budget alert (Manage Account, Billing, Billable Usage), if you want to hear of its cost: Cloudflare sends an email a
+  day after an amount is reached, for all of the account together, and stops nothing.
 - "Always Use HTTPS" on, or a client with an `http://` address sends its token unencrypted.
 
 ### Tokens
@@ -69,30 +71,33 @@ wrangler r2 object put muztazh/let-through --remote --file FILE
 
 It counts after 6 minutes at most. A line that can't be read is named in the log, and the others count.
 
-### With cargo
+### Setting a client up
 
-In `~/.cargo/config.toml`, with the Worker's address:
-
-```toml
-[source.crates-io]
-replace-with = "muztazh"
-
-[registries.muztazh]
-index = "sparse+https://ADDRESS/cargo/index/"
-credential-provider = "cargo:token"
+```bash
+export MUZTAZH_URL=https://ADDRESS MUZTAZH_TOKEN=...
+muztazh setup cargo
+muztazh setup gradle
 ```
 
-`cargo` sends its token from `CARGO_REGISTRIES_MUZTAZH_TOKEN` or `cargo login --registry muztazh`. It now gets
-everything it would take from crates.io through muztazh. Lockfiles don't change.
+`setup` asks first whether muztazh answers. If it doesn't, or there is no token, as in a pull request from a fork, the
+client stays on the public registries, or is put back on them, and that isn't a failure. A token that isn't good is
+one, and so is an address that can't be one. On GitHub, a job that has a token and does without muztazh gets a warning
+on its page. So run it at the start of a CI job, and on your own machine once, and again in an outage and after it. A client
+that is set up asks only muztazh, and needs `MUZTAZH_TOKEN` each time.
+
+### With cargo
+
+`setup` puts a block into `~/.cargo/config.toml`, between two lines that say so, and leaves the rest as it is. cargo now
+gets everything it would take from crates.io through muztazh. Lockfiles don't change. If the file says something else
+about crates.io already, that is an error, and the file isn't changed. It needs cargo 1.74 or later.
+
+What asks crates.io itself has to name it now: `cargo publish --registry crates-io`, and so for `search`, `info`,
+`login` and `owner`.
 
 ### With Gradle
 
-```bash
-muztazh setup gradle
-export MUZTAZH_URL=https://ADDRESS MUZTAZH_TOKEN=...
-```
-
-The first writes `~/.gradle/init.d/muztazh.init.gradle`, over one that is there. Maven Central, Google's repository
+`setup` writes `~/.gradle/init.d/muztazh.init.gradle`, over one that is there. It reads `MUZTAZH_URL` in each build,
+and without that does nothing. Maven Central, Google's repository
 and the plugin portal now come through muztazh, for every build, whichever way it names them. Other repositories are
 left alone. A plugin that `settings.gradle` itself uses still comes from the
 portal directly, unless its `pluginManagement` lists repositories.
@@ -135,6 +140,32 @@ Each has it in `x-cache`, and the log names it with the client: `edge` (Cloudfla
 (fetched now), `checked` (it was in R2, and upstream says it is current) or `stale` (it was in R2, and upstream
 doesn't answer).
 
+### Metrics
+
+Each `GET` and `HEAD` of a client is a line in Cloudflare's Analytics Engine, in the dataset `muztazh`, for 3 months.
+Only in Cloudflare's own numbers are `/healthz`, requests without a good token, and all of them while there is no list of
+tokens to check them with.
+
+| Column | What |
+| --- | --- |
+| `blob1` | the client's name |
+| `blob2` | `GET` or `HEAD` |
+| `blob3` | the registry: `crates`, `central`, `google`, `gradle-plugins`, the host of a plain download, or `-` for any other path |
+| `blob4` | the status: 403 is a version that is held, 502 a registry that failed, was too slow or sent a wrong file, 500 a fault here |
+| `blob5` | where the answer came from, as in `x-cache`, or `-` |
+| `double1` | milliseconds from the request until the answer began |
+| `double2` | the bytes of the answer. 0 for a `HEAD`, for a file whose registry doesn't say, and for checksums, `config.json` and errors that muztazh writes itself |
+
+What each registry's requests found in the last day, by its
+[SQL API](https://developers.cloudflare.com/analytics/analytics-engine/sql-api/):
+
+```sql
+SELECT blob3 AS registry, blob4 AS status, blob5 AS cache, SUM(_sample_interval) AS requests,
+  SUM(_sample_interval * double2) AS bytes, quantileExactWeighted(0.95)(double1, _sample_interval) AS ms_95
+FROM muztazh WHERE timestamp > NOW() - INTERVAL '1' DAY
+GROUP BY registry, status, cache ORDER BY requests DESC
+```
+
 ### On this machine
 
 `cd worker && wrangler dev` runs it with an R2 that is a directory. It needs a list of tokens there too:
@@ -165,6 +196,8 @@ doesn't answer).
 - A file that its registry sends more slowly than about 2.5 MB a second, over the first two minutes, may never get into
   R2. Clients still get it, each from its registry.
 - No file is over 2 GB.
+- `muztazh setup` trusts the certificates that browsers trust, and not a company's own. Behind a proxy that reads
+  everything, it leaves each client on the public registries.
 
 ## License
 

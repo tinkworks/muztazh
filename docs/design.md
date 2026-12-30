@@ -1,8 +1,7 @@
 # Design
 
-Status: **a Cloudflare Worker and nothing else, decided on 2026-12-29.** It serves crates,
-Maven's repositories and plain downloads. Nothing is deployed, and of what follows, the cost alarm and `muztazh setup` for all but Gradle
-are not built.
+Status: **a Cloudflare Worker and nothing else, decided on 2026-12-29.** It serves crates, Maven's repositories and plain
+downloads. Nothing is deployed, and of what follows, `muztazh setup` for all but cargo and Gradle isn't built.
 
 ## The design
 
@@ -133,9 +132,10 @@ after another, so without it one that is down would stop them all.
 ### When muztazh is down
 
 Bazel can try the public address after a rewritten one. cargo, Gradle, npm and uv ask only the address in their
-configuration. So `muztazh setup` will ask `/healthz` first, and turn a client's configuration on only if it gets an
-answer (not built: `setup gradle` asks nothing, and `MUZTAZH_URL` turns it on); otherwise the client keeps the public
-registries. A build that has started when muztazh goes down still fails. Lockfiles hold checksums, so it doesn't
+configuration. So `muztazh setup` asks `/healthz` first, then whether the token is good, and sets a client up only then.
+Otherwise it takes out what it had set up before, and the client uses the public registries. In CI that is at the start
+of each job. On a machine that is kept, somebody has to run it in an outage. A token that is refused is an error,
+because that doesn't get better by itself. A build that has started when muztazh goes down still fails. Lockfiles hold checksums, so it doesn't
 matter to a locked build which of the two a file came from.
 
 ### New versions are held for 3 days
@@ -211,7 +211,7 @@ A private package name must never be looked up on a public registry, where a str
 
 | Client | Setting |
 | --- | --- |
-| cargo | `~/.cargo/config.toml`: `source.crates-io.replace-with`. Lockfiles don't change (tested) |
+| cargo | `muztazh setup cargo` writes `source.crates-io.replace-with` into `~/.cargo/config.toml`. Lockfiles don't change (tested) |
 | Bazel | `--downloader_config=FILE` with a `rewrite` line or two for each host, and the token from `~/.netrc` (README; tested by hand with Bazel 9.4.0 and `wrangler dev`, with every other host blocked) |
 | Gradle | `muztazh setup gradle` writes an init script into `~/.gradle/init.d` that replaces the repositories' addresses (tested) |
 | uv | `UV_DEFAULT_INDEX`, and `~/.netrc`. Its lockfile records the index's address: to be tested before promising no change |
@@ -241,7 +241,16 @@ In R2. Its transfer out is free.
 
 ### Cost
 
-There will be an alarm on the month's expected cost, and no limit that turns clients away.
+The alarm is Cloudflare's budget alert, by email, once a month's use of the whole account has cost a given amount. It is
+set by hand, and there is no limit that turns clients away. It comes a day late, so a sudden flood is seen first in the
+metrics.
+
+### Metrics
+
+Cloudflare's Analytics Engine has a line for each request of a client (README, "Metrics"): it keeps them for 3 months,
+where the log has 7 days, and the log is what names each path. A line is written after the check of the token, so that a
+flood without one costs no lines. Nothing is written about a file that is passed on and then cut off: the client sees
+that, and the log.
 
 ### Language
 
@@ -272,6 +281,7 @@ in it would be shared.
 
 1. Crates. Done.
 2. Maven: Central, Google and the Gradle plugin portal, with slow files sent while they arrive. Done.
-3. What the first deploy needs: the hold on new versions (done), `muztazh setup`, metrics and the cost alarm.
+3. What the first deploy needs: the hold on new versions, `muztazh setup` for cargo and Gradle, metrics (all done), and
+   the cost alarm (a setting of the account).
 4. Plain downloads from a list of hosts, for Bazel's archives and toolchains. Done.
 5. Python, npm, Go.

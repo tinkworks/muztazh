@@ -22,7 +22,19 @@ export const Packages = { async fetch(request, env, context) {
   headers.set("x-keep", `${got.status} ${got.headers.get("cache-control")}`);
   return new Response(got.body, { status: got.status, headers });
 } };
-export default main;
+// The metrics, which workerd has no place for, in a header.
+export default { async fetch(request, env, context) {
+  if (!env.SHOW_METRICS) return main.fetch(request, env, context);
+  const points = [];
+  const METRICS = { writeDataPoint(point) {
+    if (env.SHOW_METRICS === "broken") throw new Error("no metrics today");
+    points.push(point);
+  } };
+  const got = await main.fetch(request, { ...env, METRICS }, context);
+  const headers = new Headers(got.headers);
+  headers.set("x-metrics", JSON.stringify(points));
+  return new Response(got.body, { status: got.status, headers });
+} };
 "#;
 
 /// `$WORKERD`, or the one on the `PATH`.
@@ -123,4 +135,11 @@ pub(crate) fn add(file: &Path, name: &str) -> String {
     let out = token(file, &["add", name]);
     assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
     String::from_utf8(out.stdout).expect("text").trim().to_owned()
+}
+
+/// Sets a client up, as a user does.
+pub(crate) fn setup(client: &str, home: &Path, url: &str, token: &str) -> Output {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_muztazh"));
+    command.args(["setup", client, "--home"]).arg(home).env("MUZTAZH_URL", url).env("MUZTAZH_TOKEN", token);
+    command.env_remove("GITHUB_ACTIONS").output().expect("run muztazh")
 }

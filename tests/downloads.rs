@@ -99,6 +99,8 @@ fn a_download_is_fetched_once_from_where_its_host_sends_on_to() {
         world.mood(Mood::Down);
     }
     assert_eq!(world.releases.asked("/kept/1?sig=x"), 1);
+    let metrics = world.worker(&[("SHOW_METRICS", "yes")]).get(&all[0].0).header("x-metrics").to_owned();
+    assert!(metrics.contains("\"github.com\",\"502\""), "{metrics}");
     // Who has no token gets nothing.
     assert_eq!(worker.muztazh.get(&all[0].0, &[]).status, 401);
 }

@@ -17,6 +17,7 @@ wildcards = "deny"
 # This repository's own crates name each other by path.
 allow-wildcard-paths = true
 skip = [
+    { crate = "base64@0.22", reason = "wasm-bindgen, in the tool that packs the Worker, is behind ureq" },
     { crate = "hashbrown@0.16", reason = "wasmparser, in the tool that packs the Worker, is behind indexmap" },
     { crate = "syn@2", reason = "walrus-macro, in the tool that packs the Worker, is behind serde_derive" },
 ]
