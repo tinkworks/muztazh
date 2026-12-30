@@ -268,7 +268,8 @@ fn the_metrics_have_the_time_a_client_waited() {
         let answer = begun.end();
         let points: serde_json::Value = serde_json::from_str(answer.header("x-metrics")).unwrap();
         let time = Duration::from_secs_f64(points[0]["doubles"][0].as_f64().unwrap() / 1000.0);
-        assert!(answer.status == 200 && time <= start.elapsed(), "{} {time:?}", answer.status);
+        // The Worker's clock has whole milliseconds, so its time may be one too long.
+        assert!(answer.status == 200 && time <= start.elapsed() + Duration::from_millis(1), "{} {time:?}", answer.status);
         time
     };
     assert!(time(CONFIG, &|held| worker.r2.hold(held)) > least);
