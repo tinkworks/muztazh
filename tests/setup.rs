@@ -149,6 +149,7 @@ fn github_shows_that_a_job_does_without_it() {
 
 #[test]
 fn a_client_is_set_up_where_it_reads() {
+    use std::os::unix::fs::PermissionsExt as _;
     let world = world("setup-homes");
     let worker = world.worker(&[]);
     // A proxy in the environment isn't asked for what is on this machine.
@@ -173,12 +174,26 @@ fn a_client_is_set_up_where_it_reads() {
         assert!(own.join(file).exists(), "{client}");
     }
     assert_eq!(proxy.asked_at_all(), 0);
+    // Another user may read them, as those that a system's administrator sets up.
+    let mode = |path: &Path| std::fs::metadata(path).unwrap().permissions().mode() & 0o777;
+    std::fs::write(own.join("other"), "").unwrap();
+    for file in ["config.toml", "init.d/muztazh.init.gradle"] {
+        assert_eq!(mode(&own.join(file)), mode(&own.join("other")), "{file}");
+    }
     // cargo still reads the old name, and that one alone if both are there.
     let old = world.dir.join("old");
     std::fs::create_dir_all(&old).unwrap();
     std::fs::write(old.join("config"), "[build]\n").unwrap();
     run("cargo", &[("CARGO_HOME", &old)]);
     assert!(std::fs::read_to_string(old.join("config")).unwrap().contains("[source.crates-io]") && !old.join("config.toml").exists());
+    // One that came later doesn't hide what is to be taken out.
+    std::fs::write(own.join("config"), "[build]\n").unwrap();
+    passed(&setup("cargo", &own, "", ""));
+    assert!(!std::fs::read_to_string(own.join("config.toml")).unwrap().contains("muztazh"));
+    // A file of somebody else's beside it stays.
+    std::fs::write(old.join("config.new"), "mine").unwrap();
+    passed(&setup("cargo", &old, "", ""));
+    assert_eq!(std::fs::read_to_string(old.join("config.new")).unwrap(), "mine");
 }
 
 #[test]
@@ -200,6 +215,8 @@ fn the_file_stays_what_it_was_but_for_its_text() {
     mode(0o400);
     let out = setup("cargo", &home, &url(&worker), &worker.token);
     assert!(!out.status.success() && said(&out).contains("read-only"), "{}", said(&out));
+    // That matters only if there is something to change.
+    passed(&setup("cargo", &home, "", ""));
     for own in [0o600, 0o644] {
         mode(own);
         for address in [url(&worker), nobody()] {

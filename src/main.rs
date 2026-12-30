@@ -123,7 +123,9 @@ fn set_up(client: Setup) -> Result<(), String> {
 }
 
 fn turn_off(client: Client, home: &Path, why: &str) -> Result<(), String> {
-    let changed = client.turn_off(home)?.map_or_default(|path| format!(" (changed {})", path.display()));
+    let changed = client.turn_off(home)?;
+    let changed: Vec<_> = changed.iter().map(|path| path.display().to_string()).collect();
+    let changed = if changed.is_empty() { String::new() } else { format!(" (changed {})", changed.join(", ")) };
     eprintln!("muztazh: {} uses the public registries{changed}: {why}", client.name());
     Ok(())
 }
