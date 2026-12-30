@@ -130,13 +130,23 @@ impl Repo {
         }
     }
 
-    /// Its setting, and its address without one.
+    /// Its setting, and its address without one. Central refuses what comes from a Worker with a 403, so it is Google's copy
+    /// that is asked.
     pub(crate) fn setting(self) -> (&'static str, &'static str) {
         match self {
-            Repo::Central => ("MAVEN_CENTRAL", "https://repo.maven.apache.org/maven2"),
+            Repo::Central => ("MAVEN_CENTRAL", "https://maven-central.storage-download.googleapis.com/maven2"),
             Repo::Google => ("MAVEN_GOOGLE", "https://dl.google.com/dl/android/maven2"),
             Repo::Plugins => ("MAVEN_PLUGINS", "https://plugins.gradle.org/m2"),
         }
+    }
+
+    /// The address by which another repository names it.
+    fn known_as(self, env: &Env) -> Result<String, Fail> {
+        let (setting, otherwise) = match self {
+            Repo::Central => ("MAVEN_CENTRAL_NAME", "https://repo.maven.apache.org/maven2"),
+            Repo::Google | Repo::Plugins => self.setting(),
+        };
+        env.base(setting, otherwise)
     }
 }
 
@@ -203,14 +213,18 @@ impl Asked {
 
     pub(crate) fn url(&self, env: &Env) -> Result<String, Fail> {
         let (setting, otherwise) = self.repo.setting();
-        Ok(format!("{}/{}", env.base(setting, otherwise)?, self.path.replace('+', "%2B")))
+        Ok(self.below(&env.base(setting, otherwise)?))
+    }
+
+    fn below(&self, base: &str) -> String {
+        format!("{base}/{}", self.path.replace('+', "%2B"))
     }
 
     /// The repository that this one sends on to. Only to the same path of another one here: an answer doesn't pick the
     /// host that is asked.
     pub(crate) fn sent_on(&self, env: &Env, to: &str) -> Result<Repo, Fail> {
         for repo in Repo::ALL.into_iter().filter(|repo| *repo != self.repo) {
-            if (Asked { repo, ..self.clone() }).url(env)? == to {
+            if self.below(&repo.known_as(env)?) == to {
                 return Ok(repo);
             }
         }

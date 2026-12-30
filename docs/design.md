@@ -1,7 +1,7 @@
 # Design
 
 Status: **a Cloudflare Worker and nothing else, decided on 2026-12-29.** It serves crates, Maven's repositories and plain
-downloads. Nothing is deployed, and of what follows, `muztazh setup` for all but cargo and Gradle isn't built.
+downloads. It was deployed on 2026-12-29, and no build uses it yet. Of what follows, `muztazh setup` for all but cargo and Gradle isn't built.
 
 ## The design
 
@@ -65,6 +65,10 @@ client ──> answer ──> Cloudflare's cache ──> packages ──> R2
 - **The plugin portal sends on** to where it keeps a plugin's files, with their SHA-256 in the address, and to Maven
   Central for the rest. The first is fetched from there. The second is the same file as Central's here. Any other
   address is refused.
+- **Maven Central is asked by way of Google's copy of it.** Central itself answers what comes from a Worker with a 403
+  (seen at the first deploy). Looked at on 2026-12-29: 11 of 12 files of any age had the same SHA-1 in the copy's answer
+  as in Central's, and the twelfth has it only in a file beside it. The copy is some hours behind, up to 4 days for a
+  version that was voted on. Its dates are of when a version was let out, and not of when it was uploaded.
 
 ### Large files
 
@@ -124,9 +128,10 @@ after another, so without it one that is down would stop them all.
 - The route has to **fail closed**: where a Worker's limits are reached, Cloudflare can otherwise leave it out.
 - The answers to clients are `private`, because a cache between here and them knows nothing of tokens. Cloudflare's
   own, behind the check, gets them as `public`.
-- **To be tested when it is deployed**, because `workerd` has no cache: that a second request is a hit, that a client
-  without a token gets nothing that is in the cache, how the cache answers ranges and conditions, and what the largest
-  file is that it keeps. Larger ones come from R2 each time.
+- **Tested on Cloudflare on 2026-12-29**, because `workerd` has no cache: a second request is a hit, also of a file of
+  137 MB; a client without a token gets a 401 for what is in the cache; 20 clients that ask for a new file at once get
+  it from one fetch; a request for a part of a file gets all of it. Not tested yet: conditions, and the largest file
+  that the cache keeps. Larger ones come from R2 each time.
 - Cloudflare gives a Durable Object 30 seconds to end what it does when it updates its runtime or the Worker. A fetch
   that is cut off by that starts again with the next request.
 

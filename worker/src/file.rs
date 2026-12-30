@@ -312,9 +312,11 @@ async fn checksum(url: &str, sum: Sum) -> Result<Option<String>, Fail> {
     }
 }
 
-/// Maven Central names a file's SHA-1 in the answer itself.
+/// Maven Central names a file's SHA-1 in the answer itself, and Google's copy of it has that for most files.
 pub(crate) fn in_header(response: &Response) -> Result<Option<String>, JsValue> {
-    Ok(response.headers().get("x-checksum-sha1")?.and_then(|text| Sum::Sha1.read(text.as_bytes())))
+    let headers = response.headers();
+    let sha1 = headers.get("x-goog-meta-checksum-sha1")?.or(headers.get("x-checksum-sha1")?);
+    Ok(sha1.and_then(|text| Sum::Sha1.read(text.as_bytes())))
 }
 
 /// The file as it comes. Its last part is held back until all of it is known to be right, so that nobody has a whole

@@ -3,7 +3,8 @@
 Fetches packages from public registries once, checks them, and serves them to every build.
 
 A prototype: a Cloudflare Worker that serves Rust crates, Maven repositories and Bazel's downloads. Python, npm and Go
-are planned ([docs/design.md](docs/design.md)). It is not deployed anywhere.
+are planned ([docs/design.md](docs/design.md)). It was first deployed on
+2026-12-29, and no build uses it yet.
 
 ## On Cloudflare
 
@@ -14,8 +15,11 @@ cargo run -p muztazh-worker-build
 packs the Worker into `target/cloudflare/`, where `worker/wrangler.toml` looks. What it needs on Cloudflare:
 
 - An R2 bucket named `muztazh`, for the files, the indexes and the list of tokens.
-- A route for the whole of the address that clients use, set to **fail closed**. Failing open, Cloudflare would leave
-  the Worker out when one of its limits is reached.
+- An address that is the Worker's alone, a "custom domain": `wrangler deploy --domain ADDRESS`, in `worker/`. A route
+  would do too, but only one set to **fail closed**. Failing open, Cloudflare would leave the Worker out when one of its
+  limits is reached. Before the first deploy of an account, open Workers in its dashboard once.
+- If the address was in use before, wait until the old answers of its DNS are over, or clients send their tokens to
+  whoever was there: `dig ADDRESS` says for how many seconds.
 - A budget alert (Manage Account, Billing, Billable Usage), if you want to hear of its cost: Cloudflare sends an email a
   day after an amount is reached, for all of the account together, and stops nothing.
 - "Always Use HTTPS" on, or a client with an `http://` address sends its token unencrypted.
@@ -97,8 +101,10 @@ What asks crates.io itself has to name it now: `cargo publish --registry crates-
 ### With Gradle
 
 `setup` writes `~/.gradle/init.d/muztazh.init.gradle`, over one that is there. It reads `MUZTAZH_URL` in each build,
-and without that does nothing. Maven Central, Google's repository
-and the plugin portal now come through muztazh, for every build, whichever way it names them. Other repositories are
+and without that does nothing. Maven Central (from
+[Google's copy of it](https://maven-central.storage-download.googleapis.com/index.html), because Central refuses
+requests from Cloudflare's Workers), Google's repository and the plugin portal now come through muztazh, for every
+build, whichever way it names them. Other repositories are
 left alone. A plugin that `settings.gradle` itself uses still comes from the
 portal directly, unless its `pluginManagement` lists repositories.
 
