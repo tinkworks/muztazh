@@ -92,7 +92,7 @@ nobody has asked for 15.
 | npm | `dist.integrity` in the package's document |
 | Python | the hash in the simple API |
 | Go | the sum database. `go` checks it too, and its requests to the database go through here |
-| Plain downloads | Gradle's `.sha256` file, or the MD5 that Google's storage (Bazel's hosts) names in the answer, and GitHub for some release files. An MD5 finds a damaged file. The other release files (8 of 13 looked at) and GitHub's archives have nothing: the first copy stays, for an hour at a time in Cloudflare's cache, and Bazel compares each file with the hash its build names |
+| Plain downloads | Gradle's `.sha256` file, or the MD5 that Google's storage (Bazel's hosts) names in the answer, and GitHub for some release files. An MD5 finds a damaged file. The other release files (8 of 13 looked at) and GitHub's archives have nothing: the first copy stays, and Bazel compares each file with the hash its build names. Cloudflare's cache has files without a checksum, and all of GitHub's, for an hour at a time: they may be wrong, or replaced there, and have to be deleted |
 
 ### When upstream is down
 

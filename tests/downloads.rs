@@ -93,14 +93,19 @@ fn a_download_is_fetched_once_from_where_its_host_sends_on_to() {
             let answer = worker.get(path);
             assert_eq!((answer.status, answer.header("x-cache")), (200, source), "{path}");
             assert_eq!(String::from_utf8(answer.body.clone()).unwrap(), *content);
-            // One that nobody has a checksum for may have to be deleted.
-            let keep = if *content == "the source" { "max-age=3600, must-revalidate" } else { "max-age=31536000, immutable" };
+            // One on GitHub may be replaced under its tag, and then has to be deleted here.
+            let keep = if path.contains("github.com") { "max-age=3600, must-revalidate" } else { "max-age=31536000, immutable" };
             assert_eq!(answer.header("x-keep"), format!("200 public, {keep}"));
         }
         // The second time nobody is there to ask.
         world.mood(Mood::Down);
     }
     assert_eq!(world.releases.asked("/kept/1?sig=x"), 1);
+    // And one that nobody has a checksum for may be wrong.
+    world.mood(Mood::Well);
+    world.bazel.put("/e.zip", "whatever");
+    assert_eq!(worker.get(&ask("mirror.bazel.build", "e.zip")).header("x-keep"), "200 public, max-age=3600, must-revalidate");
+    world.mood(Mood::Down);
     let metrics = world.worker(&[("SHOW_METRICS", "yes")]).get(&all[0].0).header("x-metrics").to_owned();
     assert!(metrics.contains("\"github.com\",\"502\""), "{metrics}");
     // Who has no token gets nothing.
@@ -232,6 +237,7 @@ fn what_changes_is_refused() {
         ("HEAD", commit),
         ("next~1", commit),
         ("none", "none"),
+        ("master", "next"),
         ("7fd1a60", commit),
     ] {
         let there = format!("o/r/zip/{to}");
@@ -243,7 +249,7 @@ fn what_changes_is_refused() {
         format!("{} {}", answer.status, String::from_utf8(answer.body).unwrap())
     };
     assert_eq!(get("next"), "403 next changes, and a file here never does: name a tag or a commit\n");
-    for name in ["refs/pull/1/head", "HEAD", "next~1"] {
+    for name in ["refs/pull/1/head", "HEAD", "next~1", "master"] {
         assert!(get(name).starts_with(&format!("403 {name} changes")), "{name}");
     }
     // A tag that isn't there: GitHub sends on all the same.
