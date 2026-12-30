@@ -45,8 +45,8 @@ Fetches packages from public registries once, checks them, and serves them to ev
   - `src/answer.rs`: what is in R2 as an HTTP answer.
 - `tokens/`: tokens, in the three ways clients send them, and their last days.
 - `src/`: the command line. `src/auth.rs`: the file of tokens, and how it is changed. `src/setup.rs`: makes a client use
-  muztazh.
-- `tests/crates.rs`, `tests/maven.rs`, `tests/tokens.rs`: the Worker in Cloudflare's runtime, with its real clients.
+  muztazh. `src/health.rs`: whether muztazh can be used now. `src/file.rs`: replaces a file in one go.
+- `tests/crates.rs`, `tests/maven.rs`, `tests/tokens.rs`, `tests/setup.rs`: the Worker in Cloudflare's runtime, with its real clients.
 - `tests/support/`: a fake registry that counts what it is asked, an R2 that can fail, and a running muztazh.
 - `docs/design.md`: the design, what is decided, and what is not built yet.
 
