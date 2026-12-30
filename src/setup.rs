@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 
 use ureq::http::Uri;
 
-use crate::file;
+use crate::file::{self, For};
 
 /// Gradle takes the addresses of its repositories from nothing but a script of its own, so this is one.
 const GRADLE: &str = r#"// Sends Gradle's requests for Maven Central, Google's repository and the plugin portal through muztazh.
@@ -87,19 +87,20 @@ impl Client {
         set(own).or_else(|| Some(set("HOME")?.join(dir)))
     }
 
-    /// The file that says that it uses muztazh.
-    fn file(self, home: &Path) -> PathBuf {
-        match self {
+    /// The files that may say that it uses muztazh. The first one that is there does, and if there is none, the last.
+    fn files(self, home: &Path) -> Vec<PathBuf> {
+        let names: &[&str] = match self {
             // cargo reads the old name if both are there.
-            Client::Cargo => ["config", "config.toml"].map(|name| home.join(name)).into_iter().find(|path| path.is_file()),
-            Client::Gradle => None,
-        }
-        .unwrap_or_else(|| home.join(if matches!(self, Client::Cargo) { "config.toml" } else { "init.d/muztazh.init.gradle" }))
+            Client::Cargo => &["config", "config.toml"],
+            Client::Gradle => &["init.d/muztazh.init.gradle"],
+        };
+        names.iter().map(|name| home.join(name)).collect()
     }
 
     /// Makes it use the muztazh at `url`. Returns the file that does it.
     pub(crate) fn turn_on(self, home: &Path, url: &str) -> Result<PathBuf, String> {
-        let path = self.file(home);
+        let (files, last) = (self.files(home), home.to_owned());
+        let path = files.iter().find(|path| path.is_file()).or(files.last()).cloned().unwrap_or(last);
         let dir = path.parent().unwrap_or(home);
         std::fs::create_dir_all(dir).map_err(|error| format!("{}: {error}", dir.display()))?;
         change(&path, |text| match self {
@@ -109,22 +110,24 @@ impl Client {
         Ok(path)
     }
 
-    /// Makes it use the public registries, if it was set up here before. Returns the file that was changed.
-    pub(crate) fn turn_off(self, home: &Path) -> Result<Option<PathBuf>, String> {
-        let path = self.file(home);
-        if !path.exists() {
-            return Ok(None);
+    /// Makes it use the public registries, if it was set up here before. Returns the files that were changed.
+    pub(crate) fn turn_off(self, home: &Path) -> Result<Vec<PathBuf>, String> {
+        let mut changed = Vec::new();
+        for path in self.files(home).into_iter().filter(|path| path.exists()) {
+            let mut is_changed = true;
+            match self {
+                Client::Cargo => change(&path, |text| {
+                    let rest = without(text)?;
+                    is_changed = rest != text;
+                    Ok(rest)
+                })?,
+                Client::Gradle => std::fs::remove_file(&path).map_err(|error| format!("{}: {error}", path.display()))?,
+            }
+            if is_changed {
+                changed.push(path);
+            }
         }
-        let mut is_changed = true;
-        match self {
-            Client::Cargo => change(&path, |text| {
-                let rest = without(text)?;
-                is_changed = rest != text;
-                Ok(rest)
-            })?,
-            Client::Gradle => std::fs::remove_file(&path).map_err(|error| format!("{}: {error}", path.display()))?,
-        }
-        Ok(is_changed.then_some(path))
+        Ok(changed)
     }
 }
 
@@ -136,11 +139,13 @@ fn change(path: &Path, how: impl FnOnce(&str) -> Result<String, String>) -> Resu
         Err(error) if error.kind() == ErrorKind::NotFound && !path.is_symlink() => path.to_owned(),
         Err(error) => return Err(failed(error.to_string())),
     };
-    if std::fs::metadata(&real).is_ok_and(|file| file.permissions().readonly()) {
-        return Err(failed("it is read-only".to_owned()));
-    }
+    let is_read_only = std::fs::metadata(&real).is_ok_and(|file| file.permissions().readonly());
     let mut why = None;
-    file::edit(&real, |text| how(text).inspect_err(|error| why = Some(failed(error.clone())))).map_err(|error| why.unwrap_or(error))
+    let change = |text: &str| {
+        let new = how(text).and_then(|new| if is_read_only && new != text { Err("it is read-only".to_owned()) } else { Ok(new) });
+        new.inspect_err(|error| why = Some(failed(error.clone())))
+    };
+    file::edit(&real, For::All, change).map_err(|error| why.unwrap_or(error))
 }
 
 /// What sends cargo to muztazh. The token isn't in it: cargo asks for it each time, from the environment.
@@ -202,7 +207,8 @@ pub(crate) fn address(url: &str) -> Result<&str, String> {
     }
     let url = url.trim_end_matches('/');
     let is_plain = |b: u8| b.is_ascii_alphanumeric() || b".-:/_[]".contains(&b);
-    let parsed = url.parse::<Uri>().ok().filter(|_| url.bytes().all(is_plain));
+    // Only in small letters: whether a proxy may be used goes by how it starts.
+    let parsed = url.parse::<Uri>().ok().filter(|_| url.starts_with("http") && url.bytes().all(is_plain));
     let fits = parsed.is_some_and(|parsed| {
         let host = parsed.host().unwrap_or_default();
         // A port that is none is only missing in `port_u16`.
@@ -246,6 +252,7 @@ mod tests {
             "ftp://localhost",
             "https://a\"b",
             "https:///x",
+            "HTTP://127.0.0.1",
             "https://a:b:c",
             "https://a:99999",
             "https://a:",
