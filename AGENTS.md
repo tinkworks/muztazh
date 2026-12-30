@@ -80,3 +80,5 @@ until you find the one that broke it, then fix forward:
 ```bash
 gh workflow run ci.yml -f job=rust -f ref=<full sha> -f test='test(=name)'
 ```
+
+App broker: to post `orchestrate/review`, merge, re-run a flaky run or start a listed workflow as the GitHub App, read waaagh's [app-broker skill](https://github.com/tinkworks/waaagh/blob/main/skills/app-broker/SKILL.md).
