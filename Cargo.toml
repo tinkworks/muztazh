@@ -18,6 +18,8 @@ muztazh-tokens = { path = "tokens", version = "=0.1.0" }
 [package]
 name = "muztazh"
 description = "Gives out the tokens of muztazh, a cache of public package registries, and sets up its clients."
+keywords = ["cargo", "maven", "gradle", "cache", "registry"]
+categories = ["command-line-utilities", "development-tools"]
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

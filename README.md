@@ -3,22 +3,23 @@
 Fetches packages from public registries once, checks them, and serves them to every build.
 
 A prototype: a Cloudflare Worker that serves Rust crates, Maven repositories and Bazel's downloads. Python, npm and Go
-are planned ([docs/design.md](docs/design.md)). It was first deployed on
-2026-12-29, and no build uses it yet.
+are planned ([docs/design.md](docs/design.md)).
 
 ## Install
 
 The command `muztazh` makes tokens and sets up clients. Each [release](https://github.com/tinkworks/muztazh/releases) has
 it for Linux (x86-64 and ARM, linked with musl) and for Macs with Apple's processors, as
-`muztazh-<target>-v<version>.tar.gz` with a `.sha256` beside it. Or build it:
+`muztazh-<target>-v<version>.tar.gz` with a `.sha256` beside it. Or build it, with Rust 1.100 or later:
 
 ```bash
 cargo install --locked muztazh
 ```
 
-The Worker isn't in a release. It is deployed from this repository.
+The Worker isn't in a release. It is deployed from a clone of [the repository](https://github.com/tinkworks/muztazh).
 
 ## On Cloudflare
+
+In a clone of the repository,
 
 ```bash
 cargo run -p muztazh-worker-build
