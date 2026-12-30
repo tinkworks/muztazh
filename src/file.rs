@@ -64,6 +64,13 @@ fn open_itself(path: &Path) -> Result<Option<std::fs::File>, String> {
     Ok(Some(file))
 }
 
+/// The mode of a file that can't have the old one's group, because this user isn't in it. `None` if it must not be changed
+/// then. Nobody gets more than before: the old group is now among all others, and the new one was.
+fn without_its_group(readers: For, is_same_owner: bool, old: u32) -> Option<u32> {
+    let all = (old >> 3) & old & 0o007;
+    (readers == For::All && is_same_owner).then_some(old & 0o700 | all << 3 | all)
+}
+
 /// Writes a file that whoever can read `old` can read too, and nobody else.
 fn write_like(path: &Path, text: &str, old: Option<&std::fs::Metadata>, readers: For) -> io::Result<()> {
     // What a stopped run left, or a link that someone put there to have another file overwritten, and given away.
@@ -77,14 +84,27 @@ fn write_like(path: &Path, text: &str, old: Option<&std::fs::Metadata>, readers:
     file.write_all(text.as_bytes())?;
     if let Some(old) = old {
         let (new, mut mode) = (file.metadata()?, old.mode() & 0o777);
-        if (new.uid(), new.gid()) != (old.uid(), old.gid()) {
-            match fchown(&file, Some(old.uid()), Some(old.gid())) {
-                // A group that this user isn't in. The one it has now gets what everybody gets.
-                Err(_) if readers == For::All && new.uid() == old.uid() => mode = mode & 0o707 | (mode & 0o007) << 3,
-                done => done?,
-            }
+        if (new.uid(), new.gid()) != (old.uid(), old.gid())
+            && let Err(error) = fchown(&file, Some(old.uid()), Some(old.gid()))
+        {
+            mode = without_its_group(readers, new.uid() == old.uid(), mode).ok_or(error)?;
         }
         file.set_permissions(std::fs::Permissions::from_mode(mode))?;
     }
     file.sync_all()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Only an administrator can make such a file, so no test of the whole program has one.
+    #[test]
+    fn a_file_that_loses_its_group_gives_nobody_more() {
+        for (old, new) in [(0o600, 0o600), (0o640, 0o600), (0o660, 0o600), (0o664, 0o644), (0o644, 0o644), (0o755, 0o755), (0o604, 0o600)] {
+            assert_eq!(without_its_group(For::All, true, old), Some(new), "{old:o}");
+            // One with secrets stays as it is, and so does another user's.
+            assert_eq!((without_its_group(For::Few, true, old), without_its_group(For::All, false, old)), (None, None));
+        }
+    }
 }
