@@ -777,6 +777,23 @@ fn a_version_that_the_list_offers_has_its_files() {
     // But a file of today is new, whatever its list says.
     world.publish("1.1", 0);
     assert_eq!(get(&world.worker(&[]), "central", &jar_of("1.1")).status, 403);
+    // And without a list a file has only its own date.
+    let alone = "org/example/alone/1.1/alone-1.1.jar";
+    let headers = format!("x-checksum-sha1: {}\r\nlast-modified: {}\r\n", sha1("x"), day_of(-2));
+    world.central.put_with(&format!("/{alone}"), "x", &headers);
+    assert_eq!(get(&worker, "central", alone).status, 403);
+    assert_eq!(get(&world.worker(&[("HOLD_SECONDS", "3600")]), "central", alone).status, 200);
+}
+
+/// Longer than a file is taken to wait before it is let out.
+#[test]
+fn a_hold_of_more_than_30_days_holds_files_too() {
+    let world = world("maven-long-hold");
+    world.publish("1.1", -31);
+    world.central.put(&format!("/{LIST}"), dated_list(&["1.0", "1.1"], -31));
+    let worker = world.worker(&[("HOLD_SECONDS", "2937600")]);
+    assert_eq!(versions_in(&get(&worker, "central", LIST)), ["1.0"]);
+    assert_eq!(get(&worker, "central", &jar_of("1.1")).status, 403);
 }
 
 /// What was noted before counts on, whatever the list says when it next changes.
@@ -823,6 +840,10 @@ fn files_of_other_repositories_go_by_their_own_date() {
     world.google.put(&format!("/{LIST}"), dated_list(&["1.0", "1.1"], 0));
     let worker = world.worker(&[]);
     assert_eq!(get(&worker, "google", &jar).status, 200);
+    let held = jar_of("1.2");
+    world.google.put_with(&format!("/{held}"), "a new jar", &format!("last-modified: {}\r\n", day_of(-2)));
+    world.google.put(&format!("/{held}.sha1"), sha1("a new jar"));
+    assert_eq!(get(&worker, "google", &held).status, 403);
     assert_eq!(world.google.asked(&format!("/{LIST}")), 0);
     assert_eq!(versions_in(&get(&worker, "google", LIST)), ["1.0", "1.1"]);
 }

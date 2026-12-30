@@ -370,18 +370,27 @@ pub(crate) async fn line_of(env: &Env, name: &str, version: &str, query: &str) -
     }
 }
 
-/// When a file's version was published, by what was noted with the list it is in. `None` if it isn't new, or there is no
-/// list. A version that isn't in its list yet is held: nobody knows how new it is.
-pub(crate) async fn listed(env: &Env, file: &maven::Asked) -> Result<Option<String>, Fail> {
-    let (Some(list), Some((name, version))) = (file.list(), file.package()) else { return Ok(None) };
+/// What the list that a file's version is in says of it.
+pub(crate) enum Listed {
+    /// There is no list.
+    Nowhere,
+    Old,
+    /// When it was published.
+    New(String),
+}
+
+/// How new a file's version is, by what was noted with the list it is in. A version that isn't in its list yet is held:
+/// nobody knows how new it is.
+pub(crate) async fn listed(env: &Env, file: &maven::Asked) -> Result<Listed, Fail> {
+    let (Some(list), Some((name, version))) = (file.list(), file.package()) else { return Ok(Listed::Nowhere) };
     let mut old = false;
     for query in ["", "?now"] {
         let said = match see_to(env, &Asked::Maven(list.clone()), query).await {
-            Err(Fail::Missing) => return Ok(None),
+            Err(Fail::Missing) => return Ok(Listed::Nowhere),
             said => said?,
         };
         if said.is != Is::Here {
-            return Ok(None);
+            return Ok(Listed::Nowhere);
         }
         old = said.source == "stale";
         let Some(kept) = env.files().get(&list.key()).await? else { continue };
@@ -389,7 +398,8 @@ pub(crate) async fn listed(env: &Env, file: &maven::Asked) -> Result<Option<Stri
         let text = maven::check(&text).map_err(|why| Fail::Internal(format!("{} in R2: {why}", list.key())))?;
         if versions(text).contains(&version) {
             let note = kept.note(NEWEST).unwrap_or_default();
-            return Ok(noted(&note).find(|(new, _)| *new == version).map(|(_, at)| at.to_owned()));
+            let at = noted(&note).find(|(new, _)| *new == version).map(|(_, at)| at.to_owned());
+            return Ok(at.map_or(Listed::Old, Listed::New));
         }
     }
     if old {

@@ -67,9 +67,11 @@ client ──> answer ──> Cloudflare's cache ──> packages ──> R2
   address is refused.
 - **Maven Central is asked by way of Google's copy of it.** Central itself answers what comes from a Worker with a 403
   (seen at the first deploy). Looked at on 2026-12-30: 670 addresses of 62 packages had the same answers, and the same
-  SHA-1s, but for one list that was behind. A new version is in the copy up to 30 hours after it is on Central, 14 in
-  the middle. Few of the old files (147 of 1,339) have their SHA-1 in the copy's answer. The others have it in the file
-  beside them, which is one request more.
+  SHA-1s, but for one list that was behind. A new version is mostly in the
+  copy within 30 hours, 14 in the middle. But of 430 versions of one busy package since March 2025, 14 took over 2 days,
+  and in April 2026 the copy stood still for 23 days: then no new version comes, also none that is let through at once.
+  Few of the old files (147 of 1,339) have their SHA-1 in the copy's answer. The others have it in the file beside
+  them, which is one request more.
 
 ### Large files
 
@@ -179,8 +181,9 @@ copied, some hours after its list says that it changed. So:
   them as the latest, it names the highest of the others.
 - **A file is refused** if it was uploaded in the last 3 days, by the date in the answer that would bring it. For one of
   Central's from the last 30 days its list decides, or the list would offer a version for some hours whose files are
-  refused. Its own date counts there only on its first day, for what the list missed: 2 days of the 3 are left for the
-  copying. A version that isn't in its list yet is held.
+  refused. Its own date counts there only on its first day, for what the list missed, and where there is no list: 2 days of
+  the 3 are left for the copying. Where that took longer, the list offers a version for up to a day before its files
+  come. A version that isn't in its list yet is held.
 
 What this misses:
 

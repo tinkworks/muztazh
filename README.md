@@ -73,8 +73,8 @@ each of your own if you can. A Gradle plugin is two packages, and needs a line f
 wrangler r2 object put muztazh/let-through --remote --file FILE
 ```
 
-It counts after 6 minutes at most. A version of Maven Central's comes only once Google's copy has it, up to 30 hours
-after its release. A line that can't be read is named in the log, and the others count.
+It counts after 6 minutes at most. A version of Maven Central's comes only once Google's copy has it: mostly
+within 30 hours of its release, but in April 2026 that copy stood still for 3 weeks. A line that can't be read is named in the log, and the others count.
 
 ### Setting a client up
 
