@@ -135,7 +135,7 @@ it: in an outage, and also for a release that is held, or a branch.
 | --- | --- |
 | `bcr.bazel.build` | Bazel's registry of modules. All of it is checked after 5 minutes, like an index |
 | `mirror.bazel.build`, `releases.bazel.build` | all files |
-| `github.com` | `OWNER/REPO/releases/download/TAG/FILE`, and `OWNER/REPO/archive/…` as `.tar.gz` or `.zip`, of a tag or a commit. A branch is a 403 that says so: it changes |
+| `github.com` | `OWNER/REPO/releases/download/TAG/FILE`, and `OWNER/REPO/archive/…` as `.tar.gz` or `.zip`, of a tag, or of a commit by its number. A branch, or `HEAD`, is a 403 that says so: it changes |
 | `services.gradle.org` | `distributions/FILE` |
 
 ### Where an answer came from
@@ -155,7 +155,7 @@ tokens to check them with.
 | `blob1` | the client's name |
 | `blob2` | `GET` or `HEAD` |
 | `blob3` | the registry: `crates`, `central`, `google`, `gradle-plugins`, the host of a plain download, or `-` for any other path |
-| `blob4` | the status: 403 is a version that is held, 502 a registry that failed, was too slow or sent a wrong file, 500 a fault here |
+| `blob4` | the status: 403 is a version that is held, or a branch on GitHub, 502 a registry that failed, was too slow or sent a wrong file, 500 a fault here |
 | `blob5` | where the answer came from, as in `x-cache`, or `-` |
 | `double1` | milliseconds from the request until the answer began |
 | `double2` | the bytes of the answer. 0 for a `HEAD`, for a file whose registry doesn't say, and for checksums, `config.json` and errors that muztazh writes itself |
@@ -198,7 +198,7 @@ GROUP BY registry, status, cache ORDER BY requests DESC
   files on GitHub that were looked at, Bazel's own and `uv` among them. Of these it refuses only a web page in place of a
   file, and one that is cut off. The first copy stays, and Bazel compares it with the hash that its build names. If that
   says that a copy is wrong, delete it from the bucket, and it is gone for every client an hour later:
-  `wrangler r2 object delete muztazh/download/HOST/PATH --remote`.
+  `wrangler r2 object delete muztazh/download/HOST/PATH --remote`. PATH has `/` and `+` there, and not `%2F` and `%2B`.
 - GitHub's archives have no date, so they aren't held, and no length, so one over 32 MB isn't kept: it is an error, or,
   if it takes longer than 8 seconds, fetched for each client again.
 - Google's lists of all its packages (`master-index.xml`, `group-index.xml`), which Android Studio reads, aren't served.

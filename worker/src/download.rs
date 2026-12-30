@@ -150,7 +150,7 @@ impl Asked {
         };
         if let Some(path) = files.and_then(below) {
             if self.host == Host::GitHub && self.release().is_none() {
-                is_fixed(&path)?;
+                is_fixed(&self.path, &path)?;
             }
             return Ok(To::File(whole));
         }
@@ -181,13 +181,17 @@ fn is_on_github(path: &str) -> bool {
     }
 }
 
-/// Whether GitHub packs an archive of what never changes: `OWNER/REPO/tar.gz/refs/tags/TAG`, or a whole commit's number in
-/// place of the last three.
-fn is_fixed(path: &str) -> Result<(), Fail> {
-    let name = path.splitn(4, '/').nth(3).unwrap_or_default();
-    if name.starts_with("refs/tags/") || name.len() == 40 && name.bytes().all(|b| b.is_ascii_hexdigit()) {
+/// Whether an archive on GitHub is of what never changes. `asked` is `OWNER/REPO/archive/NAME.zip`, and `to` where GitHub
+/// packs it: `OWNER/REPO/zip/`, and `refs/tags/TAG` or a whole commit's number. It has a commit's number for `HEAD` and
+/// `BRANCH~1` too, so a commit counts only if `asked` names that one, in full or by its start.
+fn is_fixed(asked: &str, to: &str) -> Result<(), Fail> {
+    let last = |path: &str| path.splitn(4, '/').nth(3).unwrap_or_default().to_owned();
+    let (file, to) = (last(asked), last(to));
+    let name = ARCHIVES.iter().find_map(|ending| file.strip_suffix(ending)).unwrap_or(&file);
+    let is_commit = to.len() == 40 && to.bytes().all(|b| b.is_ascii_hexdigit());
+    if to.starts_with("refs/tags/") || to.starts_with("tags/") || is_commit && to.starts_with(&name.to_ascii_lowercase()) {
         Ok(())
-    } else if name.starts_with("refs/") {
+    } else if is_commit || to.starts_with("refs/") || to.starts_with("heads/") {
         Err(Fail::Refused(format!("{name} changes, and a file here never does: name a tag or a commit")))
     } else {
         // GitHub knows no such name, and says so only there.
@@ -263,14 +267,32 @@ mod tests {
     #[test]
     fn only_a_tag_and_a_commit_never_change() {
         let commit = "7fd1a60b01f91b314f59955a4e4d4e80d8edf11d";
-        for name in ["refs/tags/v1", "refs/tags/a/v1", commit] {
-            assert_eq!(is_fixed(&format!("o/r/tar.gz/{name}")), Ok(()), "{name}");
+        let fixed = |name: &str, to: &str| is_fixed(&format!("o/r/archive/{name}.tar.gz"), &format!("o/r/tar.gz/{to}"));
+        for (name, to) in [
+            ("v1", "refs/tags/v1"),
+            ("refs/tags/a/v1", "refs/tags/a/v1"),
+            ("tags/v1", "tags/v1"),
+            (commit, commit),
+            ("7fd1a60", commit),
+            ("7FD1A60", commit),
+        ] {
+            assert_eq!(fixed(name, to), Ok(()), "{name}");
         }
-        for name in ["refs/heads/test", "refs/heads/refs/tags/v1", "refs/pull/1/head"] {
-            assert!(matches!(is_fixed(&format!("o/r/zip/{name}")), Err(Fail::Refused(why)) if why.starts_with(name)), "{name}");
+        for (name, to) in [
+            ("test", "refs/heads/test"),
+            ("refs/tags/v1", "refs/heads/refs/tags/v1"),
+            ("heads/test", "heads/test"),
+            ("refs/pull/1/head", "refs/pull/1/head"),
+            ("HEAD", commit),
+            ("@", commit),
+            ("test~1", commit),
+            ("7fd1a60~1", commit),
+            ("fd1a60", commit),
+        ] {
+            assert!(matches!(fixed(name, to), Err(Fail::Refused(why)) if why.starts_with(&format!("{name} changes"))), "{name}");
         }
-        for name in ["none", &commit[1..], ""] {
-            assert_eq!(is_fixed(&format!("o/r/zip/{name}")), Err(Fail::Missing), "{name}");
+        for name in ["none", &commit[1..]] {
+            assert_eq!(fixed(name, name), Err(Fail::Missing), "{name}");
         }
     }
 }

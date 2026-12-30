@@ -147,10 +147,17 @@ fn a_damaged_download_is_an_error_and_not_kept() {
     world.gradle_files.put(&format!("/{GRADLE}.sha256"), "<html>");
     assert_eq!(worker.get(&damaged[1]).status, 502);
     // A page in place of a file that nobody has a checksum for, and one that is too large.
-    for headers in ["content-type: text/html; charset=utf-8\r\n", "content-length: 2147483649\r\n"] {
+    let page = "content-type: text/html; charset=utf-8\r\n";
+    for (headers, why) in [(page, "a page and no file\n"), ("content-length: 2147483649\r\n", "are too many\n")] {
         world.bazel.put_with("/c.zip", "<html>", headers);
-        assert_eq!(worker.get(&ask("mirror.bazel.build", "c.zip")).status, 502, "{headers}");
+        let answer = worker.get(&ask("mirror.bazel.build", "c.zip"));
+        assert!(answer.status == 502 && answer.body.ends_with(why.as_bytes()), "{answer:?}");
     }
+    // One that is packed when asked for has to fit into memory.
+    let large = "x".repeat((32 << 20) + 1);
+    let chunked = format!("{:x}\r\n{large}\r\n0\r\n\r\n", large.len());
+    world.bazel.put_with("/d.zip", chunked, "no-length: 1\r\ntransfer-encoding: chunked\r\n");
+    assert_eq!(worker.get(&ask("mirror.bazel.build", "d.zip")).status, 502);
     // One that GitHub says is there, and isn't.
     send_on(&world.github, "o/r/releases/download/v2/tool.zip", &world.releases, "kept/none");
     assert_eq!(worker.get(&ask("github.com", "o/r/releases/download/v2/tool.zip")).status, 502);
@@ -191,7 +198,9 @@ fn a_host_sends_on_only_to_where_it_has_its_files() {
     send_on(&world.github, RELEASE, &world.releases, "kept/1?sig=x");
     assert_eq!(worker.get(&path).body, b"the tool");
     worker.r2.take(&path[1..]);
+    let asked = world.releases.asked("/kept/1?sig=x");
     bad(&world.gradle, GRADLE, &format!("{own}/{RELEASE}"), &ask("services.gradle.org", GRADLE));
+    assert_eq!(world.releases.asked("/kept/1?sig=x"), asked, "it has another checksum, so it is a 502 anyway");
     bad(&world.bazel, "a/b.zip", &format!("{}/kept/2", world.releases.url), &ask("mirror.bazel.build", "a/b.zip"));
     bad(&world.bazel, SOURCE, &format!("{}/kept/2", world.releases.url), &ask("bcr.bazel.build", SOURCE));
     assert_eq!((elsewhere.asked_at_all(), worker.r2.keys("download/")), (0, vec![]));
@@ -217,7 +226,14 @@ fn what_changes_is_refused() {
     let world = world("downloads-branch");
     let worker = world.worker(&[]);
     let commit = "7fd1a60b01f91b314f59955a4e4d4e80d8edf11d";
-    for (name, to) in [("next", "refs/heads/next"), ("refs/pull/1/head", "refs/pull/1/head"), ("none", "none"), ("7fd1a60", commit)] {
+    for (name, to) in [
+        ("next", "refs/heads/next"),
+        ("refs/pull/1/head", "refs/pull/1/head"),
+        ("HEAD", commit),
+        ("next~1", commit),
+        ("none", "none"),
+        ("7fd1a60", commit),
+    ] {
         let there = format!("o/r/zip/{to}");
         send_on(&world.github, &format!("o/r/archive/{name}.zip"), &world.archives, &there);
         world.archives.put(&format!("/{there}"), "packed");
@@ -226,8 +242,13 @@ fn what_changes_is_refused() {
         let answer = worker.get(&ask("github.com", &format!("o/r/archive/{name}.zip")));
         format!("{} {}", answer.status, String::from_utf8(answer.body).unwrap())
     };
-    assert_eq!(get("next"), "403 refs/heads/next changes, and a file here never does: name a tag or a commit\n");
-    assert!(get("refs/pull/1/head").starts_with("403 refs/pull/1/head changes"));
+    assert_eq!(get("next"), "403 next changes, and a file here never does: name a tag or a commit\n");
+    for name in ["refs/pull/1/head", "HEAD", "next~1"] {
+        assert!(get(name).starts_with(&format!("403 {name} changes")), "{name}");
+    }
+    // A tag that isn't there: GitHub sends on all the same.
+    send_on(&world.github, "o/r/archive/refs/tags/none.zip", &world.archives, "o/r/zip/refs/tags/none");
+    assert_eq!(get("refs/tags/none"), "404 not found\n");
     assert_eq!((get("none"), get("7fd1a60")), ("404 not found\n".to_owned(), "200 packed".to_owned()));
     assert_eq!(worker.r2.keys("download/"), ["download/github.com/o/r/archive/7fd1a60.zip"]);
 }
@@ -241,6 +262,14 @@ fn a_tag_with_a_slash_or_a_plus_is_found_however_it_is_written() {
         assert_eq!(worker.get(&ask("github.com", &format!("o/r/releases/download/{tag}/tool.zip"))).body, b"the tool", "{tag}");
     }
     assert_eq!(world.releases.asked("/kept/1?sig=x"), 1);
+    // Gradle's own checksum is asked for in the same spelling.
+    let at = "distributions/gradle-1.0%2B1-bin.zip";
+    world.gradle.put(&format!("/{at}"), "gradle");
+    world.gradle_files.put(&format!("/{at}.sha256"), format!("{:x}", Sha256::digest("gradle")));
+    assert_eq!(worker.get(&ask("services.gradle.org", "distributions/gradle-1.0+1-bin.zip")).body, b"gradle");
+    // What has a checksum may be a page.
+    world.bazel.put_with("/page.html", "<html>", &format!("content-type: text/html\r\n{}", google("<html>")));
+    assert_eq!(worker.get(&ask("mirror.bazel.build", "page.html")).body, b"<html>");
 }
 
 #[test]

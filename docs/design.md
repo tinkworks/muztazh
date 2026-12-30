@@ -50,7 +50,8 @@ client ──> answer ──> Cloudflare's cache ──> packages ──> R2
   file into R2, and every client gets it from there.
 - **Files that never change** (a crate, a jar, a wheel) are sent with `immutable`. R2 has a crate under its SHA-256,
   and a Maven file under its path, with its checksum beside it.
-- **Nothing unchecked is kept, or sent to its end.** R2 is told the checksum before the file. It compares while the
+- **Nothing that fails its check is kept, or sent to its end.** A package without a checksum is refused; many plain
+  downloads have none (below). R2 is told the checksum before the file. It compares while the
   file arrives, and an object has its name only when all of it is there and fits. Otherwise the answer is a 502.
 - **Indexes** (which versions exist) are good for 5 minutes, then checked upstream with `If-None-Match`. The Durable
   Object knows when that was last done, and tells the cache how much of the 5 minutes is left. After that the
@@ -190,7 +191,7 @@ What it holds too long:
   those 8,316 uploads.
 
 Gradle doesn't show the text of a refusal, only the address and
-`403`; muztazh itself answers 403 for nothing else.
+`403`; for a Maven repository muztazh itself answers 403 for nothing else.
 
 To be built with the other formats: npm, PyPI and Go's proxy have a time for each version.
 
