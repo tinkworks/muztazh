@@ -760,6 +760,25 @@ fn a_version_that_waited_before_it_was_let_out_is_held_from_then() {
     assert_eq!(get(&through, "central", &jar_of("1.2")).status, 200);
 }
 
+/// Google's copy of Central has a new version's files some hours later than its list says, and they are dated then.
+#[test]
+fn a_version_that_the_list_offers_has_its_files() {
+    let world = world("maven-copied");
+    for (version, day) in [("1.0", -90), ("1.1", -2)] {
+        world.publish(version, day);
+    }
+    world.central.put(&format!("/{LIST}"), dated_list(&["1.0", "1.1"], -4));
+    let worker = world.worker(&[]);
+    assert_eq!(versions_in(&get(&worker, "central", LIST)), ["1.0", "1.1"]);
+    passed(&world.gradle("app", &worker).0);
+    assert!(world.dir.join("app/app/got/tiny-1.1.jar").exists());
+    // Nor does it matter which of the two is asked for first.
+    assert_eq!(get(&world.worker(&[]), "central", &jar_of("1.1")).status, 200);
+    // But a file of today is new, whatever its list says.
+    world.publish("1.1", 0);
+    assert_eq!(get(&world.worker(&[]), "central", &jar_of("1.1")).status, 403);
+}
+
 /// What was noted before counts on, whatever the list says when it next changes.
 #[test]
 fn a_second_new_version_doesnt_let_the_first_one_through() {

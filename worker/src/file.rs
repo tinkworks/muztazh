@@ -26,6 +26,8 @@ use crate::versions::STAGED;
 const MAX_FILE: f64 = 2.0 * 1024.0 * 1024.0 * 1024.0;
 /// The largest checksum file. Real ones are far smaller.
 pub(crate) const MAX_SUM: u32 = 4 << 10;
+/// Seconds after a version is let out on Central within which Google's copy has its files. The most that was seen is 30 hours.
+const COPIED: f64 = 48.0 * 3600.0;
 /// Milliseconds all of a file may take, but for the time that its size gives it.
 const WAIT_FILE: u32 = 120_000;
 /// How many addresses a download is looked for at: Gradle's sends on to GitHub, and that to where it has the file.
@@ -89,13 +91,17 @@ async fn not_held(env: &Env, name: &str, version: &str, sha256: &str) -> Result<
     }
 }
 
-/// Refuses a file of Maven's that is too new. On Central it may have been uploaded long before it was let out, so there its
-/// version's list is asked too.
+/// Refuses a file of Maven's that is too new. Central's has the date of its upload, which may be long before it was let out,
+/// or in Google's copy that of the copying, some hours after. So there its version's list decides, or the list would offer a
+/// version whose files are refused. The file's own date counts only beyond `COPIED`: the list may have missed a new version.
 async fn old_enough(env: &Env, hold: Option<&Hold>, asked: &maven::Asked, response: &Response) -> Result<(), Fail> {
     let (Some(hold), Some(uploaded)) = (hold, hold::published(response)?) else { return Ok(()) };
-    let mut done = hold.check(asked, Some(&uploaded));
-    let may_be_staged = seconds(&uploaded).is_some_and(|at| now() / 1000.0 - at < STAGED);
-    if done.is_ok() && asked.repo == Repo::Central && may_be_staged && !hold.lets_through(asked) {
+    let central = asked.repo == Repo::Central;
+    let at = seconds(&uploaded);
+    let by_list = central && at.is_some_and(|at| at - COPIED <= hold.after());
+    let mut done = if by_list { Ok(()) } else { hold.check(asked, Some(&uploaded)) };
+    let may_be_staged = at.is_some_and(|at| now() / 1000.0 - at < STAGED);
+    if done.is_ok() && central && may_be_staged && !hold.lets_through(asked) {
         done = match listed(env, asked).await {
             Ok(published) => hold.check(asked, published.as_deref()),
             Err(fail) => Err(fail),
