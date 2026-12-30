@@ -1,12 +1,13 @@
 [package]
 name = "muztazh-worker-build"
 description = "Packs the Worker in `worker/` into the files that Cloudflare takes."
-version = "0.1.0"
+version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
-publish.workspace = true
+# It finds the Worker beside itself, so it works only in this repository.
+publish = false
 
 [dependencies]
 # The version of `wasm-bindgen` in `worker/`.

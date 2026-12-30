@@ -5,10 +5,16 @@ targets = ["x86_64-unknown-linux-gnu", "aarch64-unknown-linux-gnu", "aarch64-app
 yanked = "deny"
 
 [licenses]
-# The tool's own crates are FSL-1.1-ALv2 and `publish = false`: not checked.
+# What isn't published isn't checked.
 private = { ignore = true }
 allow = ["Apache-2.0", "BSD-3-Clause", "CDLA-Permissive-2.0", "ISC", "MIT", "Unicode-3.0", "Zlib"]
 unused-allowed-license = "allow"
+# This repository's own crates, and never a dependency.
+exceptions = [
+    { crate = "muztazh", allow = ["FSL-1.1-ALv2"] },
+    { crate = "muztazh-tokens", allow = ["FSL-1.1-ALv2"] },
+    { crate = "muztazh-worker", allow = ["FSL-1.1-ALv2"] },
+]
 
 [bans]
 # One version of every crate. Skip one only for a duplicate we can't control, with a reason.
