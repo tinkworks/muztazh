@@ -13,7 +13,6 @@ unused-allowed-license = "allow"
 exceptions = [
     { crate = "muztazh", allow = ["FSL-1.1-ALv2"] },
     { crate = "muztazh-tokens", allow = ["FSL-1.1-ALv2"] },
-    { crate = "muztazh-worker", allow = ["FSL-1.1-ALv2"] },
 ]
 
 [bans]

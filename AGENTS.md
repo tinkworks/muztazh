@@ -45,8 +45,8 @@ Fetches packages from public registries once, checks them, and serves them to ev
   - `src/cloudflare.rs`: R2, Durable Objects and settings, as Cloudflare's runtime has them.
   - `src/answer.rs`: what is in R2 as an HTTP answer.
 - `tokens/`: tokens, in the three ways clients send them, and their last days.
-- `muztazh`, `muztazh-tokens` and `muztazh-worker` are for crates.io, all at the version in `Cargo.toml`. A crate that other
-  tools could use too gets a repository of its own.
+- `muztazh` and `muztazh-tokens` are for crates.io, at the version in `Cargo.toml`. Each has the license in its package. A
+  crate that other tools could use too gets a repository of its own.
 - `src/`: the command line. `src/auth.rs`: the file of tokens, and how it is changed. `src/setup.rs`: makes a client use
   muztazh. `src/health.rs`: whether muztazh can be used now. `src/file.rs`: replaces a file in one go.
 - `tests/crates.rs`, `tests/maven.rs`, `tests/downloads.rs`, `tests/tokens.rs`, `tests/setup.rs`: the Worker in Cloudflare's runtime, with its real clients.

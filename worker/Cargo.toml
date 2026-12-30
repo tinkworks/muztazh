@@ -6,6 +6,8 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
+# Nobody could use it from crates.io: what packs it, and how it is compiled, is in this repository.
+publish = false
 
 [lib]
 crate-type = ["cdylib"]
