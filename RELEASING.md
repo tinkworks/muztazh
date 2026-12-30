@@ -193,8 +193,8 @@ Once, by the owner:
    limits".
 7. Merge the release files with version 0.1.0 and dispatch Release. It makes the GitHub release, and only warns
    about crates.io: trusted publishing can't create a crate.
-8. Publish that commit by hand, `muztazh-tokens` first and then `muztazh`, with a crates.io token that can only publish
-   new crates and expires in a day. Revoke it afterwards.
+8. Publish that commit by hand, with a crates.io token that can only publish new crates and expires in a day:
+   `cargo publish --locked -p muztazh-tokens -p muztazh`. Revoke the token afterwards.
 9. In the settings of each of the two crates on crates.io, add a trusted publisher: this repository, workflow `release.yml`,
    environment `crates-io`. Then turn on "Require trusted publishing for all new versions", so that a leaked token
    can't publish.

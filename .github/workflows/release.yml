@@ -557,7 +557,8 @@ jobs:
           persist-credentials: false
           ref: ${{ needs.pick.outputs.c }}
       - run: rustup show active-toolchain || rustup toolchain install
-      # Trusted publishing can't create a crate: until the first version of each is out, this only warns.
+      # Trusted publishing can't create a crate: until a first version is out, this only warns. With one of the two
+      # out, it was forgotten: publish it by hand, and rerun the job.
       - name: What can be published
         id: crates
         run: |
@@ -565,7 +566,11 @@ jobs:
           PLAN=$(PINNED_DIR="$RUNNER_TEMP/tools" scripts/pinned-binary.sh tinkworks/release-plan)
           echo "plan=$PLAN" >>"$GITHUB_OUTPUT"
           new=$("$PLAN" publish unpublished | tr '\n' ' ')
-          if [[ -n "$new" ]]; then
+          all=$("$PLAN" publish list | cut -d' ' -f1 | tr '\n' ' ')
+          if [[ -n "$new" && "$new" != "$all" ]]; then
+            echo "::error::not on crates.io yet, though the others are: ${new}(publish it by hand, see RELEASING.md, then rerun this job)"
+            exit 1
+          elif [[ -n "$new" ]]; then
             echo "::warning::not on crates.io yet: ${new}(publish the first version by hand, see RELEASING.md). Nothing was published."
           else
             echo "ready=true" >>"$GITHUB_OUTPUT"
