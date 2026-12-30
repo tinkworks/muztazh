@@ -186,7 +186,7 @@ fn is_on_github(path: &str) -> bool {
 /// `BRANCH~1` too, so a commit counts only if `asked` names that one, in full or by its start.
 fn is_fixed(asked: &str, to: &str) -> Result<(), Fail> {
     let last = |path: &str| path.splitn(4, '/').nth(3).unwrap_or_default().to_owned();
-    let (file, to) = (last(asked), last(to).replace("%2B", "+"));
+    let (file, to) = (last(asked), last(to).replace("%2B", "+").replace("%40", "@").replace("%7E", "~"));
     let name = ARCHIVES.iter().find_map(|ending| file.strip_suffix(ending)).unwrap_or(&file);
     let is_commit = to.len() == 40 && to.bytes().all(|b| b.is_ascii_hexdigit());
     if to.starts_with("refs/tags/") || to.starts_with("tags/") || is_commit && to.starts_with(&name.to_ascii_lowercase()) {
@@ -294,7 +294,7 @@ mod tests {
         ] {
             assert!(matches!(fixed(name, to), Err(Fail::Refused(why)) if why.starts_with(&format!("{name} changes"))), "{name}");
         }
-        for (name, to) in [("none", "none"), ("v1+2", "v1%2B2"), (&commit[1..], &commit[1..])] {
+        for (name, to) in [("none", "none"), ("v1+2", "v1%2B2"), ("a@1~2", "a%401%7E2"), (&commit[1..], &commit[1..])] {
             assert_eq!(fixed(name, to), Err(Fail::Missing), "{name}");
         }
     }

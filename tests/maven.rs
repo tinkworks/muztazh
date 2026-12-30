@@ -24,6 +24,9 @@ const PLUGIN: &str = "org/example/hello/hello/1.0";
 const EMPTY_ZIP: &[u8] = b"PK\x05\x06\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0";
 const JAR_TEXT: &str = "no real jar, and Gradle doesn't look";
 
+/// How the plugin portal names Central. Nobody is there: it is a copy that is asked.
+const CENTRAL: &str = "https://central.invalid/maven2";
+
 fn sha1(bytes: &str) -> String {
     format!("{:x}", Sha1::digest(bytes))
 }
@@ -121,6 +124,7 @@ impl World {
 
     fn worker(&self, settings: &[(&str, &str)]) -> Worker {
         let mut all = vec![("MAVEN_CENTRAL", self.central.url.as_str()), ("MAVEN_GOOGLE", &self.google.url)];
+        all.push(("MAVEN_CENTRAL_NAME", CENTRAL));
         all.extend([("MAVEN_PLUGINS", self.plugins.url.as_str()), ("MAVEN_PLUGIN_FILES", &self.plugin_files.url)]);
         all.extend(settings);
         Worker::start(&self.dir, &all)
@@ -223,6 +227,10 @@ fn a_file_is_checked_against_whichever_checksum_there_is() {
     // Named by the header alone, as Maven Central does; no second request is made.
     put(&world.central, "a/b/1/header.jar", "x");
     world.central.put_with("/a/b/1/bad-header.jar", "x", &format!("x-checksum-sha1: {}\r\n", sha1("y")));
+    // And as Google's copy of it does.
+    for (file, of) in [("copy.jar", "x"), ("bad-copy.jar", "y")] {
+        world.central.put_with(&format!("/a/b/1/{file}"), "x", &format!("x-goog-meta-checksum-sha1: {}\r\n", sha1(of)));
+    }
     for (file, suffix, sum) in [
         ("sha1.jar", "sha1", sha1("x")),
         ("sha256.jar", "sha256", sha256("x")),
@@ -236,17 +244,17 @@ fn a_file_is_checked_against_whichever_checksum_there_is() {
         world.central.put(&format!("/a/b/1/{file}.{suffix}"), sum);
     }
     world.central.put("/a/b/1/bad-none.jar", "x");
-    for file in ["header", "sha1", "sha256", "sha512"] {
+    for file in ["copy", "header", "sha1", "sha256", "sha512"] {
         let answer = get(&worker, "central", &format!("a/b/1/{file}.jar"));
         assert_eq!((answer.status, &answer.body[..]), (200, &b"x"[..]), "{file}");
         assert_eq!(answer.header("cache-control"), "private, max-age=31536000, immutable");
         assert_eq!(answer.header("content-type"), "application/java-archive");
     }
     assert_eq!(world.central.asked("/a/b/1/header.jar.sha1"), 0);
-    for file in ["bad-header", "bad-sha1", "bad-sha256", "bad-sha512", "bad-page", "bad-none"] {
+    for file in ["bad-copy", "bad-header", "bad-sha1", "bad-sha256", "bad-sha512", "bad-page", "bad-none"] {
         assert_eq!(get(&worker, "central", &format!("a/b/1/{file}.jar")).status, 502, "{file}");
     }
-    let names = ["header", "sha1", "sha256", "sha512"].map(|file| format!("maven/central/a/b/1/{file}.jar"));
+    let names = ["copy", "header", "sha1", "sha256", "sha512"].map(|file| format!("maven/central/a/b/1/{file}.jar"));
     assert_eq!(worker.r2.keys("maven/"), names);
 }
 
@@ -324,7 +332,7 @@ fn the_plugin_portal_sends_on_to_central_and_to_nowhere_else() {
     let world = world("maven-sent-on");
     let worker = world.worker(&[("INDEX_SECONDS", "0"), ("STALE_SECONDS", "0")]);
     for path in [JAR, LIST] {
-        world.send_on(path, &format!("{}/{path}", world.central.url));
+        world.send_on(path, &format!("{CENTRAL}/{path}"));
     }
     assert_eq!(get(&worker, "gradle-plugins", JAR).body, JAR_TEXT.as_bytes());
     // The same file: Central isn't asked again, nor is the portal.
@@ -346,12 +354,15 @@ fn the_plugin_portal_sends_on_to_central_and_to_nowhere_else() {
     world.send_on(POM, &format!("{}/{POM}", stranger.url));
     assert_eq!(get(&worker, "gradle-plugins", POM).status, 502);
     // Nor to another path of a repository that is known.
-    world.send_on(POM, &format!("{}/{JAR}", world.central.url));
+    world.send_on(POM, &format!("{CENTRAL}/{JAR}"));
     assert_eq!(get(&worker, "gradle-plugins", POM).status, 502);
     assert_eq!(stranger.asked_at_all(), 0);
+    // Nor to the copy, which the portal doesn't know.
+    world.send_on(POM, &format!("{}/{POM}", world.central.url));
+    assert_eq!(get(&worker, "gradle-plugins", POM).status, 502);
     // It is there at Central, but not what the portal said a while ago.
     let later = "org/example/later/1.0/later-1.0.jar";
-    world.send_on(later, &format!("{}/{later}", world.central.url));
+    world.send_on(later, &format!("{CENTRAL}/{later}"));
     assert_eq!(get(&worker, "gradle-plugins", later).status, 404);
 }
 
@@ -578,7 +589,7 @@ fn while_the_portal_is_down_what_it_sent_on_has_its_checksums() {
     let worker = world.worker(&[("INDEX_SECONDS", "0")]);
     let plugin = format!("{PLUGIN}/hello-1.0.jar");
     for path in [JAR, LIST] {
-        world.send_on(path, &format!("{}/{path}", world.central.url));
+        world.send_on(path, &format!("{CENTRAL}/{path}"));
     }
     for path in [JAR, LIST, &plugin] {
         assert_eq!(get(&worker, "gradle-plugins", path).status, 200, "{path}");
@@ -749,6 +760,25 @@ fn a_version_that_waited_before_it_was_let_out_is_held_from_then() {
     assert_eq!(get(&through, "central", &jar_of("1.2")).status, 200);
 }
 
+/// Google's copy of Central has a new version's files some hours later than its list says, and they are dated then.
+#[test]
+fn a_version_that_the_list_offers_has_its_files() {
+    let world = world("maven-copied");
+    for (version, day) in [("1.0", -90), ("1.1", -2)] {
+        world.publish(version, day);
+    }
+    world.central.put(&format!("/{LIST}"), dated_list(&["1.0", "1.1"], -4));
+    let worker = world.worker(&[]);
+    assert_eq!(versions_in(&get(&worker, "central", LIST)), ["1.0", "1.1"]);
+    passed(&world.gradle("app", &worker).0);
+    assert!(world.dir.join("app/app/got/tiny-1.1.jar").exists());
+    // Nor does it matter which of the two is asked for first.
+    assert_eq!(get(&world.worker(&[]), "central", &jar_of("1.1")).status, 200);
+    // But a file of today is new, whatever its list says.
+    world.publish("1.1", 0);
+    assert_eq!(get(&world.worker(&[]), "central", &jar_of("1.1")).status, 403);
+}
+
 /// What was noted before counts on, whatever the list says when it next changes.
 #[test]
 fn a_second_new_version_doesnt_let_the_first_one_through() {
@@ -905,7 +935,7 @@ fn a_plugin_of_today_is_held() {
     // So is one that the portal sends on to Central for.
     world.publish("1.1", 0);
     let path = "org/example/tiny/1.1/tiny-1.1.jar";
-    world.send_on(path, &format!("{}/{path}", world.central.url));
+    world.send_on(path, &format!("{CENTRAL}/{path}"));
     assert_eq!(get(&worker, "gradle-plugins", path).status, 403);
 }
 

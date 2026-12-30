@@ -1,7 +1,7 @@
 # Design
 
 Status: **a Cloudflare Worker and nothing else, decided on 2026-12-29.** It serves crates, Maven's repositories and plain
-downloads. Nothing is deployed, and of what follows, `muztazh setup` for all but cargo and Gradle isn't built.
+downloads. It was deployed on 2026-12-29, and no build uses it yet. Of what follows, `muztazh setup` for all but cargo and Gradle isn't built.
 
 ## The design
 
@@ -65,6 +65,11 @@ client ──> answer ──> Cloudflare's cache ──> packages ──> R2
 - **The plugin portal sends on** to where it keeps a plugin's files, with their SHA-256 in the address, and to Maven
   Central for the rest. The first is fetched from there. The second is the same file as Central's here. Any other
   address is refused.
+- **Maven Central is asked by way of Google's copy of it.** Central itself answers what comes from a Worker with a 403
+  (seen at the first deploy). Looked at on 2026-12-30: 670 addresses of 62 packages had the same answers, and the same
+  SHA-1s, but for one list that was behind. A new version is in the copy up to 30 hours after it is on Central, 14 in
+  the middle. Few of the old files (147 of 1,339) have their SHA-1 in the copy's answer. The others have it in the file
+  beside them, which is one request more.
 
 ### Large files
 
@@ -88,7 +93,7 @@ nobody has asked for 15.
 | Format | What the file is checked against |
 | --- | --- |
 | Crates | `cksum` in the index |
-| Maven | for a plugin's files, the SHA-256 in the address that the plugin portal sends on to. For the rest, the SHA-1 in the header of Maven Central's answer, or else the first of `.sha1`, `.sha256` and `.sha512` beside the file. SHA-1 is the one that every file has (junit 4.13.2 has no `.sha256`). It finds a damaged file; against a forged one, a build needs hashes of its own, as in Gradle's `verification-metadata.xml` |
+| Maven | for a plugin's files, the SHA-256 in the address that the plugin portal sends on to. For the rest, the SHA-1 in the header of the answer, which Central has for every file and Google's copy of it for some, or else the first of `.sha1`, `.sha256` and `.sha512` beside the file. SHA-1 is the one that every file has (junit 4.13.2 has no `.sha256`). It finds a damaged file; against a forged one, a build needs hashes of its own, as in Gradle's `verification-metadata.xml` |
 | npm | `dist.integrity` in the package's document |
 | Python | the hash in the simple API |
 | Go | the sum database. `go` checks it too, and its requests to the database go through here |
@@ -124,9 +129,10 @@ after another, so without it one that is down would stop them all.
 - The route has to **fail closed**: where a Worker's limits are reached, Cloudflare can otherwise leave it out.
 - The answers to clients are `private`, because a cache between here and them knows nothing of tokens. Cloudflare's
   own, behind the check, gets them as `public`.
-- **To be tested when it is deployed**, because `workerd` has no cache: that a second request is a hit, that a client
-  without a token gets nothing that is in the cache, how the cache answers ranges and conditions, and what the largest
-  file is that it keeps. Larger ones come from R2 each time.
+- **Tested on Cloudflare on 2026-12-29**, because `workerd` has no cache: a second request is a hit, also of a file of
+  137 MB; a client without a token gets a 401 for what is in the cache; 20 clients that ask for a new file at once get
+  it from one fetch; a request for a part of a file gets all of it. Not tested yet: conditions, and the largest file
+  that the cache keeps. Larger ones come from R2 each time.
 - Cloudflare gives a Durable Object 30 seconds to end what it does when it updates its runtime or the Worker. A fetch
   that is cut off by that starts again with the next request.
 
@@ -158,7 +164,8 @@ A version is let through 3 days after it was published, because most malicious r
 
 Maven's lists of versions don't say when each was published, and the date of a file, its `Last-Modified`, isn't enough.
 On Central it is the day of the upload, and many projects, Apache's among them, vote on an uploaded version for days
-before they let it out (looked at on 2026-12-29: up to 9 days). So:
+before they let it out (looked at on 2026-12-29: up to 9 days). In Google's copy of Central it is when the file was
+copied, some hours after its list says that it changed. So:
 
 - **A version is new if it wasn't in the copy of its list here**, when that was checked within the last 3 days. It was
   published when the list says that it changed.
@@ -170,8 +177,10 @@ before they let it out (looked at on 2026-12-29: up to 9 days). So:
   version was let out then, and with it those uploaded up to 2 days earlier.
 - **A list is given out without the versions that are held**, and its checksums are of that. Where it names one of
   them as the latest, it names the highest of the others.
-- **A file is refused** if it was uploaded in the last 3 days, by the date in the answer that would bring it. If it is
-  one of Central's from the last 30 days, its list is looked at too. A version that isn't in its list yet is held.
+- **A file is refused** if it was uploaded in the last 3 days, by the date in the answer that would bring it. For one of
+  Central's from the last 30 days its list decides, or the list would offer a version for some hours whose files are
+  refused. Its own date counts there only on its first day, for what the list missed: 2 days of the 3 are left for the
+  copying. A version that isn't in its list yet is held.
 
 What this misses:
 
@@ -179,7 +188,8 @@ What this misses:
   before a later version of its line and kind, if another says why the list changed. In the lists of 129 packages of
   Central's, replayed for each upload since 2024 (looked at on 2026-12-29), that was 4 of 7,748 uploads, but 94 of 568
   for Scala's library, whose list has its nightly builds. Such a version stays in the list, and its files are refused if
-  they were uploaded in the last 3 days.
+  they were uploaded in the last 3 days, or on Central in the last day. The replay was with Central's own dates,
+  and wasn't repeated with those of Google's copy.
 - A file that waited for over 30 days, one without a date, and new versions of a list beyond what R2 has room to note
   (4,000 bytes, about 120 versions).
 
