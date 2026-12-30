@@ -4,9 +4,18 @@ use std::io::{self, Read as _, Write as _};
 use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt as _, PermissionsExt as _, fchown};
 use std::path::Path;
 
+/// Whom a file is for.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum For {
+    /// A new one is only its owner's, and one that can't stay whose it was isn't changed.
+    Few,
+    /// It has no secret. A new one is as any other of this user.
+    All,
+}
+
 /// Replaces the file in one go, one program at a time: of two changes at once, one could bring back what the other took.
 /// The new one has the old one's owner and mode, or another user who reads it couldn't any more.
-pub(crate) fn edit(path: &Path, change: impl FnOnce(&str) -> Result<String, String>) -> Result<(), String> {
+pub(crate) fn edit(path: &Path, readers: For, change: impl FnOnce(&str) -> Result<String, String>) -> Result<(), String> {
     let failed = |error: io::Error| format!("{}: {error}", path.display());
     let dir = path.parent().filter(|dir| !dir.as_os_str().is_empty()).unwrap_or(Path::new("."));
     let dir = std::fs::File::open(dir).map_err(failed)?;
@@ -24,8 +33,9 @@ pub(crate) fn edit(path: &Path, change: impl FnOnce(&str) -> Result<String, Stri
         return Ok(());
     }
     let mut new = path.as_os_str().to_owned();
-    new.push(".new");
-    let replaced = write_like(Path::new(&new), &text, old.as_ref()).and_then(|()| std::fs::rename(&new, path));
+    // Beside other programs' files, the name says whose it is: what has it already is removed.
+    new.push(if readers == For::Few { ".new" } else { ".muztazh-new" });
+    let replaced = write_like(Path::new(&new), &text, old.as_ref(), readers).and_then(|()| std::fs::rename(&new, path));
     if let Err(error) = replaced {
         let _ = std::fs::remove_file(&new);
         return Err(format!("nothing is changed: {}", failed(error)));
@@ -55,21 +65,26 @@ fn open_itself(path: &Path) -> Result<Option<std::fs::File>, String> {
 }
 
 /// Writes a file that whoever can read `old` can read too, and nobody else.
-fn write_like(path: &Path, text: &str, old: Option<&std::fs::Metadata>) -> io::Result<()> {
+fn write_like(path: &Path, text: &str, old: Option<&std::fs::Metadata>, readers: For) -> io::Result<()> {
     // What a stopped run left, or a link that someone put there to have another file overwritten, and given away.
     match std::fs::remove_file(path) {
         Err(error) if error.kind() != io::ErrorKind::NotFound => return Err(error),
         _ => {}
     }
     // `create_new` follows no link.
-    let mut file = std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(path)?;
+    let mode = if old.is_none() && readers == For::All { 0o666 } else { 0o600 };
+    let mut file = std::fs::OpenOptions::new().write(true).create_new(true).mode(mode).open(path)?;
     file.write_all(text.as_bytes())?;
     if let Some(old) = old {
-        let new = file.metadata()?;
+        let (new, mut mode) = (file.metadata()?, old.mode() & 0o777);
         if (new.uid(), new.gid()) != (old.uid(), old.gid()) {
-            fchown(&file, Some(old.uid()), Some(old.gid()))?;
+            match fchown(&file, Some(old.uid()), Some(old.gid())) {
+                // A group that this user isn't in. The one it has now gets what everybody gets.
+                Err(_) if readers == For::All && new.uid() == old.uid() => mode = mode & 0o707 | (mode & 0o007) << 3,
+                done => done?,
+            }
         }
-        file.set_permissions(std::fs::Permissions::from_mode(old.mode() & 0o777))?;
+        file.set_permissions(std::fs::Permissions::from_mode(mode))?;
     }
     file.sync_all()
 }

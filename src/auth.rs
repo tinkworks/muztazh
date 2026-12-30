@@ -6,7 +6,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use muztazh_tokens::{Tokens, date, hex, is_name, sha256, words};
 
-use crate::file;
+use crate::file::{self, For};
 
 fn today() -> u64 {
     date::of(SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |since| since.as_secs()))
@@ -53,7 +53,7 @@ pub(crate) fn list(path: &Path) -> Result<Vec<(String, String, bool)>, String> {
 }
 
 fn edit(path: &Path, change: impl FnOnce(&str) -> Result<String, String>) -> Result<(), String> {
-    file::edit(path, |text| {
+    file::edit(path, For::Few, |text| {
         // A broken file is mended by hand, not made longer.
         Tokens::parse(text).map_err(|error| format!("{}: {error}", path.display()))?;
         change(text)
