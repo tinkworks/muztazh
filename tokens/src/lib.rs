@@ -112,7 +112,7 @@ pub fn is_name(name: &str) -> bool {
 }
 
 /// RFC 4648 base64, with its padding.
-fn base64(text: &str) -> Option<Vec<u8>> {
+pub fn base64(text: &str) -> Option<Vec<u8>> {
     let body = text.trim_end_matches('=');
     if !text.len().is_multiple_of(4) || text.len() - body.len() > 2 {
         return None;

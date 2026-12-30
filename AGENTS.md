@@ -39,6 +39,7 @@ Fetches packages from public registries once, checks them, and serves them to ev
     the hashes in it. `src/maven.rs`: the same for Maven's repositories, and where the plugin portal sends on to.
   - `src/hold.rs`: the hold on new versions, and the list of those let through.
   - `src/versions.rs`: Maven's lists of versions, and which of them are new.
+  - `src/download.rs`: plain downloads: the hosts, what a path names on each, and where each may send on to.
   - `src/upstream.rs`: requests to registries.
   - `src/list.rs`: when the list of tokens is read again.
   - `src/cloudflare.rs`: R2, Durable Objects and settings, as Cloudflare's runtime has them.
@@ -46,7 +47,7 @@ Fetches packages from public registries once, checks them, and serves them to ev
 - `tokens/`: tokens, in the three ways clients send them, and their last days.
 - `src/`: the command line. `src/auth.rs`: the file of tokens, and how it is changed. `src/setup.rs`: makes a client use
   muztazh. `src/health.rs`: whether muztazh can be used now. `src/file.rs`: replaces a file in one go.
-- `tests/crates.rs`, `tests/maven.rs`, `tests/tokens.rs`, `tests/setup.rs`: the Worker in Cloudflare's runtime, with its real clients.
+- `tests/crates.rs`, `tests/maven.rs`, `tests/downloads.rs`, `tests/tokens.rs`, `tests/setup.rs`: the Worker in Cloudflare's runtime, with its real clients.
 - `tests/support/`: a fake registry that counts what it is asked, an R2 that can fail, and a running muztazh.
 - `docs/design.md`: the design, what is decided, and what is not built yet.
 

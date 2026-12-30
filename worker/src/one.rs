@@ -17,9 +17,9 @@ use crate::asked::{Asked, Is};
 use crate::cargo::{self, index_path};
 use crate::cloudflare::{Bucket, Env, Kept, State, now, object, within};
 use crate::fail::{Fail, said};
-use crate::file::{Begun, MAX_SUM, Opened, in_header, open, uploaded_at};
+use crate::file::{Begun, MAX_SUM, Opened, in_header, md5, open, uploaded_at};
 use crate::hold::{self, Hold, seconds};
-use crate::maven::{self, Kind};
+use crate::maven::{self, Kind, Sum};
 use crate::upstream::{self, Got, Known, body, length, read};
 use crate::versions::{self, Search};
 
@@ -255,6 +255,15 @@ impl Inner {
                 got => got,
             },
             Asked::Cargo(cargo::Asked::Version { .. }) => Err(Fail::Missing),
+            Asked::Download(download) if download.is_file() => self.file(asked, &download.key(), coming).await,
+            // Bazel checks these itself, by its lockfile.
+            Asked::Download(download) => {
+                let url = &download.url(&self.env)?;
+                match self.index(url, &download.key(), MAX_INDEX, async |_| Ok(Some(String::new()))).await? {
+                    Ok(source) => Ok((Is::Here, source)),
+                    Err(to) => Err(upstream::sent_on(url, &to)),
+                }
+            }
         }
     }
 
@@ -368,8 +377,12 @@ impl Inner {
             }
             let how = object(&[("customMetadata", notes.into())]);
             // Only from the same answer: a checksum file may be of another version of the list.
-            if let Some(sha1) = in_header(&response)? {
-                Reflect::set(&how, &"sha1".into(), &sha1.into())?;
+            let sum = match in_header(&response)? {
+                Some(sha1) => Some((Sum::Sha1, sha1)),
+                None => md5(&response)?.map(|md5| (Sum::Md5, md5)),
+            };
+            if let Some((sum, hex)) = sum {
+                Reflect::set(&how, &sum.name().into(), &hex.into())?;
             }
             files.put(key, &Uint8Array::from(&bytes[..]), &how).await.map_err(|error| not_kept(url, &error))?;
             Ok(Ok(Source::Miss))
@@ -384,14 +397,15 @@ impl Inner {
         if there(files, key).await.is_some() {
             return Ok((Is::Here, Source::Hit));
         }
-        let put = |Begun { url, response, sum, hex }| async move {
+        let put = |Begun { url, response, sum }| async move {
             // R2 has to know the length before.
             let content = match (length(&response)?, response.body()) {
                 (Some(_), Some(body)) => JsValue::from(body),
                 _ => Uint8Array::from(&body(&url, &response, MAX_UNSAID).await?[..]).into(),
             };
-            let notes = object(&[(sum.name(), hex.clone().into())]);
-            let how = object(&[(sum.name(), hex.into()), ("customMetadata", notes.into())]);
+            // Without one R2 still sees whether as much came as was said.
+            let sum: Vec<_> = sum.iter().map(|(sum, hex)| (sum.name(), JsValue::from(hex))).collect();
+            let how = object(&[&sum[..], &[("customMetadata", object(&sum).into())]].concat());
             files.put(key, &content, &how).await.map_err(|error| not_kept(&url, &error))
         };
         Ok(match open(&self.env, asked, || coming.set(true), put).await? {

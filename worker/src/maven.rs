@@ -17,12 +17,12 @@ pub(crate) enum Sum {
     Sha1,
     Sha256,
     Sha512,
-    /// Passed on, and never what a file is checked against.
+    /// Of a repository's file it is passed on, and never what the file is checked against. Of a plain download it is.
     Md5,
 }
 
 impl Sum {
-    const ALL: [Sum; 4] = [Sum::Sha1, Sum::Sha256, Sum::Sha512, Sum::Md5];
+    pub(crate) const ALL: [Sum; 4] = [Sum::Sha1, Sum::Sha256, Sum::Sha512, Sum::Md5];
 
     pub(crate) fn suffix(self) -> &'static str {
         match self {

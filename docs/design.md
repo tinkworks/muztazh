@@ -1,8 +1,7 @@
 # Design
 
-Status: **a Cloudflare Worker and nothing else, decided on 2026-12-29.** It serves crates and
-Maven's repositories. Nothing is deployed, and of what follows, `muztazh setup` for all but cargo and Gradle isn't
-built.
+Status: **a Cloudflare Worker and nothing else, decided on 2026-12-29.** It serves crates, Maven's repositories and plain
+downloads. Nothing is deployed, and of what follows, `muztazh setup` for all but cargo and Gradle isn't built.
 
 ## The design
 
@@ -51,7 +50,8 @@ client ──> answer ──> Cloudflare's cache ──> packages ──> R2
   file into R2, and every client gets it from there.
 - **Files that never change** (a crate, a jar, a wheel) are sent with `immutable`. R2 has a crate under its SHA-256,
   and a Maven file under its path, with its checksum beside it.
-- **Nothing unchecked is kept, or sent to its end.** R2 is told the checksum before the file. It compares while the
+- **Nothing that fails its check is kept, or sent to its end.** A package without a checksum is refused; many plain
+  downloads have none (below). R2 is told the checksum before the file. It compares while the
   file arrives, and an object has its name only when all of it is there and fits. Otherwise the answer is a 502.
 - **Indexes** (which versions exist) are good for 5 minutes, then checked upstream with `If-None-Match`. The Durable
   Object knows when that was last done, and tells the cache how much of the 5 minutes is left. After that the
@@ -92,7 +92,7 @@ nobody has asked for 15.
 | npm | `dist.integrity` in the package's document |
 | Python | the hash in the simple API |
 | Go | the sum database. `go` checks it too, and its requests to the database go through here |
-| Plain downloads | nothing is published. The first copy's hash is kept, a later one that differs is refused, and Bazel checks its own |
+| Plain downloads | Gradle's `.sha256` file, or the MD5 that Google's storage (Bazel's hosts) names in the answer, and GitHub for some release files. An MD5 finds a damaged file. The other release files (8 of 13 looked at) and GitHub's archives have nothing: the first copy stays, for an hour at a time in Cloudflare's cache, and Bazel compares each file with the hash its build names |
 
 ### When upstream is down
 
@@ -132,7 +132,7 @@ after another, so without it one that is down would stop them all.
 
 ### When muztazh is down
 
-Bazel can try the public address after a rewritten one. cargo, Gradle, npm and uv ask only the address in their
+Bazel tries the public address after a rewritten one if it has a second line for it (README; tested by hand). cargo, Gradle, npm and uv ask only the address in their
 configuration. So `muztazh setup` asks `/healthz` first, then whether the token is good, and sets a client up only then.
 Otherwise it takes out what it had set up before, and the client uses the public registries. In CI that is at the start
 of each job. On a machine that is kept, somebody has to run it in an outage. A token that is refused is an error,
@@ -191,7 +191,7 @@ What it holds too long:
   those 8,316 uploads.
 
 Gradle doesn't show the text of a refusal, only the address and
-`403`; muztazh itself answers 403 for nothing else.
+`403`; for a Maven repository muztazh itself answers 403 for nothing else.
 
 To be built with the other formats: npm, PyPI and Go's proxy have a time for each version.
 
@@ -204,14 +204,16 @@ A private package name must never be looked up on a public registry, where a str
 - A list of private names and prefixes is refused before any request leaves. Not built.
 - Hosting private packages is out of scope for now.
 - The upstream addresses are fixed in the configuration. A client can't name a host, and redirects are errors unless
-  the format lists the target. Plain downloads get a list of allowed hosts.
+  the format lists the target. Plain downloads have a list of hosts in the code (`worker/src/download.rs`), and for each
+  the hosts it may send on to: GitHub to where it has releases and archives, or to a repository's new name; Gradle to
+  its own files, or to its releases on GitHub.
 
 ## How clients are set up
 
 | Client | Setting |
 | --- | --- |
 | cargo | `muztazh setup cargo` writes `source.crates-io.replace-with` into `~/.cargo/config.toml`. Lockfiles don't change (tested) |
-| Bazel | `--downloader_config=FILE` with a `rewrite` line or two for each host (README; tested by hand, on the prototype's server, which is gone); the token from `~/.netrc` or `--credential_helper` (not tested) |
+| Bazel | `--downloader_config=FILE` with a `rewrite` line or two for each host, and the token from `~/.netrc` (README; tested by hand with Bazel 9.4.0 and `wrangler dev`, with every other host blocked) |
 | Gradle | `muztazh setup gradle` writes an init script into `~/.gradle/init.d` that replaces the repositories' addresses (tested) |
 | uv | `UV_DEFAULT_INDEX`, and `~/.netrc`. Its lockfile records the index's address: to be tested before promising no change |
 | npm | `registry=` in `~/.npmrc` |
@@ -282,5 +284,5 @@ in it would be shared.
 2. Maven: Central, Google and the Gradle plugin portal, with slow files sent while they arrive. Done.
 3. What the first deploy needs: the hold on new versions, `muztazh setup` for cargo and Gradle, metrics (all done), and
    the cost alarm (a setting of the account).
-4. Plain downloads from a list of hosts, for Bazel's archives and toolchains.
+4. Plain downloads from a list of hosts, for Bazel's archives and toolchains. Done.
 5. Python, npm, Go.

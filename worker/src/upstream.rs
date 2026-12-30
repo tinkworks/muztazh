@@ -58,7 +58,12 @@ impl Got {
 }
 
 pub(crate) fn sent_on(url: &str, to: &str) -> Fail {
-    Fail::Upstream(format!("{url}: sent on to {to}"))
+    Fail::Upstream(format!("{}: sent on to {}", shown(url), shown(to)))
+}
+
+/// An address as errors have it: what is after the `?` may be a signature that lets anybody have the file for a while.
+pub(crate) fn shown(url: &str) -> &str {
+    url.split('?').next().unwrap_or_default()
 }
 
 /// How long upstream says its answer is.
@@ -132,11 +137,12 @@ pub(crate) async fn once<T, F: Future<Output = Result<T, Fail>>>(
     // Past Cloudflare's cache: whether something changed is what is asked.
     how.set_cache(RequestCache::NoStore);
     how.set_signal(Some(&stop.signal()));
+    let name = shown(url);
     let late = |limit: u32| {
         stop.abort();
-        Fail::Upstream(format!("{url}: not all of it came in {} s", limit / 1000))
+        Fail::Upstream(format!("{name}: not all of it came in {} s", limit / 1000))
     };
-    let failed = |error: JsValue| Fail::Upstream(format!("{url}: {}", said(&error)));
+    let failed = |error: JsValue| Fail::Upstream(format!("{name}: {}", said(&error)));
     let response = within(HEAD, JsFuture::from(ask(url, &how))).await?.ok_or_else(|| late(HEAD))?.map_err(failed)?;
     let response: Response = response.unchecked_into();
     #[expect(clippy::cast_possible_truncation, clippy::cast_sign_loss, reason = "at most `LONGEST`")]
@@ -148,9 +154,9 @@ pub(crate) async fn once<T, F: Future<Output = Result<T, Fail>>>(
         404 | 410 | 451 => return Err(Fail::Missing),
         status @ (301 | 302 | 303 | 307 | 308) => match response.headers().get("location")? {
             Some(to) => Got::Moved(to),
-            None => return Err(Fail::Upstream(format!("{url}: {status}, and to nowhere"))),
+            None => return Err(Fail::Upstream(format!("{name}: {status}, and to nowhere"))),
         },
-        status => return Err(Fail::Upstream(format!("{url}: {status}"))),
+        status => return Err(Fail::Upstream(format!("{name}: {status}"))),
     };
     within(limit, with(got)).await?.ok_or_else(|| late(limit))?
 }
