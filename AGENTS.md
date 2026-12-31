@@ -41,6 +41,7 @@ Fetches packages from public registries once, checks them, and serves them to ev
   - `src/versions.rs`: Maven's lists of versions, and which of them are new.
   - `src/download.rs`: plain downloads: the hosts, what a path names on each, and where each may send on to.
   - `src/upstream.rs`: requests to registries.
+  - `src/job.rs`: tokens for jobs of GitHub Actions: GitHub's proofs, and the Worker's own signatures.
   - `src/list.rs`: when the list of tokens is read again.
   - `src/cloudflare.rs`: R2, Durable Objects and settings, as Cloudflare's runtime has them.
   - `src/answer.rs`: what is in R2 as an HTTP answer.
@@ -49,8 +50,8 @@ Fetches packages from public registries once, checks them, and serves them to ev
 - `muztazh` and `muztazh-tokens` are for crates.io, at the version in `Cargo.toml`. Each has the license in its package. A
   crate that other tools could use too gets a repository of its own.
 - `src/`: the command line. `src/auth.rs`: the file of tokens, and how it is changed. `src/setup.rs`: makes a client use
-  muztazh. `src/health.rs`: whether muztazh can be used now. `src/file.rs`: replaces a file in one go.
-- `tests/crates.rs`, `tests/maven.rs`, `tests/downloads.rs`, `tests/tokens.rs`, `tests/setup.rs`: the Worker in Cloudflare's runtime, with its real clients.
+  muztazh. `src/health.rs`: whether muztazh can be used now. `src/job.rs`: gets a job of GitHub Actions its token. `src/file.rs`: replaces a file in one go.
+- `tests/crates.rs`, `tests/maven.rs`, `tests/downloads.rs`, `tests/tokens.rs`, `tests/jobs.rs`, `tests/setup.rs`: the Worker in Cloudflare's runtime, with its real clients.
 - `tests/support/`: a fake registry that counts what it is asked, an R2 that can fail, and a running muztazh.
 - `docs/design.md`: the design, what is decided, and what is not built yet.
 

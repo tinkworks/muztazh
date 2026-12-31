@@ -80,6 +80,10 @@ jobs:
     if: ${{ !cancelled() && inputs.job != 'policy' && needs.scope.outputs.only != 'true' }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
+    permissions:
+      contents: read
+      # For a token of muztazh.com. GitHub doesn't give it to pull requests from forks.
+      id-token: write
     steps:
       # The code, the pinned toolchain and the dependencies, at the same time. If only a cache fails, it
       # warns and the job goes on. The last steps save what it didn't find.
@@ -121,25 +125,23 @@ jobs:
           path: ${{ steps.setup.outputs.deps-path }}
           key: ${{ steps.setup.outputs.deps-key }}
       # The muztazh that is deployed serves the crates of this one, into an empty cargo home. A fault of it is a warning, or
-      # it would hold up its own repair. Pull requests from forks and of Dependabot have no token. A run by hand at another
-      # commit may have no `setup`.
+      # it would hold up its own repair. Pull requests from forks get no token. A run by hand at another commit may have no
+      # `setup`.
       - if: ${{ !inputs.test && !inputs.ref }}
         env:
           MUZTAZH_URL: https://muztazh.com
-          MUZTAZH_TOKEN: ${{ secrets.MUZTAZH_TOKEN }}
         run: |
-          [[ -n "$MUZTAZH_TOKEN" ]] || { echo "::notice title=muztazh::no token here, so nothing was fetched through it"; exit 0; }
-          export CARGO_HOME="$RUNNER_TEMP/through-muztazh"
-          why=
-          if ! target/ci/muztazh setup cargo; then
-            why="it couldn't be set up"
-          elif ! timeout 120 cargo fetch --locked; then
-            why="not every crate came: a version may be held for its first 3 days"
-          fi
+          echo "CARGO_HOME=$RUNNER_TEMP/through-muztazh" >>"$GITHUB_ENV"
+          CARGO_HOME="$RUNNER_TEMP/through-muztazh" target/ci/muztazh setup cargo ||
+            echo "::warning title=muztazh::it couldn't be set up. The log says more"
+      # `setup` left the token here, if there is one.
+      - if: ${{ env.MUZTAZH_TOKEN != '' }}
+        run: |
+          timeout 120 cargo fetch --locked ||
+            echo "::warning title=muztazh::not every crate came: a version may be held for its first 3 days. The log says more"
           shopt -s nullglob
           crates=("$CARGO_HOME"/registry/cache/muztazh.com-*/*.crate)
           echo "${#crates[@]} crates came through muztazh"
-          if [[ -n "$why" ]]; then echo "::warning title=muztazh::$why. The log says more"; fi
 
   # No compiling: dependencies, written rules, Cargo.lock, unused dependencies, workflows, shell, spelling.
   policy:

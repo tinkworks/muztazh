@@ -17,9 +17,21 @@ struct Client {
     until: u64,
 }
 
-/// Clients by the SHA-256 of their token.
+/// Who may ask.
 #[derive(Default)]
-pub struct Tokens(HashMap<String, Client>);
+pub struct Tokens {
+    /// By the SHA-256 of their token.
+    clients: HashMap<String, Client>,
+    repositories: Vec<Repository>,
+}
+
+/// One on GitHub, or all of an owner's: each job of their Actions gets a token of its own.
+struct Repository {
+    /// GitHub's number for the owner. A name that is given up can be somebody else's later.
+    owner: u64,
+    /// `tinkworks/mek`, or `tinkworks/*`.
+    name: String,
+}
 
 /// Whose token a request has.
 #[derive(Debug, PartialEq, Eq)]
@@ -31,42 +43,63 @@ pub enum Who<'a> {
 }
 
 impl Tokens {
-    /// A line for each client, `name sha256 last-day`; `#` starts a comment.
+    /// A line for each client, `name sha256 last-day`, and for each repository whose jobs get tokens, `github owner's-number
+    /// owner/name`; `#` starts a comment.
     pub fn parse(text: &str) -> Result<Tokens, String> {
-        let mut tokens = HashMap::new();
+        let mut tokens = Tokens::default();
         for (at, line) in text.lines().enumerate() {
             match words(line)[..] {
                 [] => {}
                 [name, sha256, until] if is_name(name) && is_sha256(sha256) => {
                     let until = date::read(until).ok_or_else(|| format!("line {}: its last word is no day, as 2027-03-31", at + 1))?;
-                    if tokens.insert(sha256.to_owned(), Client { name: name.to_owned(), until }).is_some() {
+                    if tokens.clients.insert(sha256.to_owned(), Client { name: name.to_owned(), until }).is_some() {
                         return Err(format!("line {}: the token of {name} is another's too", at + 1));
                     }
                 }
+                ["github", owner, name] if is_repository(name) => {
+                    let owner = owner.parse().map_err(|_| format!("line {}: its second word is no owner's number", at + 1))?;
+                    tokens.repositories.push(Repository { owner, name: name.to_owned() });
+                }
                 // Without the line: it may hold a token.
-                _ => return Err(format!("line {}: not `name sha256 last-day`", at + 1)),
+                _ => return Err(format!("line {}: neither `name sha256 last-day` nor `github number owner/name`", at + 1)),
             }
         }
-        Ok(Tokens(tokens))
+        Ok(tokens)
     }
 
     /// Whose token has this SHA-256. Looked up by hash, so the time it takes says nothing about how much of a token was
     /// right.
     pub fn who(&self, sha256: &str, today: u64) -> Who<'_> {
-        match self.0.get(sha256) {
+        match self.clients.get(sha256) {
             Some(client) if today > client.until => Who::Ended(&client.name, client.until),
             Some(client) => Who::Client(&client.name),
             None => Who::Unknown,
         }
     }
 
-    pub fn is_empty(&self) -> bool {
-        self.0.is_empty()
+    /// Whether jobs of this repository on GitHub get a token. `owner`: if GitHub just said whose it is.
+    pub fn has_repository(&self, name: &str, owner: Option<u64>) -> bool {
+        self.repositories.iter().any(|known| owner.is_none_or(|owner| owner == known.owner) && known.covers(name))
+    }
+
+    /// The names of the repositories whose jobs get a token, as the file has them.
+    pub fn repositories(&self) -> impl Iterator<Item = &str> {
+        self.repositories.iter().map(|known| known.name.as_str())
     }
 
     /// Every client's name and last day.
     pub fn clients(&self) -> impl Iterator<Item = (&str, u64)> {
-        self.0.values().map(|client| (client.name.as_str(), client.until))
+        self.clients.values().map(|client| (client.name.as_str(), client.until))
+    }
+}
+
+impl Repository {
+    /// GitHub doesn't tell capital letters from small ones.
+    fn covers(&self, name: &str) -> bool {
+        match (self.name.split_once('/'), name.split_once('/')) {
+            (Some((owner, "*")), Some((of, _))) => owner.eq_ignore_ascii_case(of),
+            _ => self.name.eq_ignore_ascii_case(name),
+        }
     }
 }
 
@@ -81,16 +114,12 @@ impl Who<'_> {
     }
 }
 
-/// The SHA-256 of the token in an `Authorization` header.
-pub fn asked_with(header: &str) -> Option<String> {
-    token(header).map(|token| sha256(&token))
-}
-
 pub fn sha256(token: &str) -> String {
     hex(&Sha256::digest(token.as_bytes()))
 }
 
-fn token(header: &str) -> Option<String> {
+/// The token in an `Authorization` header.
+pub fn token(header: &str) -> Option<String> {
     match header.split_once(' ') {
         Some((scheme, token)) if scheme.eq_ignore_ascii_case("bearer") => Some(token.trim().to_owned()),
         Some((scheme, both)) if scheme.eq_ignore_ascii_case("basic") => {
@@ -109,6 +138,16 @@ pub fn words(line: &str) -> Vec<&str> {
 /// `tinkworks/muztazh`, `jasons-laptop`: nothing that a line of the file or of the log could be broken with.
 pub fn is_name(name: &str) -> bool {
     (1..=100).contains(&name.len()) && name.bytes().all(|b| b.is_ascii_alphanumeric() || b"-_./".contains(&b))
+}
+
+/// `owner/name`, or `owner/*` for all of an owner's.
+fn is_repository(name: &str) -> bool {
+    name.split_once('/').is_some_and(|(owner, of)| is_name(owner) && (of == "*" || is_name(of) && !of.contains('/')))
+}
+
+/// Whether a line of the file is this client's.
+pub fn is_line_of(line: &str, name: &str) -> bool {
+    matches!(words(line)[..], [first, sha256, _] if first == name && is_sha256(sha256))
 }
 
 /// RFC 4648 base64, with its padding.
@@ -157,7 +196,7 @@ mod tests {
     fn a_token_in_each_clients_way() {
         let sum = sha256("tea:pot");
         let tokens = Tokens::parse(&format!("# who\nci {sum} 1970-01-11 # CI\n\n")).unwrap();
-        let who = |header: &str, today| asked_with(header).map_or(Who::Unknown, |sum| tokens.who(&sum, today));
+        let who = |header: &str, today| token(header).map_or(Who::Unknown, |token| tokens.who(&sha256(&token), today));
         // `printf 'ci:tea:pot' | base64`
         for good in ["tea:pot", "Bearer tea:pot", "bearer tea:pot", "Basic Y2k6dGVhOnBvdA=="] {
             assert_eq!(who(good, 10), Who::Client("ci"), "{good}");
@@ -176,6 +215,35 @@ mod tests {
             let error = Tokens::parse(bad).err().expect(bad);
             assert!(!error.contains("hunter2"), "{error}");
         }
+    }
+
+    #[test]
+    fn jobs_of_these_repositories_get_a_token() {
+        let tokens = Tokens::parse("github 7 tea/pot\ngithub 8 cups/* # all\n").unwrap();
+        assert_eq!(tokens.repositories().collect::<Vec<_>>(), ["tea/pot", "cups/*"]);
+        for (name, owner, want) in [
+            ("tea/pot", 7, true),
+            ("Tea/Pot", 7, true),
+            ("cups/any", 8, true),
+            // Whoever has the name now isn't who was meant.
+            ("tea/pot", 9, false),
+            ("cups/any", 7, false),
+            ("tea/pots", 7, false),
+            ("tea/*", 7, false),
+            ("cupsx/any", 8, false),
+            ("cups", 8, false),
+        ] {
+            assert_eq!(tokens.has_repository(name, Some(owner)), want, "{name} {owner}");
+        }
+        assert!(tokens.has_repository("tea/pot", None) && !tokens.has_repository("tea/cup", None));
+        for bad in
+            ["github tea/pot", "github x tea/pot", "github 7 tea", "github 7 */pot", "github 7 */*", "github 7 tea/p*", "github 7 a/b/c"]
+        {
+            assert!(Tokens::parse(bad).is_err(), "{bad}");
+        }
+        // A client may have that name.
+        let line = format!("github {} 2027-01-01", sha256("a"));
+        assert!(Tokens::parse(&line).is_ok() && is_line_of(&line, "github") && !is_line_of("github 7 tea/pot", "github"));
     }
 
     #[test]

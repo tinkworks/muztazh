@@ -4,7 +4,7 @@ use std::io::Read as _;
 use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use muztazh_tokens::{Tokens, date, hex, is_name, sha256, words};
+use muztazh_tokens::{Tokens, date, hex, is_line_of, is_name, sha256};
 
 use crate::file::{self, For};
 
@@ -27,7 +27,7 @@ pub(crate) fn add(path: &Path, name: &str, days: u64) -> Result<(String, String)
     // The first part is for programs that look for secrets in text.
     let (token, until) = (format!("mzt_{}", hex(&random)), date::write(today().saturating_add(days.min(36_500))));
     edit(path, |text| {
-        if text.lines().any(|line| words(line).first() == Some(&name)) {
+        if text.lines().any(|line| is_line_of(line, name)) {
             return Err(format!("{name} has a token already: remove it, or give this one another name"));
         }
         let end = if text.is_empty() || text.ends_with('\n') { "" } else { "\n" };
@@ -38,17 +38,18 @@ pub(crate) fn add(path: &Path, name: &str, days: u64) -> Result<(String, String)
 
 pub(crate) fn remove(path: &Path, name: &str) -> Result<(), String> {
     edit(path, |text| {
-        let kept: String = text.split_inclusive('\n').filter(|line| words(line).first() != Some(&name)).collect();
+        let kept: String = text.split_inclusive('\n').filter(|line| !is_line_of(line, name)).collect();
         if kept == text { Err(format!("{name} has no token")) } else { Ok(kept) }
     })
 }
 
-/// Every client, with its last day and whether that is over.
-pub(crate) fn list(path: &Path) -> Result<Vec<(String, String, bool)>, String> {
+/// A line for each client, with its last day and whether that is over, and for each repository whose jobs get tokens.
+pub(crate) fn list(path: &Path) -> Result<Vec<String>, String> {
     let tokens = Tokens::parse(&read(path)?).map_err(|error| format!("{}: {error}", path.display()))?;
-    let line = |(name, until): (&str, u64)| (name.to_owned(), date::write(until), today() > until);
+    let line = |(name, until): (&str, u64)| format!("{name} {}{}", date::write(until), if today() > until { " ended" } else { "" });
     let mut all: Vec<_> = tokens.clients().map(line).collect();
     all.sort();
+    all.extend(tokens.repositories().map(|name| format!("{name} on GitHub: a token for each job")));
     Ok(all)
 }
 

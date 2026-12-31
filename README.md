@@ -39,7 +39,20 @@ packs the Worker into `target/cloudflare/`, where `worker/wrangler.toml` looks. 
 
 ### Tokens
 
-Every request needs a token. Give every repository's CI, every builder and every machine its own:
+Every request needs a token.
+
+**Jobs of GitHub Actions** get one each, by themselves, so no repository keeps a secret. In the file of tokens, name the
+repositories whose jobs may have one: a line for each, or `*` for all of an owner's.
+
+```
+github 263978716 tinkworks/*
+```
+
+The number is GitHub's for the owner, because a name can be somebody else's later: `gh api users/OWNER --jq .id`. The job
+needs `id-token: write` and `MUZTAZH_URL`, and `muztazh setup` does the rest ("Setting a client up"). Its token is good
+for 6 hours.
+
+**Everything else** has one with a last day: every builder and every machine its own.
 
 ```bash
 muztazh token add example/app-ci --tokens FILE --days 90
@@ -95,6 +108,20 @@ within 30 hours of its release, but in April 2026 that copy stood still for 3 we
 export MUZTAZH_URL=https://ADDRESS MUZTAZH_TOKEN=...
 muztazh setup cargo
 muztazh setup gradle
+```
+
+In a job of GitHub Actions there is no token to give it. It gets one, and leaves it in `MUZTAZH_TOKEN` for the job's next
+steps, not for the rest of its own:
+
+```yaml
+permissions:
+  contents: read
+  id-token: write
+env:
+  MUZTAZH_URL: https://ADDRESS
+steps:
+  - run: muztazh setup cargo
+  - run: cargo build --locked
 ```
 
 `setup` asks first whether muztazh answers. If it doesn't, or there is no token, as in a pull request from a fork, the

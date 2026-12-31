@@ -112,17 +112,24 @@ after another, so without it one that is down would stop them all.
 
 - **Closed.** Every request needs a token, before the cache is asked. Without a list of tokens the Worker answers 503.
   An open proxy would pay for strangers' downloads.
-- **Everything that uses muztazh has a token of its own**: every repository's CI, every builder and every machine. A
+- **A job of GitHub Actions gets a token of its own, and no repository keeps one.** GitHub signs a proof of which
+  repository a job is of (OpenID Connect). `muztazh setup` sends it to `/token`. The Worker checks GitHub's signature,
+  that the proof is for its own address and for now, and that the list names the repository and its owner's number. The
+  token says whose it is and until when, 6 hours later, and has the Worker's signature (HMAC-SHA256), so nothing is kept
+  of it. The key is a new one for each day. A Durable Object makes it and keeps it, not R2, and nobody else ever has it.
+  A repository that is taken off the list is refused with the tokens it has.
+- **Everything else that uses muztazh has a token with a last day**: every builder and every machine its own. A
   token has a name and a last day, is shown once, and is withdrawn alone (`muztazh token`). The log names the client of
   every request.
-- **The list of tokens** is an object in R2, `tokens`: names, SHA-256s and last days, never a token. No path that a
+- **The list of tokens** is an object in R2, `tokens`: names, SHA-256s and last days, never a token, and the repositories
+  whose jobs get one. No path that a
   client asks for leads to it. A Worker's instance uses the list it has for 5 seconds, and for 10 at most while it
   asks for a new one: that is how long a withdrawn token is good.
 - If R2 doesn't give the list, an instance goes on with the one it has until that is an hour old, so that what is in the
   cache is still served. After that, or without a list, the answer is 503, never 401 or 404.
 - Clients send tokens in three ways (cargo: the bare header; npm: `Bearer`; the rest: `Basic`). All three work.
 - **mek's jobs hold no secret.** `mek job` adds the token from outside the command, as it does for grotz's key.
-- **Pull requests from forks get no token**, because GitHub gives them no secrets. They use the public registries.
+- **Pull requests from forks get no token**, because GitHub gives them no proof, and no secrets. They use the public registries.
 
 ### What Cloudflare does
 

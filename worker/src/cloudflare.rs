@@ -100,6 +100,19 @@ extern "C" {
     #[wasm_bindgen(method, getter)]
     pub(crate) fn writable(this: &FixedLengthStream) -> WritableStream;
 
+    /// `WebCrypto`: <https://developers.cloudflare.com/workers/runtime-apis/web-crypto/>.
+    #[derive(Clone)]
+    pub(crate) type CryptoKey;
+    #[wasm_bindgen(js_namespace = ["crypto", "subtle"], js_name = importKey, catch)]
+    pub(crate) async fn import_key(kind: &str, key: &JsValue, how: &Object, readable: bool, uses: &Array) -> Result<JsValue, JsValue>;
+    #[wasm_bindgen(js_namespace = ["crypto", "subtle"], catch)]
+    pub(crate) async fn sign(how: &str, key: &CryptoKey, what: &Uint8Array) -> Result<JsValue, JsValue>;
+    /// Takes the same time whichever part of a signature is wrong.
+    #[wasm_bindgen(js_namespace = ["crypto", "subtle"], catch)]
+    pub(crate) async fn verify(how: &str, key: &CryptoKey, signature: &Uint8Array, what: &Uint8Array) -> Result<JsValue, JsValue>;
+    #[wasm_bindgen(js_namespace = crypto, js_name = getRandomValues)]
+    pub(crate) fn random(into: &Uint8Array);
+
     #[wasm_bindgen(js_namespace = scheduler, catch)]
     async fn wait(milliseconds: u32, how: &Object) -> Result<JsValue, JsValue>;
 }

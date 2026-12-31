@@ -139,7 +139,13 @@ fn github_shows_that_a_job_does_without_it() {
     let run = |token: &str| {
         let mut command = Command::new(env!("CARGO_BIN_EXE_muztazh"));
         command.args(["setup", "cargo"]).env("CARGO_HOME", world.dir.join("cargo"));
-        command.env("MUZTAZH_URL", url(&worker)).env("MUZTAZH_TOKEN", token).env("GITHUB_ACTIONS", "true").output().unwrap()
+        command
+            .env("MUZTAZH_URL", url(&worker))
+            .env("MUZTAZH_TOKEN", token)
+            .env("GITHUB_ACTIONS", "true")
+            .env_remove("ACTIONS_ID_TOKEN_REQUEST_URL")
+            .output()
+            .unwrap()
     };
     let out = String::from_utf8(run("mzt_x").stdout).unwrap();
     assert!(out.starts_with("::warning::cargo uses the public registries") && out.trim_end().ends_with("can't check tokens now"), "{out}");
