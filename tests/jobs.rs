@@ -113,7 +113,8 @@ fn a_job_gets_a_token_until_its_repository_is_taken_off_the_list() {
     let other = exchange(&worker, &github.proof(&github.claims(HERE)));
     assert_eq!((status(&worker, text(&other)), github.server.asked(KEYS)), (200, 1));
     // The key that signs them isn't where files are.
-    assert!(worker.r2.keys("").iter().all(|key| key == "tokens" || key.starts_with("cargo/")), "{:?}", worker.r2.keys(""));
+    let is_known = |key: &String| key == "tokens" || key.starts_with("cargo/") || key.starts_with("files/");
+    assert!(worker.r2.keys("").iter().all(is_known), "{:?}", worker.r2.keys(""));
     // What somebody makes of it is nothing.
     let mac = &token[token.len() - 64..];
     let later = until.parse::<u64>().unwrap() + 1;

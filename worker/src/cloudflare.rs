@@ -100,7 +100,7 @@ extern "C" {
     #[wasm_bindgen(method, getter)]
     pub(crate) fn writable(this: &FixedLengthStream) -> WritableStream;
 
-    /// WebCrypto: <https://developers.cloudflare.com/workers/runtime-apis/web-crypto/>.
+    /// `WebCrypto`: <https://developers.cloudflare.com/workers/runtime-apis/web-crypto/>.
     #[derive(Clone)]
     pub(crate) type CryptoKey;
     #[wasm_bindgen(js_namespace = ["crypto", "subtle"], js_name = importKey, catch)]
