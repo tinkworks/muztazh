@@ -190,7 +190,8 @@ A version is let through 3 days after it was published, because most malicious r
 - **A list lets versions through at once**: urgent fixes, and packages of our own. It is the object `let-through` in R2,
   with a line for each, `cargo NAME VERSION` or `maven GROUP:ARTIFACT VERSION`. It is read again after a minute, and an
   index that has the version may be in the cache for 5. One from before the version, of a crate that had no line, may
-  be there for an hour. Without the list nothing is let through early, and all crates' indexes are good for 5 minutes.
+  be there for an hour. Without the list nothing is let through early. While it can't be read, and never was
+  before, every crate's index is good for 5 minutes only: nobody knows which it names.
 - The index says when a file's version was published. Where it isn't in R2 yet, it is fetched before the file. A file
   that the index doesn't name isn't given out, even if its registry still has it: it may have been taken back.
 - It guards updates made through muztazh, and isn't a wall: a build that uses the public registries isn't held.
