@@ -115,7 +115,7 @@ fn a_download_is_fetched_once_from_where_its_host_sends_on_to() {
 #[test]
 fn what_bazels_registry_says_is_checked_when_due() {
     let world = world("downloads-registry");
-    let worker = world.worker(&[("INDEX_SECONDS", "0")]);
+    let worker = world.worker(&[("INDEX_SECONDS", "0"), ("SETTLED_SECONDS", "0")]);
     let path = ask("bcr.bazel.build", SOURCE);
     let answer = worker.get(&path);
     assert_eq!((answer.status, answer.header("content-type"), &answer.body[..]), (200, "application/json", &b"{\"url\": 1}"[..]));
@@ -127,6 +127,25 @@ fn what_bazels_registry_says_is_checked_when_due() {
     let answer = worker.get(&path);
     assert_eq!((answer.header("x-cache"), &answer.body[..]), ("stale", &b"{\"url\": 22}"[..]));
     assert_eq!(worker.get(&ask("bcr.bazel.build", "modules/none/metadata.json")).status, 404);
+}
+
+#[test]
+fn what_bazels_registry_says_of_a_version_is_good_for_a_day() {
+    let world = world("downloads-settled");
+    let worker = world.worker(&[("INDEX_SECONDS", "0")]);
+    let list = "modules/m/metadata.json";
+    world.bazel.put(&format!("/{list}"), "{}");
+    let of = |path: &str| {
+        let answer = worker.get(&ask("bcr.bazel.build", path));
+        let keep = answer.header("cache-control").split_once("max-age=").unwrap().1;
+        (answer.header("x-cache").to_owned(), keep.split(',').next().unwrap().parse::<u32>().unwrap())
+    };
+    let (source, seconds) = of(SOURCE);
+    assert!(source == "miss" && (86_000..=86_400).contains(&seconds), "{source} {seconds}");
+    assert_eq!(of(list), ("miss".to_owned(), 0));
+    // Not asked for again, while the list of versions is.
+    assert!(["edge", "hit"].contains(&of(SOURCE).0.as_str()));
+    assert_eq!(of(list).0, "checked");
 }
 
 #[test]

@@ -111,6 +111,11 @@ impl Asked {
         self.host != Host::Registry
     }
 
+    /// Whether it is of one version of a module in Bazel's registry, which has it changed only now and then.
+    pub(crate) fn is_of_a_version(&self) -> bool {
+        self.host == Host::Registry && self.path.starts_with("modules/") && self.path.split('/').count() > 3
+    }
+
     pub(crate) fn url(&self, env: &Env) -> Result<String, Fail> {
         Ok(format!("{}/{}", self.host.base(env)?, self.path.replace('+', "%2B")))
     }
@@ -216,6 +221,7 @@ mod tests {
     fn what_a_path_names() {
         for (path, is_file) in [
             ("bcr.bazel.build/bazel_registry.json", false),
+            ("bcr.bazel.build/modules/rules_cc/metadata.json", false),
             ("bcr.bazel.build/modules/rules_cc/0.1.1/source.json", false),
             ("mirror.bazel.build/github.com/bazelbuild/platforms/releases/download/0.0.11/platforms-0.0.11.tar.gz", true),
             ("releases.bazel.build/8.0.0/release/bazel-8.0.0-linux-x86_64", true),
@@ -227,6 +233,7 @@ mod tests {
         ] {
             let asked = Asked::read(&format!("/download/{path}")).expect(path);
             assert_eq!((asked.path(), asked.is_file()), (format!("/download/{path}"), is_file));
+            assert_eq!(asked.is_of_a_version(), path.ends_with("source.json"), "{path}");
         }
         let long = format!("mirror.bazel.build/{}", "x".repeat(MAX_PATH + 1));
         for bad in [

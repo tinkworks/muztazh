@@ -41,6 +41,11 @@ impl Asked {
         matches!(self, Asked::Download(asked) if asked.host == Host::GitHub)
     }
 
+    /// Whether it is checked once a day, and not when an index is.
+    pub(crate) fn is_settled(&self) -> bool {
+        matches!(self, Asked::Download(asked) if asked.is_of_a_version())
+    }
+
     /// Whether what it names never changes.
     pub(crate) fn is_file(&self) -> bool {
         match self {
