@@ -22,7 +22,19 @@ export const Packages = { async fetch(request, env, context) {
   headers.set("x-keep", `${got.status} ${got.headers.get("cache-control")}`);
   return new Response(got.body, { status: got.status, headers });
 } };
-export default main;
+// The metrics, which workerd has no place for, in a header.
+export default { async fetch(request, env, context) {
+  if (!env.SHOW_METRICS) return main.fetch(request, env, context);
+  const points = [];
+  const METRICS = { writeDataPoint(point) {
+    if (env.SHOW_METRICS === "broken") throw new Error("no metrics today");
+    points.push(point);
+  } };
+  const got = await main.fetch(request, { ...env, METRICS }, context);
+  const headers = new Headers(got.headers);
+  headers.set("x-metrics", JSON.stringify(points));
+  return new Response(got.body, { status: got.status, headers });
+} };
 "#;
 
 /// `$WORKERD`, or the one on the `PATH`.
@@ -41,19 +53,25 @@ fn start(dir: &Path, r2: &R2, settings: &[(&str, &str)]) -> Muztazh {
         format!("(name = \"{file}\", {kind} = embed \"{file}\")")
     });
     let settings: Vec<_> = settings.iter().map(|(name, value)| format!("(name = \"{name}\", text = \"{value}\")")).collect();
+    // On disk, as Cloudflare has them: a Durable Object that nobody asks for 10 seconds is gone from memory. New for each
+    // Worker.
+    let notes = dir.join(format!("notes-{}", address.port()));
+    std::fs::create_dir_all(&notes).unwrap();
     let config = format!(
         "using Workerd = import \"/workerd/workerd.capnp\";\n\
          const config :Workerd.Config = (\n\
          services = [(name = \"muztazh\", worker = (modules = [(name = \"seen.js\", esModule = embed \"seen.js\"), {}], compatibilityDate = \"2026-12-01\",\n\
          bindings = [(name = \"FILES\", r2Bucket = \"r2\"), (name = \"ONE\", durableObjectNamespace = \"One\"), {}],\n\
          durableObjectNamespaces = [(className = \"One\", uniqueKey = \"one\", enableSql = true)],\n\
-         durableObjectStorage = (inMemory = void), globalOutbound = \"registries\")),\n\
+         durableObjectStorage = (localDisk = \"notes\"), globalOutbound = \"registries\")),\n\
          (name = \"r2\", external = (address = \"{}\", http = ())),\n\
+         (name = \"notes\", disk = (path = \"{}\", writable = true)),\n\
          (name = \"registries\", network = (allow = [\"private\"]))],\n\
          sockets = [(name = \"http\", http = (), service = \"muztazh\")]);\n",
         modules.join(", "),
         settings.join(", "),
-        r2.address
+        r2.address,
+        notes.display()
     );
     std::fs::write(dir.join("seen.js"), SEEN).unwrap();
     let path = dir.join("config.capnp");
@@ -117,4 +135,11 @@ pub(crate) fn add(file: &Path, name: &str) -> String {
     let out = token(file, &["add", name]);
     assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
     String::from_utf8(out.stdout).expect("text").trim().to_owned()
+}
+
+/// Sets a client up, as a user does.
+pub(crate) fn setup(client: &str, home: &Path, url: &str, token: &str) -> Output {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_muztazh"));
+    command.args(["setup", client, "--home"]).arg(home).env("MUZTAZH_URL", url).env("MUZTAZH_TOKEN", token);
+    command.env_remove("GITHUB_ACTIONS").output().expect("run muztazh")
 }

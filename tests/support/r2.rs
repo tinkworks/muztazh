@@ -6,6 +6,7 @@ use std::io::{BufRead as _, BufReader, Read as _, Write as _};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::sync::{Arc, Condvar, Mutex};
 
+use md5::Md5;
 use serde_json::{Value, json};
 use sha1::Sha1;
 use sha2::{Digest as _, Sha256, Sha512};
@@ -49,6 +50,15 @@ impl R2 {
 
     pub(crate) fn take(&self, key: &str) {
         assert!(self.state.0.lock().unwrap().objects.remove(key).is_some(), "there is no {key}");
+    }
+
+    /// Keeps an object without one of the notes that were put with it.
+    pub(crate) fn forget(&self, key: &str, note: &str) {
+        let mut state = self.state.0.lock().unwrap();
+        let notes = state.objects.get_mut(key).and_then(|(_, notes)| notes.as_array_mut()).expect("an object with notes");
+        let before = notes.len();
+        notes.retain(|one| one["k"] != note);
+        assert_eq!(notes.len() + 1, before, "it has no {note}: {notes:?}");
     }
 
     /// What is kept below a prefix.
@@ -118,6 +128,8 @@ impl R2 {
         }
         if method == "put" {
             let sums = [
+                // The one that `workerd` sends like this.
+                ("md5", base64(&Md5::digest(&content))),
                 ("sha1", format!("{:x}", Sha1::digest(&content))),
                 ("sha256", format!("{:x}", Sha256::digest(&content))),
                 ("sha512", format!("{:x}", Sha512::digest(&content))),
@@ -145,4 +157,13 @@ impl R2 {
         drop(state);
         stream.write_all(&all).ok()
     }
+}
+
+pub(crate) fn base64(bytes: &[u8]) -> String {
+    const DIGITS: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let of = |three: &[u8]| {
+        let bits = (0..3).fold(0, |bits, at| (bits << 8) | u32::from(three.get(at).copied().unwrap_or(0)));
+        (0..4).map(|at| if at > three.len() { '=' } else { char::from(DIGITS[(bits >> (18 - 6 * at)) as usize & 63]) }).collect::<String>()
+    };
+    bytes.chunks(3).map(of).collect()
 }

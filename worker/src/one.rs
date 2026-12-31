@@ -3,9 +3,10 @@
 //! file itself never goes through here to a client.
 
 use std::cell::{Cell, RefCell};
+use std::collections::HashSet;
 use std::rc::Rc;
 
-use futures_util::future::{FutureExt as _, LocalBoxFuture, Shared};
+use futures_util::future::{FutureExt as _, LocalBoxFuture, Shared, join_all};
 use js_sys::{Object, Promise, Reflect, Uint8Array};
 use wasm_bindgen::prelude::*;
 use wasm_bindgen_futures::future_to_promise;
@@ -16,9 +17,11 @@ use crate::asked::{Asked, Is};
 use crate::cargo::{self, index_path};
 use crate::cloudflare::{Bucket, Env, Kept, State, now, object, within};
 use crate::fail::{Fail, said};
-use crate::file::{Begun, MAX_SUM, Opened, in_header, open};
-use crate::maven::{self, Kind};
-use crate::upstream::{self, Got, Known, body, length};
+use crate::file::{Begun, MAX_SUM, Opened, in_header, md5, open, uploaded_at};
+use crate::hold::{self, Hold, seconds};
+use crate::maven::{self, Kind, Sum};
+use crate::upstream::{self, Got, Known, body, length, read};
+use crate::versions::{self, Search};
 
 /// The largest index file or list of versions taken. crates.io's largest, `swc_core`'s, had 17 MB in December 2026. An
 /// instance has 128 MB, and an index is in it twice for each request that has it marked at the same time.
@@ -38,7 +41,8 @@ const REST: f64 = 30_000.0;
 /// How many seconds old "no such file" and "sent on" may get while upstream is down: the file may have been published
 /// since.
 const DAY: f64 = 24.0 * 3600.0;
-/// Under this name R2 has beside an index when its newest version was published.
+/// Under this name R2 has beside an index when its newest version was published, and beside a list of Maven's the versions
+/// that were new then.
 pub(crate) const NEWEST: &str = "newest";
 /// Under this name an object keeps its note.
 const NOTE: &str = "note";
@@ -239,7 +243,7 @@ impl Inner {
             Asked::Cargo(cargo::Asked::Index(name)) => {
                 let url = format!("{}/{}", self.env.base("CARGO_INDEX", "https://index.crates.io")?, index_path(name));
                 // A crate that isn't there is no answer worth a note: cargo asks for those that others name.
-                match self.index(&url, &index_key(name), MAX_INDEX, |text| cargo::check(text, name)).await? {
+                match self.index(&url, &index_key(name), MAX_INDEX, async |text| wrong(&url, cargo::check(text, name))).await? {
                     Ok(source) => Ok((Is::Here, source)),
                     Err(to) => Err(upstream::sent_on(&url, &to)),
                 }
@@ -251,6 +255,15 @@ impl Inner {
                 got => got,
             },
             Asked::Cargo(cargo::Asked::Version { .. }) => Err(Fail::Missing),
+            Asked::Download(download) if download.is_file() => self.file(asked, &download.key(), coming).await,
+            // Bazel checks these itself, by its lockfile.
+            Asked::Download(download) => {
+                let url = &download.url(&self.env)?;
+                match self.index(url, &download.key(), MAX_INDEX, async |_| Ok(Some(String::new()))).await? {
+                    Ok(source) => Ok((Is::Here, source)),
+                    Err(to) => Err(upstream::sent_on(url, &to)),
+                }
+            }
         }
     }
 
@@ -258,10 +271,15 @@ impl Inner {
         let key = &maven.key();
         let got = match maven.kind {
             Kind::File => return self.file(asked, key, coming).await,
-            Kind::Metadata => self.index(&maven.url(&self.env)?, key, MAX_INDEX, maven::check).await?,
+            Kind::Metadata => {
+                let url = &maven.url(&self.env)?;
+                self.index(url, key, MAX_INDEX, async |text| self.new_ones(maven, wrong(url, maven::check(text))?).await).await?
+            }
             Kind::Sum(sum) => {
-                let check = |text: &[u8]| sum.read(text).map(|_| None).ok_or_else(|| "not a checksum".to_owned());
-                self.index(&maven.url(&self.env)?, key, MAX_SUM, check).await?
+                let url = &maven.url(&self.env)?;
+                let check =
+                    async |text: &[u8]| wrong(url, sum.read(text).map(|_| Some(String::new())).ok_or_else(|| "not a checksum".to_owned()));
+                self.index(url, key, MAX_SUM, check).await?
             }
             // Worked out from the list here.
             Kind::MetadataSum(_) => return Err(Fail::Missing),
@@ -272,18 +290,73 @@ impl Inner {
         }
     }
 
-    /// Fetches what changes, if it isn't the copy here. `check` says when the newest of what it lists was published.
-    /// Returns where upstream sends on to instead, if it does.
+    /// The versions in a list that are so new that they may be held, each with when it was published. The list doesn't have
+    /// these times. But what wasn't in the copy here, checked a short time ago, is new, whatever the date of its files: they
+    /// may have been uploaded long before. Only without such a copy the dates of the files have to do.
+    async fn new_ones(&self, list: &maven::Asked, text: &str) -> Result<Option<String>, Fail> {
+        let Some(hold) = Hold::now(&self.env).await? else { return Ok(None) };
+        let (mut all, now) = (versions::versions(text), hold::time(now()));
+        // No list has changed in the future, and it would be held until then.
+        let changed = versions::updated(text).map(|at| at.min(now.clone()));
+        // The highest first, for the case that there is no room for all.
+        all.reverse();
+        let old = self.copy(&list.key()).await;
+        let old = old.as_ref().map(|(text, note)| (versions::versions(text), versions::noted(note).collect::<Vec<_>>()));
+        let known = old.iter().flat_map(|(_, noted)| noted).filter(|(version, at)| hold.is_new(at) && all.contains(version));
+        let known: Vec<(&str, &str)> = known.copied().collect();
+        let checked = self.note().await?.filter(|note| note.is == Is::Here).map(|note| note.checked);
+        if let Some((old, _)) = old.as_ref().filter(|_| checked.is_some_and(|at| hold.is_recent(at))) {
+            let at = changed.filter(|at| hold.is_new(at)).unwrap_or(now);
+            let old: HashSet<_> = old.iter().collect();
+            let new = all.iter().filter(|version| !old.contains(version)).map(|version| (*version, at.as_str()));
+            return Ok(Some(versions::note(new.chain(known))));
+        }
+        if changed.as_ref().is_some_and(|at| !hold.is_new(at)) {
+            return Ok(Some(String::new()));
+        }
+        all.reverse();
+        let mut search = Search::new(&all, changed.as_deref().and_then(seconds), hold.after());
+        loop {
+            let look = search.next();
+            if look.is_empty() {
+                break;
+            }
+            let dates = join_all(look.iter().map(async |at| match list.pom(all[*at]) {
+                Some(pom) => uploaded_at(&self.env, &pom).await,
+                None => Ok(None),
+            }));
+            for (at, date) in look.iter().zip(dates.await) {
+                search.uploaded(*at, date?.as_deref().and_then(seconds));
+            }
+        }
+        // Only there a file waits.
+        let new = search.new_ones(list.repo == maven::Repo::Central);
+        let new: Vec<_> = new.into_iter().map(|(version, at)| (version, hold::time(at * 1000.0))).collect();
+        Ok(Some(versions::note(new.iter().map(|(version, at)| (*version, at.as_str())))))
+    }
+
+    /// The copy here of a list of versions, and what was noted with it.
+    async fn copy(&self, key: &str) -> Option<(String, String)> {
+        let kept = within(WAIT_R2, self.env.files().get(key)).await.ok()??.ok()??;
+        let (content, note) = (kept.body()?, kept.note(NEWEST)?);
+        let text = within(WAIT_R2, read(&content, kept.size(), MAX_INDEX)).await.ok()??.ok()??;
+        Some((String::from_utf8(text).ok()?, note))
+    }
+
+    /// Fetches what changes, if it isn't the copy here. `check` returns what is noted as `NEWEST` beside it; without that
+    /// note, as from a time when nothing was held, a copy is fetched again. Returns where upstream sends on to instead, if
+    /// it does.
     async fn index(
         &self,
         url: &str,
         key: &str,
         max: u32,
-        check: impl Fn(&[u8]) -> Result<Option<String>, String>,
+        check: impl AsyncFn(&[u8]) -> Result<Option<String>, Fail>,
     ) -> Result<Result<Source, String>, Fail> {
         let (files, check) = (&self.env.files(), &check);
         let known = there(files, key)
             .await
+            .filter(|kept| kept.note(NEWEST).is_some())
             .map_or_else(Known::default, |kept| Known { etag: kept.note("etag"), last_modified: kept.note("last-modified") });
         upstream::get(url, &known, WAIT_INDEX, |got| async move {
             let response = match got {
@@ -292,7 +365,7 @@ impl Inner {
                 Got::File(response) => response,
             };
             let bytes = body(url, &response, max).await?;
-            let newest = check(&bytes).map_err(|why| Fail::Upstream(format!("{url}: {why}")))?;
+            let newest = check(&bytes).await?;
             let notes = Object::new();
             if let Some(newest) = newest {
                 Reflect::set(&notes, &NEWEST.into(), &newest.into())?;
@@ -304,8 +377,12 @@ impl Inner {
             }
             let how = object(&[("customMetadata", notes.into())]);
             // Only from the same answer: a checksum file may be of another version of the list.
-            if let Some(sha1) = in_header(&response)? {
-                Reflect::set(&how, &"sha1".into(), &sha1.into())?;
+            let sum = match in_header(&response)? {
+                Some(sha1) => Some((Sum::Sha1, sha1)),
+                None => md5(&response)?.map(|md5| (Sum::Md5, md5)),
+            };
+            if let Some((sum, hex)) = sum {
+                Reflect::set(&how, &sum.name().into(), &hex.into())?;
             }
             files.put(key, &Uint8Array::from(&bytes[..]), &how).await.map_err(|error| not_kept(url, &error))?;
             Ok(Ok(Source::Miss))
@@ -320,14 +397,15 @@ impl Inner {
         if there(files, key).await.is_some() {
             return Ok((Is::Here, Source::Hit));
         }
-        let put = |Begun { url, response, sum, hex }| async move {
+        let put = |Begun { url, response, sum }| async move {
             // R2 has to know the length before.
             let content = match (length(&response)?, response.body()) {
                 (Some(_), Some(body)) => JsValue::from(body),
                 _ => Uint8Array::from(&body(&url, &response, MAX_UNSAID).await?[..]).into(),
             };
-            let notes = object(&[(sum.name(), hex.clone().into())]);
-            let how = object(&[(sum.name(), hex.into()), ("customMetadata", notes.into())]);
+            // Without one R2 still sees whether as much came as was said.
+            let sum: Vec<_> = sum.iter().map(|(sum, hex)| (sum.name(), JsValue::from(hex))).collect();
+            let how = object(&[&sum[..], &[("customMetadata", object(&sum).into())]].concat());
             files.put(key, &content, &how).await.map_err(|error| not_kept(&url, &error))
         };
         Ok(match open(&self.env, asked, || coming.set(true), put).await? {
@@ -335,6 +413,11 @@ impl Inner {
             Opened::Moved(repo) => (Is::In(repo), Source::Miss),
         })
     }
+}
+
+/// What upstream sent isn't what was asked for.
+fn wrong<T>(url: &str, got: Result<T, String>) -> Result<T, Fail> {
+    got.map_err(|why| Fail::Upstream(format!("{url}: {why}")))
 }
 
 /// Not told apart: cut off, another file, or R2's own trouble.

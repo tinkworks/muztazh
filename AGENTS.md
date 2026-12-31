@@ -38,14 +38,19 @@ Fetches packages from public registries once, checks them, and serves them to ev
   - `src/asked.rs`: a path, in whichever format. `src/cargo.rs`: crates: which paths there are, the sparse index, and
     the hashes in it. `src/maven.rs`: the same for Maven's repositories, and where the plugin portal sends on to.
   - `src/hold.rs`: the hold on new versions, and the list of those let through.
+  - `src/versions.rs`: Maven's lists of versions, and which of them are new.
+  - `src/download.rs`: plain downloads: the hosts, what a path names on each, and where each may send on to.
   - `src/upstream.rs`: requests to registries.
   - `src/list.rs`: when the list of tokens is read again.
   - `src/cloudflare.rs`: R2, Durable Objects and settings, as Cloudflare's runtime has them.
   - `src/answer.rs`: what is in R2 as an HTTP answer.
 - `tokens/`: tokens, in the three ways clients send them, and their last days.
+- Releases: [RELEASING.md](RELEASING.md). Nothing but a dispatch by hand releases anything, and no merge does.
+- `muztazh` and `muztazh-tokens` are for crates.io, at the version in `Cargo.toml`. Each has the license in its package. A
+  crate that other tools could use too gets a repository of its own.
 - `src/`: the command line. `src/auth.rs`: the file of tokens, and how it is changed. `src/setup.rs`: makes a client use
-  muztazh.
-- `tests/crates.rs`, `tests/maven.rs`, `tests/tokens.rs`: the Worker in Cloudflare's runtime, with its real clients.
+  muztazh. `src/health.rs`: whether muztazh can be used now. `src/file.rs`: replaces a file in one go.
+- `tests/crates.rs`, `tests/maven.rs`, `tests/downloads.rs`, `tests/tokens.rs`, `tests/setup.rs`: the Worker in Cloudflare's runtime, with its real clients.
 - `tests/support/`: a fake registry that counts what it is asked, an R2 that can fail, and a running muztazh.
 - `docs/design.md`: the design, what is decided, and what is not built yet.
 
@@ -75,3 +80,5 @@ until you find the one that broke it, then fix forward:
 ```bash
 gh workflow run ci.yml -f job=rust -f ref=<full sha> -f test='test(=name)'
 ```
+
+App broker: to post `orchestrate/review`, merge, re-run a flaky run or start a listed workflow as the GitHub App, read waaagh's [app-broker skill](https://github.com/tinkworks/waaagh/blob/main/skills/app-broker/SKILL.md).

@@ -120,6 +120,26 @@ jobs:
         with:
           path: ${{ steps.setup.outputs.deps-path }}
           key: ${{ steps.setup.outputs.deps-key }}
+      # The muztazh that is deployed serves the crates of this one, into an empty cargo home. A fault of it is a warning, or
+      # it would hold up its own repair. Pull requests from forks and of Dependabot have no token. A run by hand at another
+      # commit may have no `setup`.
+      - if: ${{ !inputs.test && !inputs.ref }}
+        env:
+          MUZTAZH_URL: https://muztazh.com
+          MUZTAZH_TOKEN: ${{ secrets.MUZTAZH_TOKEN }}
+        run: |
+          [[ -n "$MUZTAZH_TOKEN" ]] || { echo "::notice title=muztazh::no token here, so nothing was fetched through it"; exit 0; }
+          export CARGO_HOME="$RUNNER_TEMP/through-muztazh"
+          why=
+          if ! target/ci/muztazh setup cargo; then
+            why="it couldn't be set up"
+          elif ! timeout 120 cargo fetch --locked; then
+            why="not every crate came: a version may be held for its first 3 days"
+          fi
+          shopt -s nullglob
+          crates=("$CARGO_HOME"/registry/cache/muztazh.com-*/*.crate)
+          echo "${#crates[@]} crates came through muztazh"
+          if [[ -n "$why" ]]; then echo "::warning title=muztazh::$why. The log says more"; fi
 
   # No compiling: dependencies, written rules, Cargo.lock, unused dependencies, workflows, shell, spelling.
   policy:
@@ -145,7 +165,7 @@ jobs:
             https://github.com/rhysd/actionlint/releases/download/v1.7.12/actionlint_1.7.12_linux_amd64.tar.gz
           echo "8aca8db96f1b94770f1b0d72b6dddcb1ebb8123cb3712530b08cc387b349a3d8  $RUNNER_TEMP/actionlint.tar.gz" | sha256sum --check --quiet
           tar -xzf "$RUNNER_TEMP/actionlint.tar.gz" -C "$HOME/.cargo/bin" actionlint
-      - run: cargo deny --locked check
+      - run: cargo deny --workspace --locked check
       # Released binaries, at the versions and SHA-256s in ci/tools.txt and ci/tools.sha256.
       # Rules about this repository's own files: repo-rules.toml.
       - name: repo-rules

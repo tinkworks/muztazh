@@ -1,8 +1,7 @@
 # Design
 
-Status: **a Cloudflare Worker and nothing else, decided on 2026-12-29.** It serves crates and
-Maven's repositories. Nothing is deployed, and of what follows, the cost alarm, `muztazh setup` for all but Gradle and
-the hold on new versions of Maven's packages are not built.
+Status: **a Cloudflare Worker and nothing else, decided on 2026-12-29.** It serves crates, Maven's repositories and plain
+downloads. It was deployed on 2026-12-29, and no build uses it yet. Of what follows, `muztazh setup` for all but cargo and Gradle isn't built.
 
 ## The design
 
@@ -51,7 +50,8 @@ client ──> answer ──> Cloudflare's cache ──> packages ──> R2
   file into R2, and every client gets it from there.
 - **Files that never change** (a crate, a jar, a wheel) are sent with `immutable`. R2 has a crate under its SHA-256,
   and a Maven file under its path, with its checksum beside it.
-- **Nothing unchecked is kept, or sent to its end.** R2 is told the checksum before the file. It compares while the
+- **Nothing that fails its check is kept, or sent to its end.** A package without a checksum is refused; many plain
+  downloads have none (below). R2 is told the checksum before the file. It compares while the
   file arrives, and an object has its name only when all of it is there and fits. Otherwise the answer is a 502.
 - **Indexes** (which versions exist) are good for 5 minutes, then checked upstream with `If-None-Match`. The Durable
   Object knows when that was last done, and tells the cache how much of the 5 minutes is left. After that the
@@ -65,6 +65,13 @@ client ──> answer ──> Cloudflare's cache ──> packages ──> R2
 - **The plugin portal sends on** to where it keeps a plugin's files, with their SHA-256 in the address, and to Maven
   Central for the rest. The first is fetched from there. The second is the same file as Central's here. Any other
   address is refused.
+- **Maven Central is asked by way of Google's copy of it.** Central itself answers what comes from a Worker with a 403
+  (seen at the first deploy). Looked at on 2026-12-30: 670 addresses of 62 packages had the same answers, and the same
+  SHA-1s, but for one list that was behind. A new version is mostly in the
+  copy within 30 hours, 14 in the middle. But of 430 versions of one busy package since March 2025, 14 took over 2 days,
+  and in April 2026 the copy stood still for 23 days: then no new version comes, also none that is let through at once.
+  Few of the old files (147 of 1,339) have their SHA-1 in the copy's answer. The others have it in the file beside
+  them, which is one request more.
 
 ### Large files
 
@@ -88,11 +95,11 @@ nobody has asked for 15.
 | Format | What the file is checked against |
 | --- | --- |
 | Crates | `cksum` in the index |
-| Maven | for a plugin's files, the SHA-256 in the address that the plugin portal sends on to. For the rest, the SHA-1 in the header of Maven Central's answer, or else the first of `.sha1`, `.sha256` and `.sha512` beside the file. SHA-1 is the one that every file has (junit 4.13.2 has no `.sha256`). It finds a damaged file; against a forged one, a build needs hashes of its own, as in Gradle's `verification-metadata.xml` |
+| Maven | for a plugin's files, the SHA-256 in the address that the plugin portal sends on to. For the rest, the SHA-1 in the header of the answer, which Central has for every file and Google's copy of it for some, or else the first of `.sha1`, `.sha256` and `.sha512` beside the file. SHA-1 is the one that every file has (junit 4.13.2 has no `.sha256`). It finds a damaged file; against a forged one, a build needs hashes of its own, as in Gradle's `verification-metadata.xml` |
 | npm | `dist.integrity` in the package's document |
 | Python | the hash in the simple API |
 | Go | the sum database. `go` checks it too, and its requests to the database go through here |
-| Plain downloads | nothing is published. The first copy's hash is kept, a later one that differs is refused, and Bazel checks its own |
+| Plain downloads | Gradle's `.sha256` file, or the MD5 that Google's storage (Bazel's hosts) names in the answer, and GitHub for some release files. An MD5 finds a damaged file. The other release files (8 of 13 looked at) and GitHub's archives have nothing: the first copy stays, and Bazel compares each file with the hash its build names. Cloudflare's cache has files without a checksum, and all of GitHub's, for an hour at a time: they may be wrong, or replaced there, and have to be deleted |
 
 ### When upstream is down
 
@@ -124,24 +131,26 @@ after another, so without it one that is down would stop them all.
 - The route has to **fail closed**: where a Worker's limits are reached, Cloudflare can otherwise leave it out.
 - The answers to clients are `private`, because a cache between here and them knows nothing of tokens. Cloudflare's
   own, behind the check, gets them as `public`.
-- **To be tested when it is deployed**, because `workerd` has no cache: that a second request is a hit, that a client
-  without a token gets nothing that is in the cache, how the cache answers ranges and conditions, and what the largest
-  file is that it keeps. Larger ones come from R2 each time.
+- **Tested on Cloudflare on 2026-12-29**, because `workerd` has no cache: a second request is a hit, also of a file of
+  137 MB; a client without a token gets a 401 for what is in the cache; 20 clients that ask for a new file at once get
+  it from one fetch; a request for a part of a file gets all of it. Not tested yet: conditions, and the largest file
+  that the cache keeps. Larger ones come from R2 each time.
 - Cloudflare gives a Durable Object 30 seconds to end what it does when it updates its runtime or the Worker. A fetch
   that is cut off by that starts again with the next request.
 
 ### When muztazh is down
 
-Bazel can try the public address after a rewritten one. cargo, Gradle, npm and uv ask only the address in their
-configuration. So `muztazh setup` will ask `/healthz` first, and turn a client's configuration on only if it gets an
-answer (not built: `setup gradle` asks nothing, and `MUZTAZH_URL` turns it on); otherwise the client keeps the public
-registries. A build that has started when muztazh goes down still fails. Lockfiles hold checksums, so it doesn't
+Bazel tries the public address after a rewritten one if it has a second line for it (README; tested by hand). cargo, Gradle, npm and uv ask only the address in their
+configuration. So `muztazh setup` asks `/healthz` first, then whether the token is good, and sets a client up only then.
+Otherwise it takes out what it had set up before, and the client uses the public registries. In CI that is at the start
+of each job. On a machine that is kept, somebody has to run it in an outage. A token that is refused is an error,
+because that doesn't get better by itself. A build that has started when muztazh goes down still fails. Lockfiles hold checksums, so it doesn't
 matter to a locked build which of the two a file came from.
 
 ### New versions are held for 3 days
 
-A version is let through 3 days after it was published, because most malicious releases are found within days. Built for
-crates. `HOLD_SECONDS` sets the time, and 0 turns it off.
+A version is let through 3 days after it was published, because most malicious releases are found within days.
+`HOLD_SECONDS` sets the time, and 0 turns it off. For crates:
 
 - **In the index a held version is marked as yanked.** So cargo doesn't pick it, and picks an older one. Each line of
   crates.io's index says when its version was published (`pubtime`). A line without it isn't held.
@@ -149,14 +158,55 @@ crates. `HOLD_SECONDS` sets the time, and 0 turns it off.
   file that already names it fails, and not as if there were no such version: hidden from the index, it would. The file
   isn't fetched either. One that is in R2 was let through once, and stays.
 - **A list lets versions through at once**: urgent fixes, and packages of our own. It is the object `let-through` in R2,
-  with a line `cargo NAME VERSION` for each. It is read again after a minute, and an index may be in the cache for 5.
-  Without the list nothing is let through early.
+  with a line for each, `cargo NAME VERSION` or `maven GROUP:ARTIFACT VERSION`. It is read again after a minute, and an
+  index may be in the cache for 5. Without the list nothing is let through early.
 - The index says when a file's version was published. Where it isn't in R2 yet, it is fetched before the file. A file
   that the index doesn't name isn't given out, even if its registry still has it: it may have been taken back.
 - It guards updates made through muztazh, and isn't a wall: a build that uses the public registries isn't held.
 
-To be built with the other formats: npm, PyPI and Go's proxy have a time for each version too. Maven's metadata has none,
-so the `Last-Modified` of a version's files has to do. Until then new versions of Maven's packages aren't held.
+Maven's lists of versions don't say when each was published, and the date of a file, its `Last-Modified`, isn't enough.
+On Central it is the day of the upload, and many projects, Apache's among them, vote on an uploaded version for days
+before they let it out (looked at on 2026-12-29: up to 9 days). In Google's copy of Central it is when the file was
+copied, some hours after its list says that it changed. So:
+
+- **A version is new if it wasn't in the copy of its list here**, when that was checked within the last 3 days. It was
+  published when the list says that it changed.
+- **A list that is seen for the first time**, or wasn't checked for 3 days, has only the dates of files, and those
+  only if it has changed in the last 3 days. Asked for are those of the last version and the last release of each line
+  of releases (`7.0`, `7.1`), and in the highest 5 lines of the last of each kind (`RC`, `Beta`), then of the ones
+  before while they are new. If none of them says why the list changed, more of the same lines are asked for: 40 lines
+  and 120 dates at most. If a list of Central's changed over 6 hours after the newest upload that was found, that
+  version was let out then, and with it those uploaded up to 2 days earlier.
+- **A list is given out without the versions that are held**, and its checksums are of that. Where it names one of
+  them as the latest, it names the highest of the others.
+- **A file is refused** if it was uploaded in the last 3 days, by the date in the answer that would bring it. For one of
+  Central's from the last 30 days its list decides, or the list would offer a version for some hours whose files are
+  refused. Its own date counts there only on its first day, for what the list missed, and where there is no list: 2 days of
+  the 3 are left for the copying. Where that took longer, the list offers a version for up to a day before its files
+  come. A version that isn't in its list yet is held.
+
+What this misses:
+
+- On a first look, a version that waited before it was let out, if a newer one has been uploaded since; and one from
+  before a later version of its line and kind, if another says why the list changed. In the lists of 129 packages of
+  Central's, replayed for each upload since 2024 (looked at on 2026-12-29), that was 4 of 7,748 uploads, but 94 of 568
+  for Scala's library, whose list has its nightly builds. Such a version stays in the list, and its files are refused if
+  they were uploaded in the last 3 days, or on Central in the last day. The replay was with Central's own dates,
+  and wasn't repeated with those of Google's copy.
+- A file that waited for over 30 days, one without a date, and new versions of a list beyond what R2 has room to note
+  (4,000 bytes, about 120 versions).
+
+What it holds too long:
+
+- A version that was gone from its list and is there again, for 3 days, as if it were new.
+- One that was uploaded up to 2 days before another that waited, and didn't wait itself, for up to 2 days.
+- On a first look, an old version, if none of the dates that were asked for says why the list changed. That was 1 of
+  those 8,316 uploads.
+
+Gradle doesn't show the text of a refusal, only the address and
+`403`; for a Maven repository muztazh itself answers 403 for nothing else.
+
+To be built with the other formats: npm, PyPI and Go's proxy have a time for each version.
 
 ### Private and public names
 
@@ -167,14 +217,16 @@ A private package name must never be looked up on a public registry, where a str
 - A list of private names and prefixes is refused before any request leaves. Not built.
 - Hosting private packages is out of scope for now.
 - The upstream addresses are fixed in the configuration. A client can't name a host, and redirects are errors unless
-  the format lists the target. Plain downloads get a list of allowed hosts.
+  the format lists the target. Plain downloads have a list of hosts in the code (`worker/src/download.rs`), and for each
+  the hosts it may send on to: GitHub to where it has releases and archives, or to a repository's new name; Gradle to
+  its own files, or to its releases on GitHub.
 
 ## How clients are set up
 
 | Client | Setting |
 | --- | --- |
-| cargo | `~/.cargo/config.toml`: `source.crates-io.replace-with`. Lockfiles don't change (tested) |
-| Bazel | `--downloader_config=FILE` with a `rewrite` line or two for each host (README; tested by hand, on the prototype's server, which is gone); the token from `~/.netrc` or `--credential_helper` (not tested) |
+| cargo | `muztazh setup cargo` writes `source.crates-io.replace-with` into `~/.cargo/config.toml`. Lockfiles don't change (tested) |
+| Bazel | `--downloader_config=FILE` with a `rewrite` line or two for each host, and the token from `~/.netrc` (README; tested by hand with Bazel 9.4.0 and `wrangler dev`, with every other host blocked) |
 | Gradle | `muztazh setup gradle` writes an init script into `~/.gradle/init.d` that replaces the repositories' addresses (tested) |
 | uv | `UV_DEFAULT_INDEX`, and `~/.netrc`. Its lockfile records the index's address: to be tested before promising no change |
 | npm | `registry=` in `~/.npmrc` |
@@ -203,7 +255,16 @@ In R2. Its transfer out is free.
 
 ### Cost
 
-There will be an alarm on the month's expected cost, and no limit that turns clients away.
+The alarm is Cloudflare's budget alert, by email, once a month's use of the whole account has cost a given amount. It is
+set by hand, and there is no limit that turns clients away. It comes a day late, so a sudden flood is seen first in the
+metrics.
+
+### Metrics
+
+Cloudflare's Analytics Engine has a line for each request of a client (README, "Metrics"): it keeps them for 3 months,
+where the log has 7 days, and the log is what names each path. A line is written after the check of the token, so that a
+flood without one costs no lines. Nothing is written about a file that is passed on and then cut off: the client sees
+that, and the log.
 
 ### Language
 
@@ -227,12 +288,14 @@ in it would be shared.
   112 misses, and none from a second, empty Gradle home. Four jars of 55 MB, with the wait cut to 1 second, were
   passed on whole, and were in R2 about when the client had them. The same day, the hold: a project with 35
   dependencies that are released often had 633 packages resolved directly, and 631 through muztazh, with older
-  versions of those just released. The direct lock file was refused at the first new one.
+  versions of those just released. The direct lock file was refused at the first new one. A Gradle build that asked
+  for `latest.release` of a library published the day before got the version before it.
 
 ## Order
 
 1. Crates. Done.
 2. Maven: Central, Google and the Gradle plugin portal, with slow files sent while they arrive. Done.
-3. What the first deploy needs: the hold on new versions (done for crates), `muztazh setup`, metrics and the cost alarm.
-4. Plain downloads from a list of hosts, for Bazel's archives and toolchains.
+3. What the first deploy needs: the hold on new versions, `muztazh setup` for cargo and Gradle, metrics (all done), and
+   the cost alarm (a setting of the account).
+4. Plain downloads from a list of hosts, for Bazel's archives and toolchains. Done.
 5. Python, npm, Go.

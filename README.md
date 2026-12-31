@@ -2,10 +2,24 @@
 
 Fetches packages from public registries once, checks them, and serves them to every build.
 
-A prototype: a Cloudflare Worker that serves Rust crates and Maven repositories. Bazel's other downloads, Python, npm
-and Go are planned ([docs/design.md](docs/design.md)). It is not deployed anywhere.
+A prototype: a Cloudflare Worker that serves Rust crates, Maven repositories and Bazel's downloads. Python, npm and Go
+are planned ([docs/design.md](docs/design.md)).
+
+## Install
+
+The command `muztazh` makes tokens and sets up clients. Each [release](https://github.com/tinkworks/muztazh/releases) has
+it for Linux (x86-64 and ARM, linked with musl) and for Macs with Apple's processors, as
+`muztazh-<target>-v<version>.tar.gz` with a `.sha256` beside it. Or build it, with Rust 1.100 or later:
+
+```bash
+cargo install --locked muztazh
+```
+
+The Worker isn't in a release. It is deployed from a clone of [the repository](https://github.com/tinkworks/muztazh).
 
 ## On Cloudflare
+
+In a clone of the repository,
 
 ```bash
 cargo run -p muztazh-worker-build
@@ -14,8 +28,13 @@ cargo run -p muztazh-worker-build
 packs the Worker into `target/cloudflare/`, where `worker/wrangler.toml` looks. What it needs on Cloudflare:
 
 - An R2 bucket named `muztazh`, for the files, the indexes and the list of tokens.
-- A route for the whole of the address that clients use, set to **fail closed**. Failing open, Cloudflare would leave
-  the Worker out when one of its limits is reached.
+- An address that is the Worker's alone, a "custom domain": `wrangler deploy --domain ADDRESS`, in `worker/`. A route
+  would do too, but only one set to **fail closed**. Failing open, Cloudflare would leave the Worker out when one of its
+  limits is reached. Before the first deploy of an account, open Workers in its dashboard once.
+- If the address was in use before, wait until the old answers of its DNS are over, or clients send their tokens to
+  whoever was there: `dig ADDRESS` says for how many seconds.
+- A budget alert (Manage Account, Billing, Billable Usage), if you want to hear of its cost: Cloudflare sends an email a
+  day after an amount is reached, for all of the account together, and stops nothing.
 - "Always Use HTTPS" on, or a client with an `http://` address sends its token unencrypted.
 
 ### Tokens
@@ -43,49 +62,63 @@ A changed file keeps its owner and mode, but not an access list. A link to the f
 
 ### New versions wait 3 days
 
-A crate's version is let through 3 days after it was published. Until then cargo doesn't pick it, and a lock file that
-names it fails with a 403 that says until when. In the index such a version is marked as yanked, so
-`cargo update --precise` and `cargo install --version` say that it was, though its author did no such thing. To let one through at once, put it on a list, a line for each:
+A version of a crate or of a Maven package is let through 3 days after it was published, and a file of a release on
+GitHub 3 days after it was uploaded (Gradle's are releases of `gradle/gradle-distributions` there). Until then cargo and Gradle don't pick it, and a build that names it fails with a 403 that says until when. cargo shows that text. Gradle shows
+only the address; ask for it with a token to see the text.
+
+In crates' index such a version is marked as yanked, so `cargo update --precise` and `cargo install --version` say that
+it was, though its author did no such thing.
+
+To let a version through at once, put it on a list, a line for each:
 
 ```
 cargo serde 1.0.230
 cargo our-* *
+maven org.slf4j:slf4j-api 2.1.0
+github tinkworks/* *
 ```
 
-A name may end with `*`, and a version may be `*`. Anyone can publish a crate whose name starts with `our-`, so name each
-of your own if you can. The list is the object `let-through` in the bucket:
+A name may end with `*`, and a version may be `*`. Anyone can publish a crate whose name starts with `our-`, so name
+each of your own if you can. A Gradle plugin is two packages, and needs a line for each: its marker,
+`ID:ID.gradle.plugin`, and what that names. The list is the object `let-through` in the bucket:
 
 ```bash
 wrangler r2 object put muztazh/let-through --remote --file FILE
 ```
 
-It counts after 6 minutes at most. A line that can't be read is named in the log, and the others count.
+It counts after 6 minutes at most. A version of Maven Central's comes only once Google's copy has it: mostly
+within 30 hours of its release, but in April 2026 that copy stood still for 3 weeks. A line that can't be read is named in the log, and the others count.
+
+### Setting a client up
+
+```bash
+export MUZTAZH_URL=https://ADDRESS MUZTAZH_TOKEN=...
+muztazh setup cargo
+muztazh setup gradle
+```
+
+`setup` asks first whether muztazh answers. If it doesn't, or there is no token, as in a pull request from a fork, the
+client stays on the public registries, or is put back on them, and that isn't a failure. A token that isn't good is
+one, and so is an address that can't be one. On GitHub, a job that has a token and does without muztazh gets a warning
+on its page. So run it at the start of a CI job, and on your own machine once, and again in an outage and after it. A client
+that is set up asks only muztazh, and needs `MUZTAZH_TOKEN` each time.
 
 ### With cargo
 
-In `~/.cargo/config.toml`, with the Worker's address:
+`setup` puts a block into `~/.cargo/config.toml`, between two lines that say so, and leaves the rest as it is. cargo now
+gets everything it would take from crates.io through muztazh. Lockfiles don't change. If the file says something else
+about crates.io already, that is an error, and the file isn't changed. It needs cargo 1.74 or later.
 
-```toml
-[source.crates-io]
-replace-with = "muztazh"
-
-[registries.muztazh]
-index = "sparse+https://ADDRESS/cargo/index/"
-credential-provider = "cargo:token"
-```
-
-`cargo` sends its token from `CARGO_REGISTRIES_MUZTAZH_TOKEN` or `cargo login --registry muztazh`. It now gets
-everything it would take from crates.io through muztazh. Lockfiles don't change.
+What asks crates.io itself has to name it now: `cargo publish --registry crates-io`, and so for `search`, `info`,
+`login` and `owner`.
 
 ### With Gradle
 
-```bash
-muztazh setup gradle
-export MUZTAZH_URL=https://ADDRESS MUZTAZH_TOKEN=...
-```
-
-The first writes `~/.gradle/init.d/muztazh.init.gradle`, over one that is there. Maven Central, Google's repository
-and the plugin portal now come through muztazh, for every build, whichever way it names them. Other repositories are
+`setup` writes `~/.gradle/init.d/muztazh.init.gradle`, over one that is there. It reads `MUZTAZH_URL` in each build,
+and without that does nothing. Maven Central (from
+[Google's copy of it](https://maven-central.storage-download.googleapis.com/index.html), because Central refuses
+requests from Cloudflare's Workers), Google's repository and the plugin portal now come through muztazh, for every
+build, whichever way it names them. Other repositories are
 left alone. A plugin that `settings.gradle` itself uses still comes from the
 portal directly, unless its `pluginManagement` lists repositories.
 
@@ -93,9 +126,13 @@ For anything else, the addresses are `/maven/central/`, `/maven/google/` and `/m
 
 ### With Bazel
 
-`bazel fetch --downloader_config=muztazh.cfg` sends downloads of crates and Maven files here, with this file:
+Put this into `muztazh.cfg`, with your address, and `common --downloader_config=muztazh.cfg` into `.bazelrc`:
 
 ```
+rewrite bcr.bazel.build/(.*) https://ADDRESS/download/bcr.bazel.build/$1
+rewrite (mirror|releases).bazel.build/(.*) https://ADDRESS/download/$1.bazel.build/$2
+rewrite github.com/([^/]+/[^/]+/(?:releases/download|archive(?!/refs/heads))/.*) https://ADDRESS/download/github.com/$1
+rewrite services.gradle.org/(distributions/.*) https://ADDRESS/download/services.gradle.org/$1
 rewrite static.crates.io/crates/([^/]+)/([^/]+)/download https://ADDRESS/cargo/crates/$1/$1-$2.crate
 rewrite static.crates.io/crates/([^/]+)/([^/]+\.crate) https://ADDRESS/cargo/crates/$1/$2
 rewrite repo1?.maven(?:.apache)?.org/maven2/(.*) https://ADDRESS/maven/central/$1
@@ -104,11 +141,54 @@ rewrite dl.google.com/dl/android/maven2/(.*) https://ADDRESS/maven/google/$1
 rewrite plugins.gradle.org/m2/(.*) https://ADDRESS/maven/gradle-plugins/$1
 ```
 
+The token goes into `~/.netrc`, as `machine ADDRESS login token password TOKEN`.
+
+With these lines Bazel asks only muztazh. With a second line for the same addresses, as
+`rewrite github.com/(.*) github.com/$1` after the third, it goes on to the public address whenever muztazh has no file for
+it: in an outage, and also for a release that is held, or a branch.
+
+### Plain downloads
+
+`/download/HOST/PATH` is a file of one of these hosts, and of no other:
+
+| Host | What |
+| --- | --- |
+| `bcr.bazel.build` | Bazel's registry of modules. All of it is checked after 5 minutes, like an index |
+| `mirror.bazel.build`, `releases.bazel.build` | all files |
+| `github.com` | `OWNER/REPO/releases/download/TAG/FILE`, and `OWNER/REPO/archive/…` as `.tar.gz` or `.zip`, of a tag, or of a commit by its number. A branch, or `HEAD`, is a 403 that says so: it changes |
+| `services.gradle.org` | `distributions/FILE` |
+
 ### Where an answer came from
 
 Each has it in `x-cache`, and the log names it with the client: `edge` (Cloudflare's cache), `hit` (R2), `miss`
 (fetched now), `checked` (it was in R2, and upstream says it is current) or `stale` (it was in R2, and upstream
 doesn't answer).
+
+### Metrics
+
+Each `GET` and `HEAD` of a client is a line in Cloudflare's Analytics Engine, in the dataset `muztazh`, for 3 months.
+Only in Cloudflare's own numbers are `/healthz`, requests without a good token, and all of them while there is no list of
+tokens to check them with.
+
+| Column | What |
+| --- | --- |
+| `blob1` | the client's name |
+| `blob2` | `GET` or `HEAD` |
+| `blob3` | the registry: `crates`, `central`, `google`, `gradle-plugins`, the host of a plain download, or `-` for any other path |
+| `blob4` | the status: 403 is a version that is held, or a branch on GitHub, 502 a registry that failed, was too slow or sent a wrong file, 500 a fault here |
+| `blob5` | where the answer came from, as in `x-cache`, or `-` |
+| `double1` | milliseconds from the request until the answer began |
+| `double2` | the bytes of the answer. 0 for a `HEAD`, for a file whose registry doesn't say, and for checksums, `config.json` and errors that muztazh writes itself |
+
+What each registry's requests found in the last day, by its
+[SQL API](https://developers.cloudflare.com/analytics/analytics-engine/sql-api/):
+
+```sql
+SELECT blob3 AS registry, blob4 AS status, blob5 AS cache, SUM(_sample_interval) AS requests,
+  SUM(_sample_interval * double2) AS bytes, quantileExactWeighted(0.95)(double1, _sample_interval) AS ms_95
+FROM muztazh WHERE timestamp > NOW() - INTERVAL '1' DAY
+GROUP BY registry, status, cache ORDER BY requests DESC
+```
 
 ### On this machine
 
@@ -118,7 +198,7 @@ doesn't answer).
 ## What it promises
 
 - A package file whose checksum isn't the one its registry publishes is never kept, or sent to its end, nor is one
-  that was cut off or has no published checksum: the answer is a 502.
+  that was cut off or has no published checksum: the answer is a 502. Plain downloads are the exception: see the limits.
 - Requests for the same file at the same time are one request upstream, but for the slow ones below.
 - While upstream is down, what is here is still served: a package file always, an index for at most 7 days after its
   last check. "No such file" from a Maven repository is kept too, for at most a day, because builds ask one repository
@@ -131,14 +211,25 @@ doesn't answer).
 
 ## Limits
 
-- New versions of Maven's packages aren't held yet.
 - Lists of versions have no checksum that is sure to be of the same version of the list. One is checked against the
   header of its own answer when there is one, and otherwise only for being such a list.
 - Nothing is ever deleted.
+- Many plain downloads have no checksum that muztazh could check: GitHub's archives, and more than half of the release
+  files on GitHub that were looked at, Bazel's own and `uv` among them. Of these it refuses only a web page in place of a
+  file, and one that is cut off. The first copy stays, and Bazel compares it with the hash that its build names. If that
+  says that a copy is wrong, delete it from the bucket, and it is gone for every client an hour later:
+  `wrangler r2 object delete muztazh/download/HOST/PATH --remote`. PATH has `/` and `+` there, and not `%2F` and `%2B`.
+- A tag on GitHub that is moved (`v4`, `stable`), and a release file that is replaced under the same tag (`nightly`), stay
+  here as they were first fetched. Deleting one from the bucket, as above, gets the new one, but a
+  release file only once it is 3 days old, or on the `let-through` list.
+- GitHub's archives have no date, so they aren't held, and no length, so one over 32 MB isn't kept: it is an error, or,
+  if it takes longer than 8 seconds, fetched for each client again.
 - Google's lists of all its packages (`master-index.xml`, `group-index.xml`), which Android Studio reads, aren't served.
 - A file that its registry sends more slowly than about 2.5 MB a second, over the first two minutes, may never get into
   R2. Clients still get it, each from its registry.
 - No file is over 2 GB.
+- `muztazh setup` trusts the certificates that browsers trust, and not a company's own. Behind a proxy that reads
+  everything, it leaves each client on the public registries.
 
 ## License
 

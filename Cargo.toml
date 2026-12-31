@@ -4,28 +4,43 @@ members = ["tokens", "worker", "worker-build"]
 default-members = [".", "tokens", "worker", "worker-build"]
 
 [workspace.package]
+# One for all crates. The `=` below moves with it.
+version = "0.1.1"
 edition = "2024"
 rust-version = "1.101"
 license = "FSL-1.1-ALv2"
 repository = "https://github.com/tinkworks/muztazh"
-publish = false
+
+# The crates here that others use.
+[workspace.dependencies]
+muztazh-tokens = { path = "tokens", version = "=0.1.1" }
 
 [package]
 name = "muztazh"
 description = "Gives out the tokens of muztazh, a cache of public package registries, and sets up its clients."
-version = "0.1.0"
+keywords = ["cargo", "maven", "gradle", "cache", "registry"]
+categories = ["command-line-utilities", "development-tools"]
+version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
-publish.workspace = true
+# The tests need the whole repository.
+include = ["/src", "/README.md", "/LICENSE-FSL.md"]
 
 [dependencies]
 clap = { version = "4", default-features = false, features = ["std", "derive", "help", "usage", "error-context"] }
-muztazh-tokens = { path = "tokens" }
+muztazh-tokens = { workspace = true }
+# cargo's configuration has many ways to say the same, and must be one that cargo can read after a change too.
+toml = { version = "1", default-features = false, features = ["std", "parse", "serde"] }
+# `muztazh setup` asks whether muztazh answers.
+ureq = { version = "3", default-features = false, features = ["rustls"] }
 
 [dev-dependencies]
+# Without a version: it isn't published, and cargo leaves it out.
 muztazh-worker-build = { path = "worker-build" }
+# What Google's and Microsoft's storage names in each answer, and R2 compares.
+md-5 = { version = "0.10", default-features = false, features = ["std"] }
 serde_json = "1"
 # What most Maven repositories publish beside a file.
 sha1 = { version = "0.10", default-features = false, features = ["std"] }
