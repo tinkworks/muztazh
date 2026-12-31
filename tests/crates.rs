@@ -249,6 +249,52 @@ fn only_an_index_with_a_line_on_the_list_is_checked_often() {
     assert_eq!(after(&[often, ("HOLD_SECONDS", "0")], ""), "checked");
 }
 
+/// In the address of an index a crate's name has no capitals, and while the list can't be read, nobody knows whom it names.
+#[test]
+fn a_crate_is_named_whatever_its_capitals_and_while_the_list_cant_be_read() {
+    let world = world("capitals");
+    world.registry.put(INDEX, index_of(&[("1.0.0", &world.file, -9)]).replace("tiny-crate", "Tiny-Crate"));
+    let keep = |list: &str, broken: bool| {
+        let worker = world.worker(&[]);
+        worker.r2.put("let-through", list);
+        if broken {
+            worker.r2.break_one("let-through");
+        }
+        worker.get(ASK_INDEX).header("cache-control").to_owned()
+    };
+    for (list, broken) in [("cargo Tiny-Crate *\n", false), ("cargo Tiny-* *\n", false), ("", true)] {
+        assert_eq!(keep(list, broken), "private, max-age=300, must-revalidate", "{list:?}");
+    }
+    assert_eq!(keep("cargo Tiny *\n", false), "private, max-age=3600, must-revalidate");
+}
+
+/// The index that cargo is shown may be an hour old. One that lets a file in may not.
+#[test]
+fn a_file_that_was_taken_back_isnt_fetched_by_an_old_index() {
+    let world = world("taken-back");
+    let worker = world.worker(&[("INDEX_SECONDS", "2")]);
+    assert_eq!(worker.get(ASK_INDEX).header("x-cache"), "miss");
+    world.registry.put(INDEX, index_of(&[("0.9.0", b"another", -9)]));
+    #[expect(clippy::disallowed_methods, reason = "only time makes an index old")]
+    std::thread::sleep(Duration::from_millis(2500));
+    assert_eq!(worker.get(&world.ask_file()).status, 404);
+    assert_eq!((world.registry.asked(FILE), worker.r2.keys("files/").len()), (0, 0));
+}
+
+/// A registry that is down is left alone for a while, for a crate on the list too.
+#[test]
+fn an_old_index_of_a_named_crate_is_kept_for_a_while_when_its_registry_is_down() {
+    let world = world("named-down");
+    let worker = world.worker(&[("INDEX_SECONDS", "1")]);
+    worker.r2.put("let-through", "cargo tiny-crate 9.9.9\n");
+    assert_eq!(worker.get(ASK_INDEX).header("x-cache"), "miss");
+    world.registry.mood(Mood::Down);
+    #[expect(clippy::disallowed_methods, reason = "only time makes an index old")]
+    std::thread::sleep(Duration::from_millis(1500));
+    let old = worker.get(ASK_INDEX);
+    assert_eq!((old.header("x-cache"), old.header("cache-control")), ("stale", "private, max-age=12, must-revalidate"));
+}
+
 /// A version that was taken back is gone from the index first, and one of today isn't in an old index yet.
 #[test]
 fn a_file_that_the_index_doesnt_name_is_not_there() {

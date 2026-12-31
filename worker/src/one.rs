@@ -18,7 +18,7 @@ use crate::cargo::{self, index_path};
 use crate::cloudflare::{Bucket, Env, Kept, State, now, object, within};
 use crate::fail::{Fail, said};
 use crate::file::{Begun, MAX_SUM, Opened, in_header, md5, open, uploaded_at};
-use crate::hold::{self, Good, Hold, seconds};
+use crate::hold::{self, Good, Hold, INDEX, seconds};
 use crate::job;
 use crate::maven::{self, Kind, Sum};
 use crate::upstream::{self, Got, Known, body, length, read};
@@ -90,6 +90,25 @@ impl Note {
     }
 }
 
+/// When what changes is checked again.
+#[derive(Clone, Copy)]
+enum When {
+    Due,
+    /// Sooner than others, if it is one that may be old for longer.
+    Soon,
+    Now,
+}
+
+impl When {
+    fn read(query: &str) -> When {
+        match query {
+            "?soon" => When::Soon,
+            "?now" => When::Now,
+            _ => When::Due,
+        }
+    }
+}
+
 /// A fetch that is under way.
 #[derive(Clone)]
 struct Flight {
@@ -118,7 +137,7 @@ impl One {
     }
 
     /// For a path that names something: sees to it that it is in R2, or says where else it is. With `?now` an index is
-    /// checked although it isn't due. With `?known` upstream isn't asked: it is a 404 if nothing was noted.
+    /// checked although it isn't due, and with `?soon` if it is older than one that is good for the shortest time. With `?known` upstream isn't asked: it is a 404 if nothing was noted.
     pub fn fetch(&self, request: Request) -> Promise {
         let inner = Rc::clone(&self.0);
         future_to_promise(async move {
@@ -128,7 +147,7 @@ impl One {
             }
             let got = match Asked::read(&url.pathname()) {
                 Some(_) if url.search() == "?known" => inner.known().await,
-                Some(asked) => inner.see_to(asked, url.search() == "?now").await,
+                Some(asked) => inner.see_to(asked, When::read(&url.search())).await,
                 None => Err(Fail::Missing),
             };
             Ok(match got {
@@ -199,13 +218,17 @@ impl Inner {
 
     /// Sees to it that something is in R2, if there is such a thing. Says where it is, and for how many milliseconds that
     /// is good.
-    async fn see_to(self: &Rc<Self>, asked: Asked, now_please: bool) -> Result<(Is, Source, f64), Fail> {
-        let good = Good::read(&self.env)?;
+    async fn see_to(self: &Rc<Self>, asked: Asked, when: When) -> Result<(Is, Source, f64), Fail> {
+        let index = self.env.seconds("INDEX_SECONDS", INDEX)?;
         let ttl = match &asked {
-            // Who asks for one that has a line on the list says so once it is older than that allows.
-            Asked::Cargo(cargo::Asked::Index(_)) => good.held,
+            Asked::Cargo(cargo::Asked::Index(_)) => Good::read(&self.env)?.held,
             _ if asked.is_settled() => self.env.seconds("SETTLED_SECONDS", DAY)?,
-            _ => good.index,
+            _ => index,
+        };
+        let due = match when {
+            When::Due => ttl,
+            When::Soon => ttl.min(index),
+            When::Now => 0.0,
         };
         let stale = self.env.seconds("STALE_SECONDS", 7.0 * DAY)?;
         let gone = self.env.seconds("MISSING_SECONDS", DAY)?;
@@ -214,7 +237,7 @@ impl Inner {
         let note = note.filter(|note| !(asked.is_file() && note.is == Is::Here));
         let age = note.map_or(f64::INFINITY, |note| now() - note.checked);
         if let Some(note) = note {
-            if !now_please && age < ttl {
+            if age < due {
                 return Ok((note.is, Source::Hit, ttl - age));
             }
             // A file never changes, nor does it where it was sent on to.

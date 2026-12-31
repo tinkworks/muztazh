@@ -60,7 +60,8 @@ client ──> answer ──> Cloudflare's cache ──> packages ──> R2
 - **A crate's index is good for an hour** if the `let-through` list has no line on the crate: a version that comes out
   meanwhile would be held for days anyway. With a line it is 5 minutes, as our own versions are wanted at once, and so
   it is without the hold. While a version in it is held, the cache has the answer for 5 minutes only, so that a new line counts
-  soon. A version that is yanked is seen as yanked an hour later at most.
+  soon. A version that is yanked or deleted is seen to be so an hour later at most. Before a file is
+  fetched for the first time, an index older than 5 minutes is checked again.
 - **What Bazel's registry says of one version of a module** is good for a day. A build without a cache of its own asks for
   hundreds of these small files, many of them only once another has come, so each wait counts. The
   registry's rules forbid changing them. Where one is changed all the same, a build can fail until the day is over: its
@@ -188,7 +189,8 @@ A version is let through 3 days after it was published, because most malicious r
   isn't fetched either. One that is in R2 was let through once, and stays.
 - **A list lets versions through at once**: urgent fixes, and packages of our own. It is the object `let-through` in R2,
   with a line for each, `cargo NAME VERSION` or `maven GROUP:ARTIFACT VERSION`. It is read again after a minute, and an
-  index may be in the cache for 5. Without the list nothing is let through early.
+  index that has the version may be in the cache for 5. One from before the version, of a crate that had no line, may
+  be there for an hour. Without the list nothing is let through early, and all crates' indexes are good for 5 minutes.
 - The index says when a file's version was published. Where it isn't in R2 yet, it is fetched before the file. A file
   that the index doesn't name isn't given out, even if its registry still has it: it may have been taken back.
 - It guards updates made through muztazh, and isn't a wall: a build that uses the public registries isn't held.
