@@ -152,7 +152,7 @@ impl Inner {
     /// a new key replaces the one of two days before.
     async fn key(&self, day: &str) -> Result<Response, JsValue> {
         let day = day.trim_start_matches('?');
-        let today = job::today();
+        let today = crate::today();
         // Another day is one of a clock that is wrong, and its key would replace one that is in use.
         let Some(number) = day.parse::<u64>().ok().filter(|day| (today..=today + 1).contains(day)) else {
             return text(404, "not found\n");
