@@ -18,13 +18,19 @@ const LIST: &str = "let-through";
 /// give it.
 const FRESH: f64 = 60.0;
 const WAIT: u32 = 3_000;
+/// Seconds an index is good for.
+pub(crate) const INDEX: f64 = 300.0;
 /// Seconds a version is held.
 const HOLD: f64 = 3.0 * 24.0 * 3600.0;
 
 /// Lines `FORMAT NAME VERSION`, as `cargo serde 1.0.230`, `maven org.slf4j:slf4j-api 2.1.0` and
 /// `github bazelbuild/rules_cc 0.1.1`. A name may end with `*`, and a version may be `*`.
 #[derive(Default)]
-struct Through(Vec<[String; 3]>);
+struct Through {
+    lines: Vec<[String; 3]>,
+    /// Whether R2 gave the list, if only an empty one.
+    is_known: bool,
+}
 
 impl Through {
     /// The list, and the numbers of the lines that can't be read. A slip in one must not hold what the others let through.
@@ -44,19 +50,56 @@ impl Through {
                 _ => bad.push(at + 1),
             }
         }
-        (Through(all), bad)
+        (Through { lines: all, is_known: true }, bad)
     }
 
     fn has(&self, format: &str, name: &str, version: &str) -> bool {
-        self.0.iter().any(|[f, n, v]| {
-            f == format && n.strip_suffix('*').map_or(n == name, |start| name.starts_with(start)) && (v == "*" || v == version)
-        })
+        self.lines.iter().any(|[f, n, v]| f == format && is_it(n, name) && (v == "*" || v == version))
     }
+
+    /// Whether there may be a line on a crate, for whichever version. In the address of an index its name has no capitals.
+    fn names_crate(&self, name: &str) -> bool {
+        !self.is_known || self.lines.iter().any(|[f, n, _]| f == "cargo" && is_it(&n.to_ascii_lowercase(), &name.to_ascii_lowercase()))
+    }
+}
+
+/// Whether a line's name, which may end with `*`, is this one's.
+fn is_it(line: &str, name: &str) -> bool {
+    line.strip_suffix('*').map_or(line == name, |start| name.starts_with(start))
 }
 
 thread_local! {
     /// With the time at which it was asked for.
     static THROUGH: RefCell<Option<(Rc<Through>, f64)>> = const { RefCell::new(None) };
+}
+
+/// Milliseconds that an index is good for.
+pub(crate) struct Good {
+    pub(crate) index: f64,
+    /// A crate's index, if the list of what is let through has no line on it. What is new in it is held for days, so it
+    /// may be seen later. Never longer than the hold.
+    pub(crate) held: f64,
+}
+
+impl Good {
+    pub(crate) fn read(env: &Env) -> Result<Good, Fail> {
+        Ok(Good::of(env.seconds("INDEX_SECONDS", INDEX)?, env.seconds("HOLD_SECONDS", HOLD)?))
+    }
+
+    fn of(index: f64, hold: f64) -> Good {
+        Good { index, held: (12.0 * index).min(hold).max(index) }
+    }
+
+    /// These seconds, or those of an index if they are fewer.
+    pub(crate) fn at_most(&self, seconds: &str) -> String {
+        format!("{:.0}", seconds.parse().unwrap_or(0.0_f64).min(self.index / 1000.0))
+    }
+
+    /// For how many seconds a crate's index is still good that has a line on the list, if it would be for so many without.
+    pub(crate) fn less(&self, seconds: &str) -> String {
+        let less = (self.held - self.index) / 1000.0;
+        format!("{:.0}", (seconds.parse().unwrap_or(0.0_f64) - less).max(0.0))
+    }
 }
 
 pub(crate) struct Hold {
@@ -90,6 +133,11 @@ impl Hold {
     /// Whether a version is held.
     pub(crate) fn has(&self, format: &str, name: &str, version: &str, published: Option<&str>) -> bool {
         published.is_some_and(|published| self.is_new(published)) && !self.through.has(format, name, version)
+    }
+
+    /// Whether the list may have a line on a crate, for whichever version: nobody knows while it can't be read.
+    pub(crate) fn names_crate(&self, name: &str) -> bool {
+        self.through.names_crate(name)
     }
 
     /// Whether the list lets a version of Maven's through.
@@ -207,6 +255,24 @@ mod tests {
             assert!(!list.has("cargo", name, version), "{name}");
         }
         assert!(!list.has("maven", "serde", "1.0.2"));
+    }
+
+    #[test]
+    fn a_crate_is_named_by_any_line_on_it_and_while_the_list_is_unknown() {
+        let (list, _) = Through::read("cargo Our-* *\ncargo Serde 1.0.2\nmaven x *\n");
+        assert_eq!(["our-crate", "serde", "serde_json", "x"].map(|name| list.names_crate(name)), [true, true, false, false]);
+        assert!(!Through::read("").0.names_crate("serde") && Through::default().names_crate("serde"));
+    }
+
+    #[test]
+    fn an_index_of_what_is_held_is_good_for_longer_but_not_than_the_hold() {
+        let held = |index: f64, hold: f64| Good::of(index * 1000.0, hold * 1000.0).held / 1000.0;
+        assert_eq!((held(300.0, 259_200.0), held(300.0, 600.0)), (3600.0, 600.0));
+        // Without a hold, and with one that is over sooner than an index is checked.
+        assert_eq!((held(300.0, 0.0), held(300.0, 2.0), held(0.0, 259_200.0)), (300.0, 300.0, 0.0));
+        let good = Good::of(300_000.0, 259_200_000.0);
+        assert_eq!(["3600", "3310", "3300", "12", ""].map(|left| good.less(left)), ["300", "10", "0", "0", "0"]);
+        assert_eq!(["3600", "60"].map(|left| good.at_most(left)), ["300", "60"]);
     }
 
     #[test]

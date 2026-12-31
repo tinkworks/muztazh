@@ -77,7 +77,8 @@ pub(crate) async fn open<T, F: Future<Output = Result<T, Fail>>>(
 /// A file that the index doesn't name isn't there: how old it is, nobody knows, and it may have been taken back.
 async fn not_held(env: &Env, name: &str, version: &str, sha256: &str) -> Result<(), Fail> {
     let Some(hold) = Hold::now(env).await? else { return Ok(()) };
-    let mut line = line_of(env, name, version, "").await?;
+    // By an index that isn't an hour old, which it may be for who only looks for versions.
+    let mut line = line_of(env, name, version, "?soon").await?;
     if line.cksum != sha256 {
         // It may have been published again since.
         line = line_of(env, name, version, "?now").await?;
