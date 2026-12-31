@@ -152,7 +152,8 @@ Bazel tries the public address after a rewritten one if it has a second line for
 configuration. So `muztazh setup` asks `/healthz` first, then whether the token is good, and sets a client up only then.
 Otherwise it takes out what it had set up before, and the client uses the public registries. In CI that is at the start
 of each job. On a machine that is kept, somebody has to run it in an outage. A token that is refused is an error,
-because that doesn't get better by itself. A build that has started when muztazh goes down still fails. Lockfiles hold checksums, so it doesn't
+because that doesn't get better by itself. A build that has started when muztazh goes down still fails. cargo builds all dependencies again after each change of
+registry (tried on 2026-12-31 with 9 crates: 10 compiled after `setup`, and 10 after going back). Lockfiles hold checksums, so it doesn't
 matter to a locked build which of the two a file came from.
 
 ### New versions are held for 3 days
