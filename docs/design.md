@@ -58,8 +58,10 @@ client ──> answer ──> Cloudflare's cache ──> packages ──> R2
   cache has to ask again (`must-revalidate`): it would otherwise answer an error with what it had, for ever and
   unmarked.
 - **What Bazel's registry says of one version of a module** is good for a day. A build without a cache of its own asks for
-  hundreds of these small files, many of them only once another has come, so each wait counts. They change now and then:
-  a build whose lockfile already has the new file's hash fails until the day is over.
+  hundreds of these small files, many of them only once another has come, so each wait counts. The
+  registry's rules forbid changing them. Where one is changed all the same, a build can fail until the day is over: its
+  lockfile has the new file's hash, or it gets one new file and one old, as each has its own day. A version that is taken
+  out stays here as long.
 - **A crate's address has its hash**: cargo puts the SHA-256 from its index into it. So the address is good for ever,
   and a version that is deleted and published again is another address. Bazel names only the version. For it the hash
   is looked up in the index here, and the answer is good for 5 minutes.

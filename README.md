@@ -242,8 +242,9 @@ GROUP BY registry, status, cache ORDER BY requests DESC
 - Many plain downloads have no checksum that muztazh could check: GitHub's archives, and more than half of the release
   files on GitHub that were looked at, Bazel's own and `uv` among them. Of these it refuses only a web page in place of a
   file, and one that is cut off. The first copy stays, and Bazel compares it with the hash that its build names. If that
-  says that a copy is wrong, delete it from the bucket, and it is gone for every client an hour later:
-  `wrangler r2 object delete muztazh/download/HOST/PATH --remote`. PATH has `/` and `+` there, and not `%2F` and `%2B`.
+  says that a copy is wrong, delete it from the bucket, and it is gone for every client an hour later, or a day later for
+  what Bazel's registry says of one version: `wrangler r2 object delete muztazh/download/HOST/PATH --remote`. PATH has `/`
+  and `+` there, and not `%2F` and `%2B`.
 - A tag on GitHub that is moved (`v4`, `stable`), and a release file that is replaced under the same tag (`nightly`), stay
   here as they were first fetched. Deleting one from the bucket, as above, gets the new one, but a
   release file only once it is 3 days old, or on the `let-through` list.
