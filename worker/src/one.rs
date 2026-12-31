@@ -18,7 +18,7 @@ use crate::cargo::{self, index_path};
 use crate::cloudflare::{Bucket, Env, Kept, State, now, object, within};
 use crate::fail::{Fail, said};
 use crate::file::{Begun, MAX_SUM, Opened, in_header, md5, open, uploaded_at};
-use crate::hold::{self, Hold, seconds};
+use crate::hold::{self, Good, Hold, seconds};
 use crate::job;
 use crate::maven::{self, Kind, Sum};
 use crate::upstream::{self, Got, Known, body, length, read};
@@ -200,8 +200,14 @@ impl Inner {
     /// Sees to it that something is in R2, if there is such a thing. Says where it is, and for how many milliseconds that
     /// is good.
     async fn see_to(self: &Rc<Self>, asked: Asked, now_please: bool) -> Result<(Is, Source, f64), Fail> {
-        let ttl = if asked.is_settled() { ("SETTLED_SECONDS", DAY) } else { ("INDEX_SECONDS", 300.0) };
-        let (ttl, stale) = (self.env.seconds(ttl.0, ttl.1)?, self.env.seconds("STALE_SECONDS", 7.0 * DAY)?);
+        let good = Good::read(&self.env)?;
+        let ttl = match &asked {
+            // Who asks for one that has a line on the list says so once it is older than that allows.
+            Asked::Cargo(cargo::Asked::Index(_)) => good.held,
+            _ if asked.is_settled() => self.env.seconds("SETTLED_SECONDS", DAY)?,
+            _ => good.index,
+        };
+        let stale = self.env.seconds("STALE_SECONDS", 7.0 * DAY)?;
         let gone = self.env.seconds("MISSING_SECONDS", DAY)?;
         let note = self.note().await?;
         // Whether a file is here, only R2 says: nobody asks while it is.

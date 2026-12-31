@@ -231,6 +231,24 @@ fn a_change_to_the_list_is_seen_in_the_index() {
     assert_eq!(let_through(&worker), (2, [false, true], second));
 }
 
+/// What is new in the others is held for days, so nobody misses it.
+#[test]
+fn only_an_index_with_a_line_on_the_list_is_checked_often() {
+    let world = world("index-hour");
+    let after = |settings: &[(&str, &str)], list: &str| {
+        let worker = world.worker(settings);
+        worker.r2.put("let-through", list);
+        assert_eq!(worker.get(ASK_INDEX).header("x-cache"), "miss");
+        #[expect(clippy::disallowed_methods, reason = "only time makes an index old")]
+        std::thread::sleep(Duration::from_millis(2500));
+        worker.get(ASK_INDEX).header("x-cache").to_owned()
+    };
+    let often = ("INDEX_SECONDS", "2");
+    assert_eq!(after(&[often], "cargo tiny *\nmaven tiny-crate *\n"), "hit");
+    assert_eq!(after(&[often], "cargo tiny-crate 9.9.9\n"), "checked");
+    assert_eq!(after(&[often, ("HOLD_SECONDS", "0")], ""), "checked");
+}
+
 /// A version that was taken back is gone from the index first, and one of today isn't in an old index yet.
 #[test]
 fn a_file_that_the_index_doesnt_name_is_not_there() {
@@ -340,7 +358,7 @@ fn what_cloudflares_cache_sees() {
         let all = [("if-none-match", "*"), ("cookie", "a=b"), ("x-other", "c"), ("cache-control", "no-cache"), ("range", "bytes=0-1")];
         let answer = worker.ask("GET", &format!("{ask}?x=1"), &all);
         assert_eq!((answer.status, answer.header("x-asked")), (304, format!("https://packages{path}?1 range").as_str()));
-        // Of an index's 300 seconds one may be gone.
+        // Of an index's seconds one may be gone.
         let (seen, (start, end)) = (answer.header("x-keep"), keep);
         assert!(seen.starts_with(start) && seen.ends_with(end), "{seen}");
     }
@@ -350,13 +368,34 @@ fn what_cloudflares_cache_sees() {
 fn an_index_that_isnt_due_asks_nobody() {
     let world = world("not-due");
     let worker = world.worker(&[]);
-    assert_eq!(worker.get(ASK_INDEX).header("cache-control"), "private, max-age=300, must-revalidate");
+    assert_eq!(worker.get(ASK_INDEX).header("cache-control"), "private, max-age=3600, must-revalidate");
     let second = worker.get(ASK_INDEX);
     assert_eq!((second.header("x-cache"), world.registry.asked(INDEX)), ("hit", 1));
     // For no longer than it is good, or two caches would keep it for twice the time.
     let left: u32 =
         second.header("cache-control").strip_prefix("private, max-age=").unwrap().trim_end_matches(", must-revalidate").parse().unwrap();
-    assert!((200..=300).contains(&left), "{left}");
+    assert!((3500..=3600).contains(&left), "{left}");
+}
+
+/// What is wanted now, and what a new line on the list may be about.
+#[test]
+fn an_index_that_is_named_or_has_a_held_version_isnt_kept_for_an_hour() {
+    let world = world("not-an-hour");
+    let of = |settings: &[(&str, &str)], list: &str| {
+        let worker = world.worker(settings);
+        worker.r2.put("let-through", list);
+        [(); 2].map(|()| {
+            let answer = worker.get(ASK_INDEX);
+            let keep = answer.header("cache-control").strip_prefix("private, max-age=").unwrap();
+            let seconds: u32 = keep.trim_end_matches(", must-revalidate").parse().unwrap();
+            assert!((200..=300).contains(&seconds), "{list:?}: {seconds}");
+            answer.header("x-cache").to_owned()
+        })
+    };
+    assert_eq!(of(&[], "cargo tiny-crate 9.9.9\n"), ["miss", "hit"]);
+    assert_eq!(of(&[("HOLD_SECONDS", "0")], ""), ["miss", "hit"]);
+    world.registry.put(INDEX, index_of(&[("1.0.0", &world.file, -9), ("1.0.1", b"new", -1)]));
+    assert_eq!(of(&[], ""), ["miss", "hit"]);
 }
 
 #[test]

@@ -57,6 +57,10 @@ client ──> answer ──> Cloudflare's cache ──> packages ──> R2
   Object knows when that was last done, and tells the cache how much of the 5 minutes is left. After that the
   cache has to ask again (`must-revalidate`): it would otherwise answer an error with what it had, for ever and
   unmarked.
+- **A crate's index is good for an hour** if the `let-through` list has no line on the crate: a version that comes out
+  meanwhile would be held for days anyway. With a line it is 5 minutes, as our own versions are wanted at once, and so
+  it is without the hold. While a version in it is held, the cache has the answer for 5 minutes only, so that a new line counts
+  soon. A version that is yanked is seen as yanked an hour later at most.
 - **What Bazel's registry says of one version of a module** is good for a day. A build without a cache of its own asks for
   hundreds of these small files, many of them only once another has come, so each wait counts. The
   registry's rules forbid changing them. Where one is changed all the same, a build can fail until the day is over: its
@@ -119,7 +123,7 @@ nobody has asked for 15.
 
 ### When upstream is down
 
-Files that are here keep being served. An index past its 5 minutes is served as it was, for at most 7 days, marked
+Files that are here keep being served. An index past its time is served as it was, for at most 7 days, marked
 `x-cache: stale`. A file or index that isn't here is a 502, never a 404: a client must not conclude that a
 package is gone. The one exception is a 404 that a Maven repository gave less than a day ago: builds ask one repository
 after another, so without it one that is down would stop them all.

@@ -1,5 +1,6 @@
 //! What is behind Cloudflare's cache: answers from R2, and has a Durable Object fetch what isn't there.
 
+use futures_util::future::join;
 use muztazh_tokens::sha256;
 use wasm_bindgen::JsValue;
 use wasm_bindgen_futures::JsFuture;
@@ -12,7 +13,7 @@ use crate::cloudflare::{Env, Kept, hash_of, within};
 use crate::download;
 use crate::fail::Fail;
 use crate::file::{Opened, open, pass_on};
-use crate::hold::Hold;
+use crate::hold::{Good, Hold};
 use crate::maven::{self, Kind, Repo, Sum};
 use crate::one::{MAX_INDEX, NEWEST, file_key, index_key};
 use crate::upstream::{length, read};
@@ -71,7 +72,7 @@ async fn look_for(request: &Request, env: &Env) -> Result<Response, Fail> {
 
 async fn crate_file(env: &Env, head: bool, asked: &Asked, cargo: &cargo::Asked) -> Result<Found<Response>, Fail> {
     match cargo {
-        cargo::Asked::Index(name) => Ok(match current(env, head, asked, &index_key(name)).await? {
+        cargo::Asked::Index(name) => Ok(match current_crate(env, head, asked, name).await? {
             Found::Here(found) => Found::Here(crate_index(env, head, name, found).await?),
             Found::Missing(seconds, source) => Found::Missing(seconds, source),
             Found::In(repo, seconds, source) => Found::In(repo, seconds, source),
@@ -114,6 +115,8 @@ async fn crate_index(env: &Env, head: bool, name: &str, found: Current) -> Resul
     let mut text = content(&with_content(env, head, &index_key(name), found).await?).await?;
     let marked = cargo::mark(&mut text, |name, version, published| hold.has("cargo", name, version, published));
     let marked = marked.map_err(|why| Fail::Internal(format!("the index of {name} in R2: {why}")))?;
+    // Whoever waits for one of these may get a line for it on the list.
+    let seconds = if marked.is_empty() { seconds } else { Good::read(env)?.at_most(&seconds) };
     // With others marked it is another file.
     let etag = format!("{etag}-{}\"", &sha256(&marked.join(" "))[..16]);
     Ok(changed(&text, head, &etag, "text/plain", &for_now(&seconds), &source)?)
@@ -270,10 +273,39 @@ async fn see_to(env: &Env, asked: &Asked, query: &str) -> Result<Said, Fail> {
     })
 }
 
+/// A crate's index. One with a line on the list of what is let through is good for less long: what is new in it is wanted
+/// now. The list is read meanwhile, so that nobody waits for it first.
+async fn current_crate(env: &Env, head: bool, asked: &Asked, name: &str) -> Result<Found<Current>, Fail> {
+    let key = &index_key(name);
+    let (hold, found) = join(Hold::now(env), current(env, head, asked, key)).await;
+    let is_named = hold?.is_some_and(|hold| hold.names("cargo", name));
+    let good = Good::read(env)?;
+    let mut found = found?;
+    if is_named
+        && let Found::Here(old) = &found
+        && old.source == "hit"
+        && good.less(&old.seconds) == "0"
+    {
+        found = current_from(env, head, asked, key, &["?now"]).await?;
+    }
+    if is_named
+        && let Found::Here(new) = &mut found
+        // Of a registry that is down the Durable Object says when it may be asked again.
+        && new.source != "stale"
+    {
+        new.seconds = good.less(&new.seconds);
+    }
+    Ok(found)
+}
+
 /// What changes, once it is current.
 async fn current(env: &Env, head: bool, asked: &Asked, key: &str) -> Result<Found<Current>, Fail> {
     // The second time only if it is gone from R2, which the Durable Object doesn't look for.
-    for query in ["", "?now"] {
+    current_from(env, head, asked, key, &["", "?now"]).await
+}
+
+async fn current_from(env: &Env, head: bool, asked: &Asked, key: &str, queries: &[&str]) -> Result<Found<Current>, Fail> {
+    for query in queries {
         let Said { is, source, seconds } = see_to(env, asked, query).await?;
         match is {
             Is::Here => {}
