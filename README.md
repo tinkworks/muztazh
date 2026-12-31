@@ -244,7 +244,7 @@ GROUP BY registry, status, cache ORDER BY requests DESC
 
 - Lists of versions have no checksum that is sure to be of the same version of the list. One is checked against the
   header of its own answer when there is one, and otherwise only for being such a list.
-- Nothing is ever deleted.
+- Nothing is ever deleted. [docs/design.md](docs/design.md) says how to take a file out by hand ("To take out a file").
 - Many plain downloads have no checksum that muztazh could check: GitHub's archives, and more than half of the release
   files on GitHub that were looked at, Bazel's own and `uv` among them. Of these it refuses only a web page in place of a
   file, and one that is cut off. The first copy stays, and Bazel compares it with the hash that its build names. If that
