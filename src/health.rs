@@ -16,15 +16,25 @@ pub(crate) enum Health {
     Down(String),
 }
 
-/// Asks whether it is there, and then for something small that needs a token. An error if it doesn't take the token:
-/// that doesn't get better by itself, as an outage does.
-pub(crate) fn ask(url: &str, token: &str) -> Result<Health, String> {
+/// What asks an address, for a short time only. It never goes where an answer sends it, or a token would go there too.
+pub(crate) fn agent(url: &str) -> Agent {
     let mut config = Agent::config_builder().timeout_global(Some(WAIT)).max_redirects(0).http_status_as_error(false);
     if url.starts_with("http://") {
         // It is on this machine. A proxy would get the token in the clear.
         config = config.proxy(None);
     }
-    let agent = config.build().new_agent();
+    config.build().new_agent()
+}
+
+/// What `once` ends with, tried again if that is an error.
+pub(crate) fn twice<T>(once: impl Fn() -> Result<T, String>) -> Result<T, String> {
+    (1..TRIES).fold(once(), |last, _| last.or_else(|_| once()))
+}
+
+/// Asks whether it is there, and then for something small that needs a token. An error if it doesn't take the token:
+/// that doesn't get better by itself, as an outage does.
+pub(crate) fn ask(url: &str, token: &str) -> Result<Health, String> {
+    let agent = agent(url);
     // The page of a network that wants a login first is a 200 too.
     if let Err(why) = tried(&agent, &format!("{url}/healthz"), None, |status, body| status == 200 && body == "ok\n") {
         return Ok(Health::Down(why));
@@ -46,7 +56,7 @@ pub(crate) fn ask(url: &str, token: &str) -> Result<Health, String> {
 
 /// The status, if `is_good`.
 fn tried(agent: &Agent, url: &str, token: Option<&str>, is_good: impl Fn(u16, &str) -> bool) -> Result<u16, String> {
-    let once = || {
+    twice(|| {
         let mut request = agent.get(url);
         if let Some(token) = token {
             request = request.header("authorization", token);
@@ -55,6 +65,5 @@ fn tried(agent: &Agent, url: &str, token: Option<&str>, is_good: impl Fn(u16, &s
         let status = response.status().as_u16();
         let body = response.body_mut().with_config().limit(10_000).read_to_string().unwrap_or_default();
         if is_good(status, &body) { Ok(status) } else { Err(format!("{url}: an answer {status} that isn't muztazh's")) }
-    };
-    (1..TRIES).fold(once(), |last, _| last.or_else(|_| once()))
+    })
 }

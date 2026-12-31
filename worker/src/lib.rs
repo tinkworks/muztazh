@@ -12,6 +12,7 @@ mod download;
 mod fail;
 mod file;
 mod hold;
+mod job;
 mod list;
 mod maven;
 mod one;
@@ -22,7 +23,8 @@ mod versions;
 use std::cell::RefCell;
 use std::rc::Rc;
 
-use muztazh_tokens::{ASK_FOR_TOKEN, Tokens, Who, asked_with, date};
+use futures_util::future::join;
+use muztazh_tokens::{ASK_FOR_TOKEN, Tokens, Who, date, sha256, token};
 use wasm_bindgen::prelude::*;
 use web_sys::{Headers, Request, RequestInit, Response, ResponseInit, Url, console};
 
@@ -30,6 +32,7 @@ use crate::answer::{X_CACHE, has_it, text};
 use crate::asked::Asked;
 use crate::cloudflare::{Context, Env, now, within};
 use crate::fail::{Fail, said};
+use crate::job::Job;
 use crate::list::{List, Next};
 
 /// Where R2 has the list of tokens, as `muztazh token` writes it. No path that a client asks for is under this name.
@@ -69,26 +72,47 @@ fn or_say(response: Result<Response, Fail>) -> Result<Response, JsValue> {
 
 async fn check_and_pass_on(request: &Request, env: &Env, context: &Context) -> Result<Response, Fail> {
     let start = now();
-    if !matches!(request.method().as_str(), "GET" | "HEAD") {
+    let url = Url::new(&request.url())?;
+    let path = url.pathname();
+    let has_proof = path == job::PATH && request.method() == "POST";
+    if !has_proof && !matches!(request.method().as_str(), "GET" | "HEAD") {
         let response = text(405, "only GET and HEAD\n")?;
         response.headers().set("allow", "GET, HEAD")?;
         return Ok(response);
     }
-    let url = Url::new(&request.url())?;
-    let path = url.pathname();
     if path == "/healthz" {
         return Ok(text(200, "ok\n")?);
     }
-    let Some(sha256) = request.headers().get("authorization")?.as_deref().and_then(asked_with) else {
+    let Some(sent) = request.headers().get("authorization")?.as_deref().and_then(token) else {
         return refuse("a token is needed\n");
     };
-    let Some(tokens) = tokens(env).await else {
+    let job = Job::read(&sent);
+    // Both at once: a new instance has neither the list nor the key.
+    let is_ours = async {
+        match &job {
+            Some(job) => job.is_ours(env).await,
+            None => Ok(false),
+        }
+    };
+    let (tokens, is_ours) = join(tokens(env), is_ours).await;
+    let is_ours = is_ours.inspect_err(|fail| console::error_1(&fail.to_string().into()));
+    let (Some(tokens), Ok(is_ours)) = (tokens, is_ours) else {
         return Ok(text(503, "muztazh can't check tokens now\n")?);
     };
-    let who = tokens.who(&sha256, today());
-    if let Some(why) = who.refusal() {
-        return refuse(&why);
+    if has_proof {
+        return job::exchange(&sent, &tokens, &url.origin(), env).await?.or_else(|why| refuse(&why));
     }
+    let who = match job {
+        Some(job) => job.who(is_ours, &tokens),
+        None => match tokens.who(&sha256(&sent), today()) {
+            Who::Client(name) => Ok(name.to_owned()),
+            who => Err(who.refusal().unwrap_or_default()),
+        },
+    };
+    let name = match who {
+        Ok(name) => name,
+        Err(why) => return refuse(&why),
+    };
     let asked = Asked::read(&path);
     let registry = asked.as_ref().map_or("-", Asked::registry);
     let response = if path == "/cargo/index/config.json" {
@@ -102,17 +126,15 @@ async fn check_and_pass_on(request: &Request, env: &Env, context: &Context) -> R
     } else {
         text(404, "not found\n")?
     };
-    if let Who::Client(name) = who {
-        let cache = response.headers().get(X_CACHE)?;
-        // The path as Debug: a client must not write lines of its own into the log.
-        let (cache, status) = (cache.as_deref().unwrap_or("-"), response.status());
-        let line = format!("{} {path:?} {status} {cache} {name}", request.method());
-        console::log_1(&line.into());
-        // Not known for an answer that is sent on while it comes without one. A HEAD has the length of what it doesn't get.
-        let length = response.headers().get("content-length")?.filter(|_| request.method() != "HEAD");
-        let length = length.and_then(|length| length.parse().ok()).unwrap_or_default();
-        env.count(name, &[&request.method(), registry, &status.to_string(), cache], &[now() - start, length]);
-    }
+    let cache = response.headers().get(X_CACHE)?;
+    // The path as Debug: a client must not write lines of its own into the log.
+    let (cache, status) = (cache.as_deref().unwrap_or("-"), response.status());
+    let line = format!("{} {path:?} {status} {cache} {name}", request.method());
+    console::log_1(&line.into());
+    // Not known for an answer that is sent on while it comes without one. A HEAD has the length of what it doesn't get.
+    let length = response.headers().get("content-length")?.filter(|_| request.method() != "HEAD");
+    let length = length.and_then(|length| length.parse().ok()).unwrap_or_default();
+    env.count(&name, &[&request.method(), registry, &status.to_string(), cache], &[now() - start, length]);
     Ok(response)
 }
 

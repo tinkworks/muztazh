@@ -31,17 +31,20 @@ include = ["/src", "/README.md", "/LICENSE-FSL.md"]
 [dependencies]
 clap = { version = "4", default-features = false, features = ["std", "derive", "help", "usage", "error-context"] }
 muztazh-tokens = { workspace = true }
+# GitHub's answer to a job that asks for a proof of whose it is.
+serde_json = "1"
 # cargo's configuration has many ways to say the same, and must be one that cargo can read after a change too.
 toml = { version = "1", default-features = false, features = ["std", "parse", "serde"] }
 # `muztazh setup` asks whether muztazh answers.
 ureq = { version = "3", default-features = false, features = ["rustls"] }
 
 [dev-dependencies]
+# Signs proofs as GitHub does. It is behind `ureq` anyway.
+aws-lc-rs = { version = "1", default-features = false, features = ["aws-lc-sys", "alloc"] }
 # Without a version: it isn't published, and cargo leaves it out.
 muztazh-worker-build = { path = "worker-build" }
 # What Google's and Microsoft's storage names in each answer, and R2 compares.
 md-5 = { version = "0.10", default-features = false, features = ["std"] }
-serde_json = "1"
 # What most Maven repositories publish beside a file.
 sha1 = { version = "0.10", default-features = false, features = ["std"] }
 sha2 = { version = "0.10", default-features = false, features = ["std"] }

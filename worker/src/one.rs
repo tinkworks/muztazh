@@ -10,7 +10,7 @@ use futures_util::future::{FutureExt as _, LocalBoxFuture, Shared, join_all};
 use js_sys::{Object, Promise, Reflect, Uint8Array};
 use wasm_bindgen::prelude::*;
 use wasm_bindgen_futures::future_to_promise;
-use web_sys::{Request, Url, console};
+use web_sys::{Request, Response, Url, console};
 
 use crate::answer::{IS, SECONDS, X_CACHE, nothing, text};
 use crate::asked::{Asked, Is};
@@ -19,6 +19,7 @@ use crate::cloudflare::{Bucket, Env, Kept, State, now, object, within};
 use crate::fail::{Fail, said};
 use crate::file::{Begun, MAX_SUM, Opened, in_header, md5, open, uploaded_at};
 use crate::hold::{self, Hold, seconds};
+use crate::job;
 use crate::maven::{self, Kind, Sum};
 use crate::upstream::{self, Got, Known, body, length, read};
 use crate::versions::{self, Search};
@@ -122,6 +123,9 @@ impl One {
         let inner = Rc::clone(&self.0);
         future_to_promise(async move {
             let url = Url::new(&request.url())?;
+            if url.pathname() == job::KEYS {
+                return Ok(inner.key(&url.search()).await?.into());
+            }
             let got = match Asked::read(&url.pathname()) {
                 Some(_) if url.search() == "?known" => inner.known().await,
                 Some(asked) => inner.see_to(asked, url.search() == "?now").await,
@@ -143,6 +147,23 @@ impl One {
 }
 
 impl Inner {
+    /// The key that tokens of jobs are signed with if they end on this day, a number after `?`. It is made when it is first
+    /// asked for. Never in R2, which more people can read. Only this day's and the next one's are used, so two places do:
+    /// a new key replaces the one of two days before.
+    async fn key(&self, day: &str) -> Result<Response, JsValue> {
+        let day = day.trim_start_matches('?');
+        let Ok(number) = day.parse::<u64>() else { return text(404, "not found\n") };
+        let (place, storage) = (if number % 2 == 0 { "even" } else { "odd" }, self.state.storage());
+        // While storage is asked, no other request of this object goes on, so that two can't make a key each.
+        let kept = storage.get(place).await?.as_string().unwrap_or_default();
+        if let Some((_, key)) = kept.split_once(' ').filter(|(of, _)| *of == day) {
+            return text(200, key);
+        }
+        let key = job::new_key();
+        storage.put(place, &format!("{day} {key}")).await?;
+        text(200, &key)
+    }
+
     /// The fetch that is under way, or a new one. It goes on when nobody waits for it any more.
     fn fly(self: &Rc<Self>, asked: Asked) -> Flight {
         let mut running = self.running.borrow_mut();

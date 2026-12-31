@@ -3,6 +3,7 @@
 mod auth;
 mod file;
 mod health;
+mod job;
 mod setup;
 
 use std::path::{Path, PathBuf};
@@ -69,8 +70,8 @@ fn token(command: Token) -> Result<(), String> {
             println!("{name}'s token is withdrawn");
         }
         Token::List { tokens } => {
-            for (name, until, ended) in auth::list(&tokens)? {
-                println!("{name} {until}{}", if ended { " ended" } else { "" });
+            for line in auth::list(&tokens)? {
+                println!("{line}");
             }
         }
     }
@@ -103,7 +104,13 @@ fn set_up(client: Setup) -> Result<(), String> {
     let name = client.name();
     let home = home.or_else(|| client.home()).ok_or_else(|| format!("no home directory: name {name}'s with --home"))?;
     let set = |name| std::env::var(name).unwrap_or_default();
-    let (url, token) = (set("MUZTAZH_URL"), set("MUZTAZH_TOKEN"));
+    let (url, mut token) = (set("MUZTAZH_URL"), set("MUZTAZH_TOKEN"));
+    if token.is_empty() && !url.is_empty() && job::is_one() {
+        token = match job::token(setup::address(&url)?)? {
+            job::Got::Token(token) => token,
+            job::Got::Down(why) => return do_without(client, &home, &why),
+        };
+    }
     // Before the address, which a stranger's pull request may not get either.
     if token.is_empty() {
         return turn_off(client, &home, "no token in MUZTAZH_TOKEN");
@@ -111,13 +118,18 @@ fn set_up(client: Setup) -> Result<(), String> {
     let (url, token) = (setup::address(&url)?, setup::token(&token)?);
     match health::ask(url, token)? {
         Health::Well => println!("{name} uses {url} now: {}", client.turn_on(&home, url)?.display()),
-        Health::Down(why) => {
-            turn_off(client, &home, &why)?;
-            // Or nobody sees that every job does without it, as with a wrong address.
-            if set("GITHUB_ACTIONS") == "true" {
-                println!("::warning::{name} uses the public registries, because muztazh can't be used: {}", why.replace(['\r', '\n'], " "));
-            }
-        }
+        Health::Down(why) => do_without(client, &home, &why)?,
+    }
+    Ok(())
+}
+
+/// Because muztazh can't be used now, though it should be.
+fn do_without(client: Client, home: &Path, why: &str) -> Result<(), String> {
+    turn_off(client, home, why)?;
+    // Or nobody sees that every job does without it, as with a wrong address.
+    if std::env::var("GITHUB_ACTIONS").is_ok_and(|value| value == "true") {
+        let why = why.replace(['\r', '\n'], " ");
+        println!("::warning::{} uses the public registries, because muztazh can't be used: {why}", client.name());
     }
     Ok(())
 }
