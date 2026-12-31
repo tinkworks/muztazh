@@ -137,6 +137,11 @@ that is set up asks only muztazh, and needs `MUZTAZH_TOKEN` each time.
 gets everything it would take from crates.io through muztazh. Lockfiles don't change. If the file says something else
 about crates.io already, that is an error, and the file isn't changed. It needs cargo 1.74 or later.
 
+cargo keeps the crates of each registry in a folder of its own, and builds a dependency again when its folder changes. So
+the first build after `setup` compiles all of them, and so does the first one back on crates.io, as in an outage. A CI job
+that restores a `target` saved by another one needs both to use the same registry. One that restores all its crates too
+gains nothing from muztazh, and loses time if they were saved from crates.io: cargo gets and builds them all again.
+
 What asks crates.io itself has to name it now: `cargo publish --registry crates-io`, and so for `search`, `info`,
 `login` and `owner`.
 
@@ -159,7 +164,8 @@ rewrites into `~/.bazel-muztazh.cfg` beside it. Bazel then gets from muztazh its
 archives of GitHub, crates, Gradle's distributions and Maven's files. It needs Bazel 7 or later.
 
 No file has the token: Bazel asks this program for it, and keeps the answer for half an hour. After a new token, `bazel
-shutdown` makes it ask again. If the program is moved, run `setup` again.
+shutdown` makes it ask again. If the program is moved, run `setup` again. A 401 can also
+mean that `MUZTAZH_TOKEN` isn't set: Bazel 7 and 8 don't say so.
 
 Bazel uses one such file of addresses, and takes `~/.bazelrc` after the project's own. So a `--downloader_config` in a
 project's `.bazelrc` doesn't count any more. One on the command line does, and one below the block in `~/.bazelrc`.
