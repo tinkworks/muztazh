@@ -39,6 +39,9 @@ use crate::list::{List, Next};
 const LIST: &str = "tokens";
 /// Milliseconds R2 has to give it.
 const WAIT_LIST: u32 = 3_000;
+/// Which of Cloudflare's caches is used: with another number all of it is empty, for everybody. It is raised, never put
+/// back, to take a file out that is no longer to be served, and by a version that changes what an address answers.
+const CACHE: u32 = 1;
 /// What Cloudflare's cache calls an answer that it had.
 const FROM_CACHE: [&str; 4] = ["HIT", "REVALIDATED", "STALE", "UPDATING"];
 
@@ -196,7 +199,7 @@ async fn pass_on(request: &Request, context: &Context, asked: &Asked) -> Result<
     }
     how.set_method(&request.method());
     how.set_headers(&headers);
-    let response = context.exports().packages().fetch(&format!("https://packages{}", asked.path()), &how).await?;
+    let response = context.exports().packages().fetch(&format!("https://packages{}?{CACHE}", asked.path()), &how).await?;
 
     let headers = Headers::new_with_headers(&response.headers())?;
     // The cache behind the check of the token may keep it for everyone. One between here and the client knows nothing of

@@ -339,7 +339,7 @@ fn what_cloudflares_cache_sees() {
         // that they have whatever there is.
         let all = [("if-none-match", "*"), ("cookie", "a=b"), ("x-other", "c"), ("cache-control", "no-cache"), ("range", "bytes=0-1")];
         let answer = worker.ask("GET", &format!("{ask}?x=1"), &all);
-        assert_eq!((answer.status, answer.header("x-asked")), (304, format!("https://packages{path} range").as_str()));
+        assert_eq!((answer.status, answer.header("x-asked")), (304, format!("https://packages{path}?1 range").as_str()));
         // Of an index's 300 seconds one may be gone.
         let (seen, (start, end)) = (answer.header("x-keep"), keep);
         assert!(seen.starts_with(start) && seen.ends_with(end), "{seen}");
