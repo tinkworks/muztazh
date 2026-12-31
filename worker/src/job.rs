@@ -29,9 +29,9 @@ const SKEW: u64 = 60;
 /// long nobody asks after GitHub gave none.
 const FRESH: f64 = 600_000.0;
 const SOONEST: f64 = 30_000.0;
-const AFTER_FAILURE: f64 = 5_000.0;
+const AFTER_FAILURE: f64 = 2_000.0;
 /// Milliseconds they and the Worker's own key may take, and bytes.
-const WAIT: u32 = 5_000;
+const WAIT: u32 = 3_000;
 const MAX_KEYS: u32 = 1 << 20;
 /// The first part is for programs that look for secrets in text.
 const PREFIX: &str = "mzj_";
@@ -189,6 +189,11 @@ fn seconds() -> u64 {
     (now() / 1000.0) as u64
 }
 
+/// By this machine's clock, as days since 1970.
+pub(crate) fn today() -> u64 {
+    date::of(seconds())
+}
+
 fn bytes(bytes: &[u8]) -> Uint8Array {
     Uint8Array::from(bytes)
 }
@@ -267,7 +272,7 @@ async fn ours(day: u64, env: &Env) -> Result<CryptoKey, Fail> {
     let how = object(&[("name", "HMAC".into()), ("hash", "SHA-256".into())]);
     let uses = Array::of2(&"sign".into(), &"verify".into());
     let key: CryptoKey = import_key("raw", &bytes(&from_hex(&key)), &how, false, &uses).await?.unchecked_into();
-    let today = date::of(seconds());
+    let today = today();
     OURS.with_borrow_mut(|keys| {
         keys.retain(|(of, _)| *of >= today && *of != day);
         keys.push((day, key.clone()));

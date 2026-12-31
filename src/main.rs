@@ -152,7 +152,7 @@ fn turn_off(client: Client, home: &Path, why: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// Bazel runs this only for the host in its configuration, which `setup` wrote.
+/// Bazel runs this only for the host in its configuration, which `setup` wrote, and says on its input what it asks for.
 fn get() -> Result<(), String> {
     let token = std::env::var("MUZTAZH_TOKEN").unwrap_or_default();
     if token.is_empty() {

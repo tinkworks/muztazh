@@ -156,13 +156,18 @@ For anything else, the addresses are `/maven/central/`, `/maven/google/` and `/m
 
 `muztazh setup bazel` puts a block into `~/.bazelrc`, which every project of this user reads, and the addresses that it
 rewrites into `~/.bazel-muztazh.cfg` beside it. Bazel then gets from muztazh its registry of modules, releases and
-archives of GitHub, crates, Gradle's distributions and Maven's files. It needs Bazel 7 or later: that asks this program
-for the token each time (a credential helper), so no file has it. If the program is moved, run `setup` again.
+archives of GitHub, crates, Gradle's distributions and Maven's files. It needs Bazel 7 or later.
 
-Bazel asks only muztazh for these. To have it go on to the public address whenever muztazh has no file for it, in an
-outage, and also for a release that is held or a branch, copy the file, add a second line for the same addresses, as
-`rewrite github.com/(.*) github.com/$1` after the one for GitHub, and name the copy in the project's `.bazelrc`:
-`common --downloader_config=FILE`.
+No file has the token: Bazel asks this program for it, and keeps the answer for half an hour. After a new token, `bazel
+shutdown` makes it ask again. If the program is moved, run `setup` again.
+
+Bazel uses one such file of addresses, and takes `~/.bazelrc` after the project's own. So a `--downloader_config` in a
+project's `.bazelrc` doesn't count any more. One on the command line does, and one below the block in `~/.bazelrc`.
+
+Bazel asks only muztazh for these addresses. To have it go on to the public ones whenever muztazh has no file for it, in an
+outage, and also for a release that is held or a branch, copy `~/.bazel-muztazh.cfg`, add a second line for the same
+addresses, as `rewrite github.com/(.*) github.com/$1` after the one for GitHub, and name the copy below the block:
+`common --experimental_downloader_config=FILE`.
 
 ### Plain downloads
 

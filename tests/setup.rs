@@ -258,7 +258,7 @@ fn what_is_wrong_is_an_error_and_changes_nothing() {
     }
 }
 
-/// Bazel itself isn't here. README.md says what was tried with it.
+/// Bazel itself isn't here. docs/design.md says what was tried with it.
 #[test]
 fn bazel_gets_its_addresses_and_asks_this_program_for_the_token() {
     let world = world("setup-bazel");
@@ -271,8 +271,10 @@ fn bazel_gets_its_addresses_and_asks_this_program_for_the_token() {
         passed(&setup("bazel", &home, &url(&worker), &worker.token));
     }
     let (text, addresses) = (std::fs::read_to_string(&file).unwrap(), std::fs::read_to_string(&rules).unwrap());
-    assert!(text.starts_with("build --jobs=2\n# muztazh begin") && text.matches("--downloader_config").count() == 1, "{text}");
-    assert!(text.contains(&format!("\"--downloader_config={}\"", rules.display())), "{text}");
+    // First, so that a line of the user's own counts more.
+    assert!(text.starts_with("# muztazh begin") && text.ends_with("# muztazh end\nbuild --jobs=2"), "{text}");
+    assert_eq!(text.matches("downloader_config").count(), 1, "{text}");
+    assert!(text.contains(&format!("\"--experimental_downloader_config={}\"", rules.display())), "{text}");
     assert!(!text.contains(&worker.token) && !addresses.contains(&worker.token), "a token isn't written into a file");
     assert!(addresses.contains(&format!(" {}/cargo/crates/$1/$2\n", url(&worker))) && !addresses.contains("URL"), "{addresses}");
     // What Bazel does with the two: it runs the program that is named, with `get`, and sends the header that it says.
@@ -287,5 +289,5 @@ fn bazel_gets_its_addresses_and_asks_this_program_for_the_token() {
         assert!(!out.status.success() && out.stdout.is_empty() && !String::from_utf8_lossy(&out.stderr).contains("mzt_x"));
     }
     passed(&setup("bazel", &home, &nobody(), &worker.token));
-    assert_eq!(std::fs::read_to_string(&file).unwrap(), "build --jobs=2\n");
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), "build --jobs=2");
 }

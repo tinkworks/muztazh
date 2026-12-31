@@ -122,13 +122,13 @@ impl Client {
         let path = files.iter().find(|path| path.is_file()).or(files.last()).cloned().unwrap_or(last);
         let dir = path.parent().unwrap_or(home);
         std::fs::create_dir_all(dir).map_err(|error| format!("{}: {error}", dir.display()))?;
-        // Before what names it.
-        let rules = dir.join(".bazel-muztazh.cfg");
+        // Bazel takes one that isn't absolute from the project. It is written before what names it.
+        let rules = std::path::absolute(dir.join(".bazel-muztazh.cfg")).map_err(|error| format!("{}: {error}", dir.display()))?;
         if let Client::Bazel = self {
             change(&rules, |_| Ok(BAZEL.replace("URL", url)))?;
         }
         change(&path, |text| match self {
-            Client::Bazel => Ok(added(&without(text)?, &bazel(url, &rules)?)),
+            Client::Bazel => Ok(bazel(url, &rules)? + &without(text)?),
             Client::Cargo => with(&without(text)?, url),
             Client::Gradle => Ok(GRADLE.to_owned()),
         })?;
@@ -186,28 +186,27 @@ fn cargo(url: &str) -> String {
     )
 }
 
-/// What sends Bazel to muztazh. It asks this program for the token each time, so that no file has it.
+/// What sends Bazel to muztazh. It asks this program for the token, so that no file has it. This is at the start of the
+/// file: of two lines that say the same, Bazel takes the last one, which is then the user's. Versions before 8.2 know only
+/// the option's old name, stop at any that they don't know, and later ones know both.
 fn bazel(url: &str, rules: &Path) -> Result<String, String> {
     let program = std::env::current_exe().map_err(|error| format!("where this program is: {error}"))?;
     let host = url.parse::<Uri>().ok().and_then(|url| url.host().map(ToOwned::to_owned)).unwrap_or_default();
+    if host.starts_with('[') {
+        return Err("Bazel gives no token to an address with a number in brackets: name 127.0.0.1".to_owned());
+    }
     let quoted = |path: &Path| match path.to_str() {
         Some(text) if !text.contains(['"', '\\', '\n']) => Ok(text.to_owned()),
         _ => Err(format!("{}: Bazel's configuration can't name that", path.display())),
     };
     Ok(format!(
         "{BEGIN}: written by `muztazh setup bazel`, which takes all of it out again\n\
-         common \"--downloader_config={}\"\n\
+         common \"--experimental_downloader_config={}\"\n\
          common \"--credential_helper={host}={}\"\n\
          {END}\n",
         quoted(rules)?,
         quoted(&program)?
     ))
-}
-
-/// A text with another one at its end, on lines of its own.
-fn added(text: &str, more: &str) -> String {
-    let gap = if text.is_empty() || text.ends_with('\n') { "" } else { "\n" };
-    format!("{text}{gap}{more}")
 }
 
 /// cargo's configuration, or what is wrong with it. Never a line of it: it may have a token.
@@ -226,7 +225,8 @@ fn with(text: &str, url: &str) -> Result<String, String> {
             return Err(format!("it sets {table}.{name} already: take that out first"));
         }
     }
-    let new = added(text, &cargo(url));
+    let gap = if text.is_empty() || text.ends_with('\n') { "" } else { "\n" };
+    let new = format!("{text}{gap}{}", cargo(url));
     // `source = { mine = … }` can't be added to further down.
     parsed(&new).map_err(|_| "nothing can be added to its `source` or `registries`: write them as [source.NAME]".to_owned())?;
     Ok(new)
