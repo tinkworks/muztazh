@@ -30,9 +30,11 @@ new_sqlite_classes = ["One"]
 binding = "METRICS"
 dataset = "muztazh"
 
-# Cloudflare's cache is behind the check of the token: only what `Packages` answers goes into it.
+# Cloudflare's cache is behind the check of the token: only what `Packages` answers goes into it. It outlives a deploy:
+# docs/design.md, "Cloudflare's cache outlives a deploy". Wrangler before 4.107.0 doesn't know the second line.
 [cache]
 enabled = false
+cross_version_cache = true
 
 [exports.Packages]
 type = "worker"

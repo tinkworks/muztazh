@@ -65,6 +65,10 @@ client ──> answer ──> Cloudflare's cache ──> packages ──> R2
 - **A crate's address has its hash**: cargo puts the SHA-256 from its index into it. So the address is good for ever,
   and a version that is deleted and published again is another address. Bazel names only the version. For it the hash
   is looked up in the index here, and the answer is good for 5 minutes.
+- **Cloudflare's cache outlives a deploy.** By itself it would begin empty with each version of the Worker, and all
+  clients would wait for R2 again. So what a version answers has to be right for the next one too. One that changes
+  what an address answers has to use another address, or be deployed once without `cross_version_cache`; what is in the
+  cache by then can come back with that line, for as long as it was said to be good.
 - **What isn't there** is an answer too with Maven, where a build asks one repository after another for each package.
   The Durable Object notes it, and Cloudflare's cache keeps it as long as an index.
 - **The plugin portal sends on** to where it keeps a plugin's files, with their SHA-256 in the address, and to Maven
