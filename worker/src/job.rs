@@ -2,7 +2,7 @@
 //! is of. A job sends it here once, and gets a token that is good for as long as a job may take. The Worker keeps no
 //! list of these: a token says whose it is and until when, and is signed with a key that no one but the Worker ever has.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 
 use js_sys::{Array, Uint8Array};
 use muztazh_tokens::{Tokens, base64, date, hex, is_name, is_sha256};
@@ -11,7 +11,7 @@ use wasm_bindgen::prelude::*;
 use web_sys::{Response, console};
 
 use crate::answer::text;
-use crate::cloudflare::{CryptoKey, Env, import_key, now, object, random, sign, verify};
+use crate::cloudflare::{CryptoKey, Env, import_key, now, object, random, sign, verify, within};
 use crate::fail::Fail;
 use crate::upstream::{self, Known, body};
 
@@ -25,10 +25,12 @@ const ISSUER: &str = "https://token.actions.githubusercontent.com";
 const LIFE: u64 = 6 * 3600;
 /// Seconds that GitHub's clock may be off.
 const SKEW: u64 = 60;
-/// Milliseconds GitHub's keys are used without asking for them again, and at least that long if a proof names another.
+/// Milliseconds GitHub's keys are used without asking for them again, at least that long if a proof names another, and how
+/// long nobody asks after GitHub gave none.
 const FRESH: f64 = 600_000.0;
 const SOONEST: f64 = 30_000.0;
-/// Milliseconds and bytes they may take.
+const AFTER_FAILURE: f64 = 5_000.0;
+/// Milliseconds they and the Worker's own key may take, and bytes.
 const WAIT: u32 = 5_000;
 const MAX_KEYS: u32 = 1 << 20;
 /// The first part is for programs that look for secrets in text.
@@ -37,6 +39,8 @@ const PREFIX: &str = "mzj_";
 thread_local! {
     /// GitHub's keys by their names, and when they were asked for.
     static GITHUBS: RefCell<(f64, Vec<(String, CryptoKey)>)> = const { RefCell::new((f64::NEG_INFINITY, Vec::new())) };
+    /// When it last gave none.
+    static FAILED: Cell<f64> = const { Cell::new(f64::NEG_INFINITY) };
     /// The Worker's own, by the day on which their tokens end.
     static OURS: RefCell<Vec<(u64, CryptoKey)>> = const { RefCell::new(Vec::new()) };
 }
@@ -106,7 +110,7 @@ fn base64_url(text: &str) -> Option<Vec<u8>> {
 }
 
 /// A new token for the job that this proof is about, or why it gets none. Nothing is said about the list of tokens to who
-/// has no proof that GitHub signed.
+/// has no proof that GitHub signed. `Fail::Internal` is that nobody can say now whether the proof is good.
 pub(crate) async fn exchange(proof: &str, tokens: &Tokens, origin: &str, env: &Env) -> Result<Result<Response, String>, Fail> {
     let issuer = env.base("GITHUB_PROOFS", ISSUER)?;
     let proof = match Proof::read(proof, &issuer, origin, seconds()) {
@@ -189,16 +193,24 @@ fn bytes(bytes: &[u8]) -> Uint8Array {
     Uint8Array::from(bytes)
 }
 
-/// The key of GitHub's with this name, if there is one.
+/// The key of GitHub's with this name, if there is one. An error if that can't be said now.
 async fn githubs(issuer: &str, name: &str) -> Result<Option<CryptoKey>, Fail> {
     let named = |keys: &[(String, CryptoKey)]| keys.iter().find(|(known, _)| known == name).map(|(_, key)| key.clone());
     let (age, known) = GITHUBS.with_borrow(|(at, keys)| (now() - at, named(keys)));
-    if age < SOONEST || age < FRESH && known.is_some() {
+    if age < FRESH && known.is_some() {
         return Ok(known);
+    }
+    // Anybody can send a proof with a name that isn't in the list, and make this ask. It may also be a new key of GitHub's.
+    if age < SOONEST || now() - FAILED.get() < AFTER_FAILURE {
+        return Err(Fail::Internal("GitHub was asked for its keys a moment ago, and the one of a proof wasn't there".to_owned()));
     }
     let (at, url) = (now(), format!("{issuer}/.well-known/jwks"));
     let got = upstream::get(&url, &Known::default(), WAIT, async |got| body(&url, &got.file(&url)?, MAX_KEYS).await).await;
-    let keys = read_keys(&url, &got?).await?;
+    let keys = match got {
+        Ok(list) => read_keys(&url, &list).await,
+        Err(fail) => Err(fail),
+    };
+    let keys = keys.inspect_err(|_| FAILED.set(now()))?;
     let key = named(&keys);
     GITHUBS.set((at, keys));
     Ok(key)
@@ -231,6 +243,9 @@ async fn read_keys(url: &str, list: &[u8]) -> Result<Vec<(String, CryptoKey)>, F
             Err(error) => console::error_1(&error),
         }
     }
+    if keys.is_empty() {
+        return Err(Fail::Upstream(format!("{url}: no key that a proof may be signed with")));
+    }
     Ok(keys)
 }
 
@@ -239,10 +254,15 @@ async fn ours(day: u64, env: &Env) -> Result<CryptoKey, Fail> {
     if let Some(key) = OURS.with_borrow(|keys| keys.iter().find(|(of, _)| *of == day).map(|(_, key)| key.clone())) {
         return Ok(key);
     }
-    let response = env.ask_one(KEYS, &format!("?{day}")).await?;
-    let key = wasm_bindgen_futures::JsFuture::from(response.text()?).await?.as_string().unwrap_or_default();
-    if !response.ok() || !is_sha256(&key) {
-        return Err(Fail::Internal(format!("no key for the tokens of jobs: {}", response.status())));
+    let asked = within(WAIT, async {
+        let response = env.ask_one(KEYS, &format!("?{day}")).await?;
+        let key = wasm_bindgen_futures::JsFuture::from(response.text()?).await?.as_string().unwrap_or_default();
+        Ok::<_, JsValue>((response.status(), key))
+    });
+    let late = || Fail::Internal(format!("no key for the tokens of jobs in {} s", WAIT / 1000));
+    let (status, key) = asked.await?.ok_or_else(late)??;
+    if status != 200 || !is_sha256(&key) {
+        return Err(Fail::Internal(format!("no key for the tokens of jobs: {status}")));
     }
     let how = object(&[("name", "HMAC".into()), ("hash", "SHA-256".into())]);
     let uses = Array::of2(&"sign".into(), &"verify".into());

@@ -163,9 +163,15 @@ fn only_what_github_signed_for_here_gets_a_token() {
     let (stranger, good) = (new_key(), github.claims(HERE));
     let mut cut = github.proof(&good);
     cut.truncate(cut.len() - 4);
-    for proof in [signed(&stranger, "one", &good), signed(&github.key, "two", &good), signed(&github.key, "broken", &good), cut] {
+    // The first one makes the Worker ask for the keys, so that it can say that there is none with this name.
+    for proof in [signed(&github.key, "two", &good), signed(&stranger, "one", &good), cut] {
         let answer = exchange(&worker, &proof);
         assert_eq!((answer.status, text(&answer)), (401, "GitHub didn't sign that proof"));
+    }
+    // A moment later it can't: GitHub may have a new key.
+    for name in ["two", "broken"] {
+        let answer = exchange(&worker, &signed(&github.key, name, &good));
+        assert_eq!((answer.status, text(&answer)), (503, "muztazh can't check tokens now"));
     }
     // A name that GitHub doesn't know makes nobody ask it each time.
     assert_eq!(github.server.asked(KEYS), 1);
@@ -189,11 +195,23 @@ fn while_github_or_the_list_is_down_nobody_is_told_that_a_proof_is_wrong() {
     let worker = github.worker(&world, LINE);
     github.server.mood(Mood::Down);
     assert_eq!(exchange(&worker, &github.proof(&github.claims(HERE))).status, 502);
+    // Who sends more of them doesn't make it ask each time.
+    let asked = github.server.asked(KEYS);
+    for _ in 0..5 {
+        assert_eq!(exchange(&worker, &github.proof(&github.claims(HERE))).status, 503);
+    }
+    assert_eq!(github.server.asked(KEYS), asked);
     github.server.mood(Mood::Well);
     let new = World { dir: world.dir.join("new"), registry: world.registry.clone(), file: world.file.clone() };
     let new = github.worker(&new, LINE);
     new.r2.down(true);
     assert_eq!(exchange(&new, &github.proof(&github.claims(HERE))).status, 503);
+    // A list without a key says nothing about a proof either.
+    let empty = GitHub::start();
+    empty.server.put(KEYS, r#"{"keys":[]}"#);
+    let other = World { dir: world.dir.join("other"), registry: world.registry.clone(), file: world.file.clone() };
+    let other = empty.worker(&other, LINE);
+    assert_eq!(exchange(&other, &empty.proof(&empty.claims(HERE))).status, 502);
 }
 
 /// What GitHub's runner gives a job that may ask for a proof.
