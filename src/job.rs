@@ -35,8 +35,8 @@ pub(crate) enum Got {
 pub(crate) fn token(url: &str) -> Result<Got, String> {
     let (ask, with) = (set(ASK).unwrap_or_default(), set(WITH).unwrap_or_default());
     // Only for this muztazh: another one that got the proof couldn't use it here.
-    let and = if ask.contains('?') { '&' } else { '?' };
-    let proof = match proof(&format!("{ask}{and}audience={url}"), &with) {
+    let (and, here) = (if ask.contains('?') { '&' } else { '?' }, origin(url));
+    let proof = match proof(&format!("{ask}{and}audience={here}"), &with) {
         Ok(proof) => proof,
         Err(why) => return Ok(Got::Down(format!("GitHub gives no proof of whose job this is: {why}"))),
     };
@@ -67,6 +67,15 @@ pub(crate) fn token(url: &str) -> Result<Got, String> {
     }
 }
 
+/// The address as the Worker knows it: without a path, in small letters, and without the port that everybody uses.
+fn origin(url: &str) -> String {
+    let url = url.to_ascii_lowercase();
+    let (scheme, rest) = url.split_once("://").unwrap_or(("https", &url));
+    let host = rest.split('/').next().unwrap_or_default();
+    let port = if scheme == "https" { ":443" } else { ":80" };
+    format!("{scheme}://{}", host.strip_suffix(port).unwrap_or(host))
+}
+
 /// GitHub's answer is `{"value": "…"}`, among other things.
 fn proof(url: &str, with: &str) -> Result<String, String> {
     let (status, text) = twice(|| said(&agent(url), Request::get(url), with))?;
@@ -83,4 +92,22 @@ fn said(agent: &Agent, request: ureq::http::request::Builder, token: &str) -> Re
     let mut response: Response<Body> = agent.run(request).map_err(|error| error.to_string())?;
     let text = response.body_mut().with_config().limit(100_000).read_to_string().unwrap_or_default();
     Ok((response.status().as_u16(), text))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_proof_is_for_the_address_as_the_worker_knows_it() {
+        for (url, here) in [
+            ("https://a.example.com", "https://a.example.com"),
+            ("https://A.Example.com:443", "https://a.example.com"),
+            ("https://a.example.com:8443/b", "https://a.example.com:8443"),
+            ("http://127.0.0.1:80", "http://127.0.0.1"),
+            ("http://[::1]:8080", "http://[::1]:8080"),
+        ] {
+            assert_eq!(origin(url), here);
+        }
+    }
 }

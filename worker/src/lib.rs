@@ -96,11 +96,19 @@ async fn check_and_pass_on(request: &Request, env: &Env, context: &Context) -> R
     };
     let (tokens, is_ours) = join(tokens(env), is_ours).await;
     let is_ours = is_ours.inspect_err(|fail| console::error_1(&fail.to_string().into()));
+    let cant = || Ok(text(503, "muztazh can't check tokens now\n")?);
     let (Some(tokens), Ok(is_ours)) = (tokens, is_ours) else {
-        return Ok(text(503, "muztazh can't check tokens now\n")?);
+        return cant();
     };
     if has_proof {
-        return job::exchange(&sent, &tokens, &url.origin(), env).await?.or_else(|why| refuse(&why));
+        return match job::exchange(&sent, &tokens, &url.origin(), env).await {
+            Ok(said) => said.or_else(|why| refuse(&why)),
+            Err(fail @ Fail::Internal(_)) => {
+                console::error_1(&fail.to_string().into());
+                cant()
+            }
+            Err(fail) => Err(fail),
+        };
     }
     let who = match job {
         Some(job) => job.who(is_ours, &tokens),
