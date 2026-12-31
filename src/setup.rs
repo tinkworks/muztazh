@@ -58,13 +58,29 @@ allprojects { project ->
 }
 "#;
 
-/// The first and the last line of what is written into cargo's configuration start with these.
+/// Where Bazel's downloads are at muztazh. No second line for an address: with one Bazel would get from the public
+/// registry what muztazh holds.
+const BAZEL: &str = r"# Written by `muztazh setup bazel`.
+rewrite bcr.bazel.build/(.*) URL/download/bcr.bazel.build/$1
+rewrite (mirror|releases).bazel.build/(.*) URL/download/$1.bazel.build/$2
+rewrite github.com/([^/]+/[^/]+/(?:releases/download|archive(?!/refs/heads))/.*) URL/download/github.com/$1
+rewrite services.gradle.org/(distributions/.*) URL/download/services.gradle.org/$1
+rewrite static.crates.io/crates/([^/]+)/([^/]+)/download URL/cargo/crates/$1/$1-$2.crate
+rewrite static.crates.io/crates/([^/]+)/([^/]+\.crate) URL/cargo/crates/$1/$2
+rewrite repo1?.maven(?:.apache)?.org/maven2/(.*) URL/maven/central/$1
+rewrite maven.google.com/(.*) URL/maven/google/$1
+rewrite dl.google.com/dl/android/maven2/(.*) URL/maven/google/$1
+rewrite plugins.gradle.org/m2/(.*) URL/maven/gradle-plugins/$1
+";
+
+/// The first and the last line of what is written into cargo's or Bazel's configuration start with these.
 const BEGIN: &str = "# muztazh begin";
 const END: &str = "# muztazh end";
 
 /// A client that can be set up. Each is left on the public registries, or put back on them, while muztazh is down.
 #[derive(Clone, Copy)]
 pub(crate) enum Client {
+    Bazel,
     Cargo,
     Gradle,
 }
@@ -72,6 +88,7 @@ pub(crate) enum Client {
 impl Client {
     pub(crate) fn name(self) -> &'static str {
         match self {
+            Client::Bazel => "Bazel",
             Client::Cargo => "cargo",
             Client::Gradle => "Gradle",
         }
@@ -79,11 +96,12 @@ impl Client {
 
     /// Where it keeps what is one user's.
     pub(crate) fn home(self) -> Option<PathBuf> {
+        let set = |name| std::env::var_os(name).filter(|value| !value.is_empty()).map(PathBuf::from);
         let (own, dir) = match self {
+            Client::Bazel => return set("HOME"),
             Client::Cargo => ("CARGO_HOME", ".cargo"),
             Client::Gradle => ("GRADLE_USER_HOME", ".gradle"),
         };
-        let set = |name| std::env::var_os(name).filter(|value| !value.is_empty()).map(PathBuf::from);
         set(own).or_else(|| Some(set("HOME")?.join(dir)))
     }
 
@@ -93,6 +111,7 @@ impl Client {
             // cargo reads the old name if both are there.
             Client::Cargo => &["config", "config.toml"],
             Client::Gradle => &["init.d/muztazh.init.gradle"],
+            Client::Bazel => &[".bazelrc"],
         };
         names.iter().map(|name| home.join(name)).collect()
     }
@@ -103,7 +122,13 @@ impl Client {
         let path = files.iter().find(|path| path.is_file()).or(files.last()).cloned().unwrap_or(last);
         let dir = path.parent().unwrap_or(home);
         std::fs::create_dir_all(dir).map_err(|error| format!("{}: {error}", dir.display()))?;
+        // Before what names it.
+        let rules = dir.join(".bazel-muztazh.cfg");
+        if let Client::Bazel = self {
+            change(&rules, |_| Ok(BAZEL.replace("URL", url)))?;
+        }
         change(&path, |text| match self {
+            Client::Bazel => Ok(added(&without(text)?, &bazel(url, &rules)?)),
             Client::Cargo => with(&without(text)?, url),
             Client::Gradle => Ok(GRADLE.to_owned()),
         })?;
@@ -116,7 +141,7 @@ impl Client {
         for path in self.files(home).into_iter().filter(|path| path.exists()) {
             let mut is_changed = true;
             match self {
-                Client::Cargo => change(&path, |text| {
+                Client::Bazel | Client::Cargo => change(&path, |text| {
                     let rest = without(text)?;
                     is_changed = rest != text;
                     Ok(rest)
@@ -161,6 +186,30 @@ fn cargo(url: &str) -> String {
     )
 }
 
+/// What sends Bazel to muztazh. It asks this program for the token each time, so that no file has it.
+fn bazel(url: &str, rules: &Path) -> Result<String, String> {
+    let program = std::env::current_exe().map_err(|error| format!("where this program is: {error}"))?;
+    let host = url.parse::<Uri>().ok().and_then(|url| url.host().map(ToOwned::to_owned)).unwrap_or_default();
+    let quoted = |path: &Path| match path.to_str() {
+        Some(text) if !text.contains(['"', '\\', '\n']) => Ok(text.to_owned()),
+        _ => Err(format!("{}: Bazel's configuration can't name that", path.display())),
+    };
+    Ok(format!(
+        "{BEGIN}: written by `muztazh setup bazel`, which takes all of it out again\n\
+         common \"--downloader_config={}\"\n\
+         common \"--credential_helper={host}={}\"\n\
+         {END}\n",
+        quoted(rules)?,
+        quoted(&program)?
+    ))
+}
+
+/// A text with another one at its end, on lines of its own.
+fn added(text: &str, more: &str) -> String {
+    let gap = if text.is_empty() || text.ends_with('\n') { "" } else { "\n" };
+    format!("{text}{gap}{more}")
+}
+
 /// cargo's configuration, or what is wrong with it. Never a line of it: it may have a token.
 fn parsed(text: &str) -> Result<toml::Table, String> {
     text.trim_start_matches('\u{feff}').parse().map_err(|error: toml::de::Error| {
@@ -177,8 +226,7 @@ fn with(text: &str, url: &str) -> Result<String, String> {
             return Err(format!("it sets {table}.{name} already: take that out first"));
         }
     }
-    let gap = if text.is_empty() || text.ends_with('\n') { "" } else { "\n" };
-    let new = format!("{text}{gap}{}", cargo(url));
+    let new = added(text, &cargo(url));
     // `source = { mine = … }` can't be added to further down.
     parsed(&new).map_err(|_| "nothing can be added to its `source` or `registries`: write them as [source.NAME]".to_owned())?;
     Ok(new)

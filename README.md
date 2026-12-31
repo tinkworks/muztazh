@@ -106,6 +106,7 @@ within 30 hours of its release, but in April 2026 that copy stood still for 3 we
 
 ```bash
 export MUZTAZH_URL=https://ADDRESS MUZTAZH_TOKEN=...
+muztazh setup bazel
 muztazh setup cargo
 muztazh setup gradle
 ```
@@ -153,26 +154,15 @@ For anything else, the addresses are `/maven/central/`, `/maven/google/` and `/m
 
 ### With Bazel
 
-Put this into `muztazh.cfg`, with your address, and `common --downloader_config=muztazh.cfg` into `.bazelrc`:
+`muztazh setup bazel` puts a block into `~/.bazelrc`, which every project of this user reads, and the addresses that it
+rewrites into `~/.bazel-muztazh.cfg` beside it. Bazel then gets from muztazh its registry of modules, releases and
+archives of GitHub, crates, Gradle's distributions and Maven's files. It needs Bazel 7 or later: that asks this program
+for the token each time (a credential helper), so no file has it. If the program is moved, run `setup` again.
 
-```
-rewrite bcr.bazel.build/(.*) https://ADDRESS/download/bcr.bazel.build/$1
-rewrite (mirror|releases).bazel.build/(.*) https://ADDRESS/download/$1.bazel.build/$2
-rewrite github.com/([^/]+/[^/]+/(?:releases/download|archive(?!/refs/heads))/.*) https://ADDRESS/download/github.com/$1
-rewrite services.gradle.org/(distributions/.*) https://ADDRESS/download/services.gradle.org/$1
-rewrite static.crates.io/crates/([^/]+)/([^/]+)/download https://ADDRESS/cargo/crates/$1/$1-$2.crate
-rewrite static.crates.io/crates/([^/]+)/([^/]+\.crate) https://ADDRESS/cargo/crates/$1/$2
-rewrite repo1?.maven(?:.apache)?.org/maven2/(.*) https://ADDRESS/maven/central/$1
-rewrite maven.google.com/(.*) https://ADDRESS/maven/google/$1
-rewrite dl.google.com/dl/android/maven2/(.*) https://ADDRESS/maven/google/$1
-rewrite plugins.gradle.org/m2/(.*) https://ADDRESS/maven/gradle-plugins/$1
-```
-
-The token goes into `~/.netrc`, as `machine ADDRESS login token password TOKEN`.
-
-With these lines Bazel asks only muztazh. With a second line for the same addresses, as
-`rewrite github.com/(.*) github.com/$1` after the third, it goes on to the public address whenever muztazh has no file for
-it: in an outage, and also for a release that is held, or a branch.
+Bazel asks only muztazh for these. To have it go on to the public address whenever muztazh has no file for it, in an
+outage, and also for a release that is held or a branch, copy the file, add a second line for the same addresses, as
+`rewrite github.com/(.*) github.com/$1` after the one for GitHub, and name the copy in the project's `.bazelrc`:
+`common --downloader_config=FILE`.
 
 ### Plain downloads
 

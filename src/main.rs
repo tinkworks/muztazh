@@ -29,6 +29,9 @@ enum Command {
     /// Give out and withdraw the tokens in a file, which the Worker reads from R2 within seconds
     #[command(subcommand)]
     Token(Token),
+    /// What Bazel runs for the token of an address: <https://github.com/EngFlow/credential-helper-spec>
+    #[command(hide = true)]
+    Get,
 }
 
 #[derive(Subcommand)]
@@ -80,6 +83,12 @@ fn token(command: Token) -> Result<(), String> {
 
 #[derive(Subcommand)]
 enum Setup {
+    /// Write into `.bazelrc` that Bazel's downloads come from `$MUZTAZH_URL`, with `$MUZTAZH_TOKEN`. For Bazel 7 or later
+    Bazel {
+        /// The directory of `.bazelrc` [default: `~`]
+        #[arg(long)]
+        home: Option<PathBuf>,
+    },
     /// Write into cargo's configuration that crates come from muztazh, with `$MUZTAZH_TOKEN`
     Cargo {
         /// cargo's directory [default: `$CARGO_HOME`, or `~/.cargo`]
@@ -98,6 +107,7 @@ enum Setup {
 /// because muztazh is down, or because it is one for a stranger's pull request, which gets no token.
 fn set_up(client: Setup) -> Result<(), String> {
     let (client, home) = match client {
+        Setup::Bazel { home } => (Client::Bazel, home),
         Setup::Cargo { home } => (Client::Cargo, home),
         Setup::Gradle { home } => (Client::Gradle, home),
     };
@@ -142,10 +152,22 @@ fn turn_off(client: Client, home: &Path, why: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// Bazel runs this only for the host in its configuration, which `setup` wrote.
+fn get() -> Result<(), String> {
+    let token = std::env::var("MUZTAZH_TOKEN").unwrap_or_default();
+    if token.is_empty() {
+        return Err("no token in MUZTAZH_TOKEN".to_owned());
+    }
+    let token = setup::token(&token)?;
+    println!("{}", serde_json::json!({ "headers": { "Authorization": [format!("Bearer {token}")] } }));
+    Ok(())
+}
+
 fn main() -> ExitCode {
     ended(match Cli::parse().command {
         Command::Setup(client) => set_up(client),
         Command::Token(command) => token(command),
+        Command::Get => get(),
     })
 }
 
