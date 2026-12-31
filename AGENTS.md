@@ -17,7 +17,7 @@ Fetches packages from public registries once, checks them, and serves them to ev
 - Never print a token, nor the line of a file that may hold one.
 - A new dependency needs a reason: `default-features = false`, only the features used, one version
   of every crate (`deny.toml`).
-- Rust only: no shell, Python or Groovy files. What a client reads only in its own language, like Gradle's init script,
+- Rust only: no shell, Python or Groovy files. What a client reads only in its own language, like Gradle's init script or Bazel's addresses,
   is written by `muztazh setup`. Where a script seems needed, build a tool in Rust. `scripts/` is the template's, and is
   to go the same way.
 - No `unsafe`.

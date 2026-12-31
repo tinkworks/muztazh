@@ -106,6 +106,7 @@ within 30 hours of its release, but in April 2026 that copy stood still for 3 we
 
 ```bash
 export MUZTAZH_URL=https://ADDRESS MUZTAZH_TOKEN=...
+muztazh setup bazel
 muztazh setup cargo
 muztazh setup gradle
 ```
@@ -153,26 +154,23 @@ For anything else, the addresses are `/maven/central/`, `/maven/google/` and `/m
 
 ### With Bazel
 
-Put this into `muztazh.cfg`, with your address, and `common --downloader_config=muztazh.cfg` into `.bazelrc`:
+`muztazh setup bazel` puts a block into `~/.bazelrc`, which every project of this user reads, and the addresses that it
+rewrites into `~/.bazel-muztazh.cfg` beside it. Bazel then gets from muztazh its registry of modules, releases and
+archives of GitHub, crates, Gradle's distributions and Maven's files. It needs Bazel 7 or later.
 
-```
-rewrite bcr.bazel.build/(.*) https://ADDRESS/download/bcr.bazel.build/$1
-rewrite (mirror|releases).bazel.build/(.*) https://ADDRESS/download/$1.bazel.build/$2
-rewrite github.com/([^/]+/[^/]+/(?:releases/download|archive(?!/refs/heads))/.*) https://ADDRESS/download/github.com/$1
-rewrite services.gradle.org/(distributions/.*) https://ADDRESS/download/services.gradle.org/$1
-rewrite static.crates.io/crates/([^/]+)/([^/]+)/download https://ADDRESS/cargo/crates/$1/$1-$2.crate
-rewrite static.crates.io/crates/([^/]+)/([^/]+\.crate) https://ADDRESS/cargo/crates/$1/$2
-rewrite repo1?.maven(?:.apache)?.org/maven2/(.*) https://ADDRESS/maven/central/$1
-rewrite maven.google.com/(.*) https://ADDRESS/maven/google/$1
-rewrite dl.google.com/dl/android/maven2/(.*) https://ADDRESS/maven/google/$1
-rewrite plugins.gradle.org/m2/(.*) https://ADDRESS/maven/gradle-plugins/$1
-```
+No file has the token: Bazel asks this program for it, and keeps the answer for half an hour. After a new token, `bazel
+shutdown` makes it ask again. If the program is moved, run `setup` again.
 
-The token goes into `~/.netrc`, as `machine ADDRESS login token password TOKEN`.
+Bazel uses one such file of addresses, and takes `~/.bazelrc` after the project's own. So a `--downloader_config` in a
+project's `.bazelrc` doesn't count any more. One on the command line does, and one below the block in `~/.bazelrc`.
 
-With these lines Bazel asks only muztazh. With a second line for the same addresses, as
-`rewrite github.com/(.*) github.com/$1` after the third, it goes on to the public address whenever muztazh has no file for
-it: in an outage, and also for a release that is held, or a branch.
+Bazel asks only muztazh for these addresses. To have it go on to the public ones whenever muztazh has no file for it, in an
+outage, and also for a release that is held or a branch, copy `~/.bazel-muztazh.cfg`, add a second line for the same
+addresses, as `rewrite github.com/(.*) github.com/$1` after the one for GitHub, and name the copy below the block:
+`common --experimental_downloader_config=FILE`. Leave the line for `bcr.bazel.build` out of the copy: for its registry
+Bazel 7 and 8 ask only the first address, and 9.4 tries that one for minutes before it goes on to the next.
+
+From 8.2 on Bazel says that the option's name is deprecated. Versions before that know no other.
 
 ### Plain downloads
 
