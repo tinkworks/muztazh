@@ -7,7 +7,7 @@ default-members = [".", "tokens", "worker", "worker-build"]
 # One for all crates. The `=` below moves with it.
 version = "0.1.1"
 edition = "2024"
-rust-version = "1.100"
+rust-version = "1.101"
 license = "FSL-1.1-ALv2"
 repository = "https://github.com/tinkworks/muztazh"
 

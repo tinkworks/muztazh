@@ -9,7 +9,7 @@ are planned ([docs/design.md](docs/design.md)).
 
 The command `muztazh` makes tokens and sets up clients. Each [release](https://github.com/tinkworks/muztazh/releases) has
 it for Linux (x86-64 and ARM, linked with musl) and for Macs with Apple's processors, as
-`muztazh-<target>-v<version>.tar.gz` with a `.sha256` beside it. Or build it, with Rust 1.100 or later:
+`muztazh-<target>-v<version>.tar.gz` with a `.sha256` beside it. Or build it, with Rust 1.101 or later:
 
 ```bash
 cargo install --locked muztazh
