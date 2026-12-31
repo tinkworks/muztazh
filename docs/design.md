@@ -234,7 +234,7 @@ A private package name must never be looked up on a public registry, where a str
 | Client | Setting |
 | --- | --- |
 | cargo | `muztazh setup cargo` writes `source.crates-io.replace-with` into `~/.cargo/config.toml`. Lockfiles don't change (tested) |
-| Bazel | `muztazh setup bazel`: `--downloader_config` with `rewrite` lines, and `muztazh` as the `--credential_helper` for the token (README; the lines were tested by hand with Bazel 9.4.0, with every other host blocked, and the command not yet) |
+| Bazel | `muztazh setup bazel`: `--downloader_config` with `rewrite` lines, and `muztazh` as the `--credential_helper` for the token (README; tested by hand on 2026-12-31 with Bazel 7.0.0, 8.4.2 and 9.4.0: with every other host blocked, without a token, with a wrong one, and with the public addresses as second lines, also while nothing answered at the first) |
 | Gradle | `muztazh setup gradle` writes an init script into `~/.gradle/init.d` that replaces the repositories' addresses (tested) |
 | uv | `UV_DEFAULT_INDEX`, and `~/.netrc`. Its lockfile records the index's address: to be tested before promising no change |
 | npm | `registry=` in `~/.npmrc` |

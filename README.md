@@ -167,8 +167,10 @@ project's `.bazelrc` doesn't count any more. One on the command line does, and o
 Bazel asks only muztazh for these addresses. To have it go on to the public ones whenever muztazh has no file for it, in an
 outage, and also for a release that is held or a branch, copy `~/.bazel-muztazh.cfg`, add a second line for the same
 addresses, as `rewrite github.com/(.*) github.com/$1` after the one for GitHub, and name the copy below the block:
-`common --experimental_downloader_config=FILE`. Before Bazel 9.4 leave the line for `bcr.bazel.build` out of the copy: for its
-registry such a Bazel asks only the first address, so it has to be the public one.
+`common --experimental_downloader_config=FILE`. Leave the line for `bcr.bazel.build` out of the copy: for its registry
+Bazel 7 and 8 ask only the first address, and 9.4 tries that one for minutes before it goes on to the next.
+
+From 8.2 on Bazel says that the option's name is deprecated. Versions before that know no other.
 
 ### Plain downloads
 
