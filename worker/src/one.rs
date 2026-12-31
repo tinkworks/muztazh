@@ -156,8 +156,14 @@ impl Inner {
         let (place, storage) = (if number % 2 == 0 { "even" } else { "odd" }, self.state.storage());
         // While storage is asked, no other request of this object goes on, so that two can't make a key each.
         let kept = storage.get(place).await?.as_string().unwrap_or_default();
-        if let Some((_, key)) = kept.split_once(' ').filter(|(of, _)| *of == day) {
-            return text(200, key);
+        if let Some((of, key)) = kept.split_once(' ') {
+            if of == day {
+                return text(200, key);
+            }
+            // By a clock that is wrong. Its tokens would end those that are good.
+            if of.parse::<u64>().is_ok_and(|of| of > number) {
+                return text(404, "that day is over\n");
+            }
         }
         let key = job::new_key();
         storage.put(place, &format!("{day} {key}")).await?;

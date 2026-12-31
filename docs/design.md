@@ -116,8 +116,9 @@ after another, so without it one that is down would stop them all.
   repository a job is of (OpenID Connect). `muztazh setup` sends it to `/token`. The Worker checks GitHub's signature,
   that the proof is for its own address and for now, and that the list names the repository and its owner's number. The
   token says whose it is and until when, 6 hours later, and has the Worker's signature (HMAC-SHA256), so nothing is kept
-  of it. The key is a new one for each day. A Durable Object makes it and keeps it, not R2, and nobody else ever has it.
-  A repository that is taken off the list is refused with the tokens it has.
+  of it. The key is a new one for each day. A Durable Object makes it and keeps it, not R2, and no path leads to it.
+  A repository that is taken off the list is refused with the tokens it has. The owner's number is only checked when a
+  token is given out: after a change of it, tokens of the owner before are good until they end.
 - **Everything else that uses muztazh has a token with a last day**: every builder and every machine its own. A
   token has a name and a last day, is shown once, and is withdrawn alone (`muztazh token`). The log names the client of
   every request.
