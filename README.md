@@ -178,7 +178,7 @@ From 8.2 on Bazel says that the option's name is deprecated. Versions before tha
 
 | Host | What |
 | --- | --- |
-| `bcr.bazel.build` | Bazel's registry of modules. All of it is checked after 5 minutes, like an index |
+| `bcr.bazel.build` | Bazel's registry of modules. Which versions a module has is checked after 5 minutes, like an index, and what it says of one version after a day |
 | `mirror.bazel.build`, `releases.bazel.build` | all files |
 | `github.com` | `OWNER/REPO/releases/download/TAG/FILE`, and `OWNER/REPO/archive/…` as `.tar.gz` or `.zip`, of a tag, or of a commit by its number. A branch, or `HEAD`, is a 403 that says so: it changes |
 | `services.gradle.org` | `distributions/FILE` |

@@ -200,7 +200,8 @@ impl Inner {
     /// Sees to it that something is in R2, if there is such a thing. Says where it is, and for how many milliseconds that
     /// is good.
     async fn see_to(self: &Rc<Self>, asked: Asked, now_please: bool) -> Result<(Is, Source, f64), Fail> {
-        let (ttl, stale) = (self.env.seconds("INDEX_SECONDS", 300.0)?, self.env.seconds("STALE_SECONDS", 7.0 * 24.0 * 3600.0)?);
+        let ttl = if asked.is_settled() { ("SETTLED_SECONDS", DAY) } else { ("INDEX_SECONDS", 300.0) };
+        let (ttl, stale) = (self.env.seconds(ttl.0, ttl.1)?, self.env.seconds("STALE_SECONDS", 7.0 * DAY)?);
         let gone = self.env.seconds("MISSING_SECONDS", DAY)?;
         let note = self.note().await?;
         // Whether a file is here, only R2 says: nobody asks while it is.
