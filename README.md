@@ -139,8 +139,8 @@ about crates.io already, that is an error, and the file isn't changed. It needs 
 
 cargo keeps the crates of each registry in a folder of its own, and builds a dependency again when its folder changes. So
 the first build after `setup` compiles all of them, and so does the first one back on crates.io, as in an outage. A CI job
-that restores a `target` saved by another one needs both to use the same registry, and one that restores all its crates
-too gains nothing from muztazh.
+that restores a `target` saved by another one needs both to use the same registry. One that restores all its crates too
+gains nothing from muztazh, and loses time if they were saved from crates.io: cargo gets and builds them all again.
 
 What asks crates.io itself has to name it now: `cargo publish --registry crates-io`, and so for `search`, `info`,
 `login` and `owner`.
