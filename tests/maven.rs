@@ -26,6 +26,8 @@ const JAR_TEXT: &str = "no real jar, and Gradle doesn't look";
 
 /// How the plugin portal names Central. Nobody is there: it is a copy that is asked.
 const CENTRAL: &str = "https://central.invalid/maven2";
+/// For Java that lives for one small build: compiled quickly, not well, and with one thread to clean up.
+const JVM: &str = "-Xmx512m -XX:MaxMetaspaceSize=384m -XX:TieredStopAtLevel=1 -XX:+UseSerialGC";
 
 fn sha1(bytes: &str) -> String {
     format!("{:x}", Sha1::digest(bytes))
@@ -179,11 +181,11 @@ impl World {
             .current_dir(&app)
             .env("GRADLE_USER_HOME", &home)
             // The same settings as the client process, or it starts a second one to run the build.
-            .env("JAVA_OPTS", "-Xmx512m -XX:MaxMetaspaceSize=384m")
+            .env("JAVA_OPTS", JVM)
             .env("MUZTAZH_URL", format!("http://{}", worker.muztazh.address))
             .env("MUZTAZH_TOKEN", &worker.token)
             .env_remove("GRADLE_OPTS");
-        std::fs::write(home.join("gradle.properties"), "org.gradle.jvmargs=-Xmx512m -XX:MaxMetaspaceSize=384m\n").unwrap();
+        std::fs::write(home.join("gradle.properties"), format!("org.gradle.jvmargs={JVM}\n")).unwrap();
         (command.output().expect("run gradle: install it, or name it in $GRADLE"), app.join("got/tiny-1.0.jar"))
     }
 }
