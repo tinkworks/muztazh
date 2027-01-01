@@ -69,6 +69,9 @@ extern "C" {
     pub(crate) type Context;
     #[wasm_bindgen(method, getter)]
     pub(crate) fn exports(this: &Context) -> Exports;
+    /// For 30 seconds after the answer at most.
+    #[wasm_bindgen(method, js_name = waitUntil)]
+    pub(crate) fn go_on(this: &Context, work: &Promise);
     pub(crate) type Exports;
     #[wasm_bindgen(method, getter, js_name = Packages)]
     pub(crate) fn packages(this: &Exports) -> Service;

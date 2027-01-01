@@ -95,11 +95,19 @@ impl Registry {
         self.state.0.lock().unwrap().asked.len()
     }
 
+    /// Waits until this many requests came, for any path.
+    pub(crate) fn wait_for(&self, count: usize) {
+        let limit = std::time::Duration::from_secs(20);
+        let (state, late) = self.state.1.wait_timeout_while(self.state.0.lock().unwrap(), limit, |s| s.asked.len() < count).unwrap();
+        assert!(!late.timed_out(), "{:?}", state.asked);
+    }
+
     fn serve(&self, mut stream: TcpStream) {
         let Some((path, headers)) = head(&stream) else { return };
         let (found, mood) = {
             let mut state = self.state.0.lock().unwrap();
             state.asked.push(path.clone());
+            self.state.1.notify_all();
             let state = self.state.1.wait_while(state, |s| s.held).unwrap();
             (state.files.get(&path).cloned(), state.mood)
         };
