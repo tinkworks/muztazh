@@ -77,6 +77,9 @@ client ──> answer ──> Cloudflare's cache ──> packages ──> R2
   is looked up in the index here, and the answer is good for 5 minutes. After them, for as long as versions are held,
   Cloudflare's cache answers with the old file while it asks again: another file of that version would be held, so nobody wants
   it yet. Not so for a crate with a line on the `let-through` list, nor for a version that is itself newer than the hold.
+  A version that is taken back may be given out for 3 days more by its name; by its hash it is for ever. A publisher on
+  the list isn't looked for here: if theirs is deleted and published again, each of Cloudflare's places may give out the old
+  file once, and Bazel refuses it by its hash.
 - **Two versions run side by side during a deploy**, and a Durable Object may keep the old code for 5 minutes after it. The
   new version's requests reach objects of the old one and the other way round, so what they say to each other, and what is
   kept in R2, must be understood by the version before too. What changes that takes two deploys.

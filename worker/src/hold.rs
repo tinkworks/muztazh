@@ -160,8 +160,9 @@ impl Hold {
         MEANWHILE.min(self.milliseconds / 1000.0)
     }
 
-    /// The same for the file of a crate's version that was published then: for as long as versions are held. Not if what is
-    /// new may be let through at once.
+    /// The same for the file of a crate's version that was published then: for as long as versions are held. Not if the list may
+    /// have a line on the crate. A publisher on the list isn't looked for: one old file is given out then if theirs was deleted and
+    /// published again, and who asked for it knows its hash.
     pub(crate) fn meanwhile_file(&self, name: &str, published: Option<&str>) -> f64 {
         let is_old = published.is_some_and(|published| !self.is_new(published));
         if is_old && !self.names_crate(name) { self.milliseconds / 1000.0 } else { 0.0 }

@@ -798,13 +798,17 @@ fn a_version_published_again_is_another_file() {
 #[test]
 fn a_version_published_again_before_it_was_fetched_is_found_by_its_name() {
     let world = world("again-unfetched");
+    world.registry.put(INDEX, index_of(&[("1.0.0", &world.file, -9)]));
     let worker = world.worker(&[]);
     assert_eq!(worker.get(ASK_INDEX).status, 200);
     world.registry.put(FILE, "again");
     // The registry's own index doesn't have it yet.
     assert_eq!(worker.get(ASK_VERSION).status, 502);
     world.registry.put(INDEX, index(&[("1.0.0", b"again")]));
-    assert_eq!(worker.get(ASK_VERSION).body, b"again");
+    let again = worker.get(ASK_VERSION);
+    assert_eq!(again.body, b"again");
+    // Of the old one it was known how long it does, and not of this one.
+    assert_eq!(again.header("x-keep"), "200 public, max-age=300, must-revalidate");
 }
 
 #[test]
