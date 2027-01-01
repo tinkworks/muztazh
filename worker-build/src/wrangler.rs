@@ -97,7 +97,9 @@ fn not_started(error: &std::io::Error) -> String {
 
 /// From what `wrangler whoami` said. It doesn't always fail when nobody is signed in.
 fn signed_in(said: &str) -> Result<(), String> {
-    if said.to_lowercase().contains("not authenticated") {
+    // Not "not logged in": it says that too when it can't reach who would know.
+    let said = said.to_lowercase();
+    if said.contains("not authenticated") || said.contains("token has expired and could not be refreshed, and") {
         return Err("`wrangler` isn't signed in to Cloudflare: run `wrangler login`, or set CLOUDFLARE_API_TOKEN".to_owned());
     }
     Ok(())
@@ -335,8 +337,13 @@ mod tests {
     fn a_missing_or_signed_out_wrangler_is_named_with_what_to_do() {
         let missing = not_started(&std::io::Error::from(std::io::ErrorKind::NotFound));
         assert!(missing.contains("no `wrangler` on the PATH: install it"), "{missing}");
-        let out = signed_in("You are not authenticated. Please run `wrangler login`.\n").unwrap_err();
-        assert!(out.contains("run `wrangler login`, or set CLOUDFLARE_API_TOKEN"), "{out}");
+        for said in [
+            "You are not authenticated. Please run `wrangler login`.\n",
+            "Not logged in. Your auth token has expired and could not be refreshed, and\n",
+        ] {
+            let out = signed_in(said).unwrap_err();
+            assert!(out.contains("run `wrangler login`, or set CLOUDFLARE_API_TOKEN"), "{out}");
+        }
         assert!(signed_in("You are logged in with an API Token.\n").is_ok());
     }
 

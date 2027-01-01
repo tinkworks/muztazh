@@ -56,9 +56,10 @@ fn deploy(address: &str) -> Result<String, String> {
     }
     let token = std::env::var("MUZTAZH_TOKEN").ok().filter(|token| !token.is_empty());
     let mut cloudflare = Wrangler::new(worker(), address.to_owned(), token);
-    // Before the minutes that packing takes.
-    cloudflare.can_deploy()?;
     let commit = commit_of_main()?;
+    // Before the minutes that packing takes.
+    deploy::say("asking wrangler who is signed in");
+    cloudflare.can_deploy()?;
     pack()?;
     deploy::roll_out(&mut cloudflare, &format!("main {commit}")).map(|new| format!("{new}: deployed, from {commit}"))
 }
