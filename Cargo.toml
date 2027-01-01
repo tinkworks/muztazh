@@ -79,6 +79,11 @@ debug = "line-tables-only"
 [profile.dev.package."*"]
 debug = false
 
+# The tests' R2 makes the sum of a file each time it is asked for, and without this 40 who ask for 7 MB at once take 9 seconds.
+[profile.dev.package.sha2]
+opt-level = 3
+debug = false
+
 [profile.ci]
 inherits = "dev"
 debug = false
