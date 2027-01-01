@@ -10,7 +10,7 @@ use std::rc::Rc;
 use futures_util::future::{FutureExt as _, LocalBoxFuture, Shared, join_all};
 use js_sys::{Object, Promise, Reflect, Uint8Array};
 use wasm_bindgen::prelude::*;
-use wasm_bindgen_futures::future_to_promise;
+use wasm_bindgen_futures::{JsFuture, future_to_promise};
 use web_sys::{Request, Response, Url, console};
 
 use crate::answer::{IS, SECONDS, X_CACHE, nothing, text};
@@ -251,7 +251,7 @@ impl Inner {
     /// `is_first` if a file is waited for.
     async fn find_out(self: &Rc<Self>, name: &str, wanted: &[(String, String)], is_first: bool) -> Result<(), Fail> {
         // The first time it may be a question of somebody else's that is waited for.
-        for _ in 0..3 {
+        for round in 0..3 {
             let known = self.publishers().await?;
             let missing: Vec<_> = wanted.iter().filter(|(_, sha256)| known.of(sha256).is_none()).take(MOST).cloned().collect();
             if missing.is_empty() || now() < self.rest_who.get() {
@@ -262,7 +262,13 @@ impl Inner {
                 // If that fails the question comes as late as it would have, and who waits is told.
                 let _ = self.env.ask_one(TURN, &format!("{HURRY}{name}")).await;
             }
-            asking.unwrap_or_else(|| self.ask_who(name.to_owned(), missing, is_first)).await?;
+            let is_others = asking.is_some();
+            let got = asking.unwrap_or_else(|| self.ask_who(name.to_owned(), missing, is_first)).await;
+            // An index is turned away where a file is still let in. If crates.io itself failed, it is left alone.
+            if got.is_err() && is_first && is_others && round < 2 && now() >= self.rest_who.get() {
+                continue;
+            }
+            got?;
         }
         Ok(())
     }
@@ -303,10 +309,15 @@ impl Inner {
     /// Waits until crates.io may be asked about this crate.
     async fn take_turn(&self, name: &str, is_first: bool) -> Result<(), Fail> {
         let turn = format!("{}{name}", if is_first { FIRST } else { LATER });
-        if self.env.ask_one(TURN, &turn).await?.status() == 204 {
-            return Ok(());
+        let said = self.env.ask_one(TURN, &turn).await?;
+        match said.status() {
+            204 => Ok(()),
+            503 => Err(Fail::Upstream(format!("crates.io: who published {name}: too many questions are waiting"))),
+            status => {
+                let why = JsFuture::from(said.text()?).await?.as_string().unwrap_or_default();
+                Err(Fail::Internal(format!("the turn of {name}: {status} {}", why.trim_end())))
+            }
         }
-        Err(Fail::Upstream(format!("crates.io: who published {name}: too many questions are waiting")))
     }
 
     /// Returns whether crates.io knew all of them.

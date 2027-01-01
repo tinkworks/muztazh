@@ -12,6 +12,9 @@ pub(crate) const HURRY: &str = "?hurry=";
 const APART: f64 = 1_100.0;
 /// Seconds one may wait for its turn. That is enough for over 100.
 pub(crate) const LONGEST: f64 = 120.0;
+/// How many may wait in all, so that the object that has the line can still answer: each that waits asks again every second,
+/// and is looked for among all. An index isn't let in behind more than get their turn in time.
+const MOST: usize = 1_000;
 /// After this long without a word, whoever waited is gone. They ask again after `APART` at most.
 const GONE: f64 = 5_000.0;
 /// And after this at least: the one whose turn it is may not have been here yet.
@@ -43,11 +46,15 @@ pub(crate) struct Line {
 impl Line {
     /// Whether it is this crate's turn at this time, if it may wait for so many milliseconds.
     pub(crate) fn ask(&mut self, name: &str, is_first: bool, longest: f64, now: f64) -> Turn {
+        // First, or a line full of those who are gone would let nobody in.
+        self.waiting.retain(|one| one.name == name || now - one.seen <= GONE);
+        #[expect(clippy::cast_precision_loss, reason = "never over a few thousand")]
+        let is_long = !is_first && self.waiting.len() as f64 * APART > longest || self.waiting.len() >= MOST;
         match self.waiting.iter_mut().find(|one| one.name == name) {
             Some(one) => (one.seen, one.is_first) = (now, one.is_first || is_first),
+            None if is_long => return Turn::TooLong,
             None => self.waiting.push(Waiting { name: name.to_owned(), is_first, since: now, seen: now }),
         }
-        self.waiting.retain(|one| now - one.seen <= GONE);
         let next = self.waiting.iter().position(|one| one.is_first).unwrap_or(0);
         let Some(at) = self.waiting.iter().position(|one| one.name == name) else { return Turn::TooLong };
         if at == next && now >= self.next {
@@ -115,8 +122,37 @@ mod tests {
     }
 
     #[test]
+    fn with_ten_thousand_new_crates_the_line_stays_short_and_files_get_in() {
+        let mut line = Line::default();
+        for (name, _) in names("index", 10_000, false) {
+            line.ask(&name, false, WAIT, 0.0);
+        }
+        // All that get their turn in 2 minutes.
+        assert_eq!(line.waiting.len(), 110);
+        assert_eq!(line.ask("index9999", false, WAIT, 1.0), Turn::TooLong);
+        for (name, _) in names("file", 10_000, true) {
+            line.ask(&name, true, WAIT, 1.0);
+        }
+        assert_eq!(line.waiting.len(), MOST);
+        assert_eq!(line.ask("file0", true, WAIT, APART), Turn::Now);
+        assert_ne!(line.ask("file9999", true, WAIT, APART), Turn::TooLong);
+    }
+
+    #[test]
+    fn a_line_full_of_those_who_are_gone_lets_others_in() {
+        let mut line = Line::default();
+        // The first has its turn at once.
+        for (name, _) in names("file", MOST + 1, true) {
+            line.ask(&name, true, WAIT, 0.0);
+        }
+        assert_eq!(line.ask("new", true, WAIT, 1.0), Turn::TooLong);
+        assert_eq!(line.ask("new", true, WAIT, GONE + 1.0), Turn::Now);
+        assert!(line.waiting.is_empty());
+    }
+
+    #[test]
     fn who_waits_too_long_is_told_and_the_others_go_on() {
-        let got = run(&mut Line::default(), &names("index", 200, false), 0.0);
+        let got = run(&mut Line::default(), &names("file", 200, true), 0.0);
         let turned_away = got.iter().filter(|(name, _)| name.starts_with("not ")).count();
         assert!((80..100).contains(&turned_away) && got.len() == 200, "{turned_away}");
     }

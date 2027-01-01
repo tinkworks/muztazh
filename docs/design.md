@@ -204,7 +204,8 @@ A version is let through 3 days after it was published, because most malicious r
     file: a version that is deleted and published again, maybe by somebody else, is another one.
   - crates.io allows one request a second. One Durable Object for all crates gives out the turns, 1.1 s apart. A file goes before
     the indexes, also when the question about its crate is in the line for an index already. One may be in the line for 2 minutes,
-    which is enough for over 100 crates, and may go on waiting after that. At first it was one line for all, a minute long, and files were turned away: cargo with 50
+    which is enough for over 100 crates, and may go on waiting after that. An index that wouldn't get its turn in that time isn't
+    let in, and nobody is when 1,000 wait, so that the object can still answer when thousands of crates are new. At first it was one line for all, a minute long, and files were turned away: cargo with 50
     new crates of ours, while 60 of others were in the line, failed after 11 seconds in one run and had them
     after 114 in another. Now it has them after 55, and 180 of ours after 207 (against a registry on the same Mac, 2027-01-01).
     A question goes on when its client has left: the next build needs the answer too.
