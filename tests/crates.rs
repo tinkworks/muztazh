@@ -143,6 +143,7 @@ fn an_index_is_checked_when_due_and_outlives_its_registry() {
     world.registry.mood(Mood::Down);
     let stale = worker.get(ASK_INDEX);
     assert_eq!((stale.status, stale.header("x-cache")), (200, "stale"));
+    assert_eq!(stale.header("x-keep"), "200 public, max-age=0, must-revalidate");
     // Tried twice, and then left alone for a while.
     assert_eq!((worker.get(ASK_INDEX).header("x-cache"), world.registry.asked(INDEX)), ("stale", 4));
     // A crate it never had is an error, not "no such crate": cargo must not think it is gone.
@@ -543,12 +544,24 @@ fn a_crate_is_named_whatever_its_capitals_and_while_the_list_cant_be_read() {
         if broken {
             worker.r2.break_one("let-through");
         }
-        worker.get(ASK_INDEX).header("cache-control").to_owned()
+        worker.get(ASK_INDEX).header("x-keep").to_owned()
     };
     for (list, broken) in [("cargo Tiny-Crate *\n", false), ("cargo Tiny-* *\n", false), ("", true)] {
-        assert_eq!(keep(list, broken), "private, max-age=300, must-revalidate", "{list:?}");
+        assert_eq!(keep(list, broken), "200 public, max-age=300, must-revalidate", "{list:?}");
     }
-    assert_eq!(keep("cargo Tiny *\n", false), "private, max-age=3600, stale-while-revalidate=43200");
+    assert_eq!(keep("cargo Tiny *\n", false), "200 public, max-age=3600, stale-while-revalidate=43200, stale-if-error=0");
+}
+
+/// Nobody waits for the new one then, but where what is new in it is wanted, or nobody knows.
+#[test]
+fn an_index_is_given_out_old_only_where_nobody_misses_what_is_new() {
+    let world = world("meanwhile");
+    let keep = |settings: &[(&str, &str)]| world.worker(settings).get(ASK_INDEX).header("x-keep").to_owned();
+    assert!(keep(&[("HOLD_SECONDS", "0")]).ends_with(", must-revalidate"));
+    // Never for longer than a version is held.
+    assert!(keep(&[("HOLD_SECONDS", "7200")]).ends_with(", stale-while-revalidate=7200, stale-if-error=0"));
+    world.registry.put(INDEX, index_of(&[("1.0.0", &world.file, -9), ("1.0.1", b"of today", 0)]));
+    assert_eq!(keep(&[]), "200 public, max-age=300, must-revalidate");
 }
 
 /// The index that cargo is shown may be an hour old. One that lets a file in may not.
@@ -679,7 +692,7 @@ fn what_cloudflares_cache_sees() {
     world.registry.put(INDEX, index(&[("1.0.0", &world.file), ("1.0.0+1", &world.file)]));
     for (ask, path, keep) in [
         (file.as_str(), file.as_str(), ("200 public, max-age=31536000", ", immutable")),
-        (ASK_INDEX, ASK_INDEX, ("200 public, max-age=", ", stale-while-revalidate=43200")),
+        (ASK_INDEX, ASK_INDEX, ("200 public, max-age=", ", stale-while-revalidate=43200, stale-if-error=0")),
         (version, "/cargo/crates/tiny-crate/tiny-crate-1.0.0+1.crate", ("200 public, max-age=", ", must-revalidate")),
     ] {
         // One entry for each file, whatever a client sends, and never with a token or a condition in it. Even for who says
@@ -697,17 +710,12 @@ fn what_cloudflares_cache_sees() {
 fn an_index_that_isnt_due_asks_nobody() {
     let world = world("not-due");
     let worker = world.worker(&[]);
-    assert_eq!(worker.get(ASK_INDEX).header("cache-control"), "private, max-age=3600, stale-while-revalidate=43200");
+    assert_eq!(worker.get(ASK_INDEX).header("cache-control"), "private, max-age=3600, must-revalidate");
     let second = worker.get(ASK_INDEX);
     assert_eq!((second.header("x-cache"), world.registry.asked(INDEX)), ("hit", 1));
     // For no longer than it is good, or two caches would keep it for twice the time.
-    let left: u32 = second
-        .header("cache-control")
-        .strip_prefix("private, max-age=")
-        .unwrap()
-        .trim_end_matches(", stale-while-revalidate=43200")
-        .parse()
-        .unwrap();
+    let left: u32 =
+        second.header("cache-control").strip_prefix("private, max-age=").unwrap().trim_end_matches(", must-revalidate").parse().unwrap();
     assert!((3500..=3600).contains(&left), "{left}");
 }
 

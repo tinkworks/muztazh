@@ -21,6 +21,9 @@ const FRESH: f64 = 60.0;
 const WAIT: u32 = 3_000;
 /// Seconds an index is good for.
 pub(crate) const INDEX: f64 = 300.0;
+/// Seconds that a crate's index may still be given out after that, while the new one is asked for: a night, so that the first
+/// build of a morning doesn't wait for hundreds of them.
+const MEANWHILE: f64 = 12.0 * 3600.0;
 /// Seconds a version is held.
 const HOLD: f64 = 3.0 * 24.0 * 3600.0;
 
@@ -149,6 +152,12 @@ impl Hold {
     /// The time of `is_new` in seconds since 1970.
     pub(crate) fn after(&self) -> f64 {
         (now() - self.milliseconds) / 1000.0
+    }
+
+    /// For how many seconds an old index does while the new one is asked for, if nobody misses what is new in it: that would be
+    /// held for longer.
+    pub(crate) fn meanwhile(&self) -> f64 {
+        MEANWHILE.min(self.milliseconds / 1000.0)
     }
 
     /// Whether something published then is so new that it may be held.

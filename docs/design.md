@@ -59,11 +59,13 @@ client ──> answer ──> Cloudflare's cache ──> packages ──> R2
   unmarked.
 - **A crate's index is good for an hour** if the `let-through` list has no line on the crate, nor on who published a
   version of it before: a version that comes out
-  meanwhile would be held for days anyway. For 12 hours more Cloudflare's cache may answer with the old one while it asks
-  for the new one (`stale-while-revalidate`), so that no build waits for the check: whoever asks next has the new one. Not
-  so an index with a held version in it, nor one from before its registry went down. With a line it is 5 minutes, as our own versions are wanted at once, and so
+  meanwhile would be held for days anyway. For 12 hours more, or as long as versions are held if that is less, Cloudflare's cache
+  answers with the old one while it asks for the new one (`stale-while-revalidate`), so that no build waits for the check.
+  Each of Cloudflare's places has a copy of its own, so that may be so once in each. After that, an error is an error
+  (`stale-if-error=0`). An index with a held version in it, or from before its registry went down, isn't given out old.
+  With a line it is 5 minutes, as our own versions are wanted at once, and so
   it is without the hold. While a version in it is held, the cache has the answer for 5 minutes only, so that a new line counts
-  soon. A version that is yanked or deleted is seen to be so an hour later, or at the second look if nobody asked for hours, and 13 hours later at most. Before a file is
+  soon. A version that is yanked or deleted is seen to be so 13 hours later at most, and mostly within one. Before a file is
   fetched for the first time, an index older than 5 minutes is checked again.
 - **What Bazel's registry says of one version of a module** is good for a day. A build without a cache of its own asks for
   hundreds of these small files, many of them only once another has come, so each wait counts. The

@@ -38,8 +38,8 @@ struct Current {
     source: String,
     /// Who published versions of a crate, as far as that is known.
     by: Publishers,
-    /// Whether it may be given out old while a new one is asked for.
-    may_be_old: bool,
+    /// For how many seconds more it may be given out while the new one is asked for.
+    meanwhile: f64,
 }
 
 /// Milliseconds until an answer has to begin. Clients give up after about 30 seconds, and the list
@@ -118,11 +118,10 @@ const GZIP: &str = "application/gzip";
 /// An index file, with the versions marked that are held. Who published them is asked meanwhile, for the next answer: a
 /// build asks for hundreds of indexes, and what is new in most of them is somebody else's.
 async fn crate_index(env: &Env, context: &Context, head: bool, name: &str, found: Current) -> Result<Response, Fail> {
-    let Current { kept: found, seconds, source, by, may_be_old } = found;
+    let Current { kept: found, seconds, source, by, meanwhile } = found;
     let hold = Hold::now(env).await?.filter(|hold| found.note(NEWEST).is_none_or(|newest| hold.is_new(&newest)));
     let etag = found.etag().trim_end_matches('"').to_owned();
-    let keep = |may_be_old: bool, seconds: &str| if may_be_old { for_now_and_meanwhile(seconds) } else { for_now(seconds) };
-    let Some(hold) = hold else { return Ok(kept(&found, "text/plain", &keep(may_be_old, &seconds), &source)?) };
+    let Some(hold) = hold else { return Ok(kept(&found, "text/plain", &for_now_and_meanwhile(&seconds, meanwhile), &source)?) };
     let mut text = content(&with_content(env, head, &index_key(name), found).await?).await?;
     let odd = |why: String| Fail::Internal(format!("the index of {name} in R2: {why}"));
     let is_held = |line: &cargo::Line| hold.has("cargo", &line.name, &line.vers, line.pubtime.as_deref());
@@ -149,7 +148,8 @@ async fn crate_index(env: &Env, context: &Context, head: bool, name: &str, found
     let seconds = if all_known { seconds } else { hold::at_most(&seconds, NOT_KNOWN) };
     // With others marked it is another file.
     let etag = format!("{etag}-{}\"", &sha256(&marked.join(" "))[..16]);
-    Ok(changed(&text, head, &etag, "text/plain", &keep(may_be_old && is_quiet && all_known, &seconds), &source)?)
+    let meanwhile = if is_quiet && all_known { meanwhile } else { 0.0 };
+    Ok(changed(&text, head, &etag, "text/plain", &for_now_and_meanwhile(&seconds, meanwhile), &source)?)
 }
 
 /// Who published the versions of a crate that a `publisher::query` names, as far as that is known after so many milliseconds.
@@ -336,9 +336,11 @@ async fn current_crate(env: &Env, head: bool, asked: &Asked, name: &str) -> Resu
     {
         new.seconds = good.less(&new.seconds);
     }
-    if let Found::Here(new) = &mut found {
-        // What is new in it would be held for days anyway.
-        new.may_be_old = hold.is_some() && !is_named && new.source != "stale";
+    if let (Found::Here(new), Some(hold)) = (&mut found, &hold)
+        && !is_named
+        && new.source != "stale"
+    {
+        new.meanwhile = hold.meanwhile();
     }
     Ok(found)
 }
@@ -358,7 +360,7 @@ async fn current_from(env: &Env, head: bool, asked: &Asked, key: &str, queries: 
             Is::In(repo) => return Ok(Found::In(repo, seconds, source)),
         }
         if let Some(kept) = find(env, head, key).await? {
-            return Ok(Found::Here(Current { kept, seconds, source, by, may_be_old: false }));
+            return Ok(Found::Here(Current { kept, seconds, source, by, meanwhile: 0.0 }));
         }
     }
     Err(Fail::Internal(format!("{key} is gone from R2")))

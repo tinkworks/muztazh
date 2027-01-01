@@ -157,7 +157,8 @@ wrangler r2 object put muztazh/let-through --remote --file FILE
 ```
 
 It counts after 6 minutes at most. A crate's index in the cache may be from before that version: it is used for an hour, and
-for 12 more until somebody asks, who still gets the old one. So if cargo doesn't see the version, ask again after a few seconds. That is so for the first version of a crate that muztazh sees from a publisher too, and the next ones come within
+for 12 more it is given out once more while the new one is fetched. So if cargo doesn't see the version, or a CI job with a
+lockfile that names it fails, run it again. That is so for the first version of a crate that muztazh sees from a publisher too, and the next ones come within
 6 minutes. Who published a version is asked only if it is held and a line names a publisher of crates, once, and one crate a
 second: crates.io allows no more. cargo doesn't wait for that: who asks first for an index with a new version of yours may not get
 that version yet, and it comes 10 seconds later, or with many new crates at once after a minute or more. Its file waits for the
@@ -255,7 +256,7 @@ From 8.2 on Bazel says that the option's name is deprecated. Versions before tha
 
 ### Where an answer came from
 
-Each has it in `x-cache`, and the log names it with the client: `edge` (Cloudflare's cache), `hit` (R2), `miss`
+Each has it in `x-cache`, and the log names it with the client: `edge` (Cloudflare's cache: an index may be 13 hours old), `hit` (R2), `miss`
 (fetched now), `checked` (it was in R2, and upstream says it is current) or `stale` (it was in R2, and upstream
 doesn't answer).
 

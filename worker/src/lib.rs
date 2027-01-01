@@ -30,7 +30,7 @@ use muztazh_tokens::{ASK_FOR_TOKEN, Tokens, Who, date, sha256, token};
 use wasm_bindgen::prelude::*;
 use web_sys::{Headers, Request, RequestInit, Response, ResponseInit, Url, console};
 
-use crate::answer::{X_CACHE, has_it, text};
+use crate::answer::{X_CACHE, for_client, has_it, text};
 use crate::asked::Asked;
 use crate::cloudflare::{Context, Env, now, within};
 use crate::fail::{Fail, said};
@@ -204,10 +204,9 @@ async fn pass_on(request: &Request, context: &Context, asked: &Asked) -> Result<
     let response = context.exports().packages().fetch(&format!("https://packages{}?{CACHE}", asked.path()), &how).await?;
 
     let headers = Headers::new_with_headers(&response.headers())?;
-    // The cache behind the check of the token may keep it for everyone. One between here and the client knows nothing of
-    // tokens.
+    // The cache behind the check of the token may keep it for everyone.
     if let Some(keep) = headers.get("cache-control")? {
-        headers.set("cache-control", &keep.replace("public", "private"))?;
+        headers.set("cache-control", &for_client(&keep))?;
     }
     // The word in it is from when the cache got it.
     if headers.get("cf-cache-status")?.is_some_and(|status| FROM_CACHE.contains(&status.as_str())) {

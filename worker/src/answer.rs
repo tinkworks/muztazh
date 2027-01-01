@@ -20,13 +20,22 @@ pub(crate) fn for_now(seconds: &str) -> String {
     format!("public, max-age={seconds}, must-revalidate")
 }
 
-/// Seconds after those that Cloudflare's cache may go on with an old index for, while it asks for the new one: a night, so
-/// that the first build of a morning doesn't wait for hundreds of them.
-const MEANWHILE: u32 = 12 * 3600;
+/// The same, but for so many seconds more Cloudflare's cache may go on with the old answer while it asks for the new one.
+/// After them it waits again, and an error is an error: without the last word it would go on with the old one then too.
+pub(crate) fn for_now_and_meanwhile(seconds: &str, meanwhile: f64) -> String {
+    if meanwhile < 1.0 {
+        return for_now(seconds);
+    }
+    format!("public, max-age={seconds}{MEANWHILE}{meanwhile:.0}, stale-if-error=0")
+}
 
-/// Of what changes, but where nobody misses what is new in it: who asks doesn't wait for it.
-pub(crate) fn for_now_and_meanwhile(seconds: &str) -> String {
-    format!("public, max-age={seconds}, stale-while-revalidate={MEANWHILE}")
+const MEANWHILE: &str = ", stale-while-revalidate=";
+
+/// What a client is told of that. A cache between here and there knows nothing of tokens, and would add its own time to
+/// Cloudflare's.
+pub(crate) fn for_client(keep: &str) -> String {
+    let keep = keep.replace("public", "private");
+    keep.split_once(MEANWHILE).map_or(keep.clone(), |(now, _)| format!("{now}, must-revalidate"))
 }
 
 /// Of a file that never changes.
