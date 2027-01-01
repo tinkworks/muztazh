@@ -118,6 +118,7 @@ impl World {
         let (index, files) = (format!("{}/index", self.registry.url), format!("{}/files", self.registry.url));
         let api = format!("{}/api", self.registry.url);
         let mut all = vec![("CARGO_INDEX", index.as_str()), ("CARGO_FILES", files.as_str()), ("CARGO_API", api.as_str())];
+        all.retain(|(name, _)| settings.iter().all(|(set, _)| set != name));
         all.extend(settings);
         Worker::start(&self.dir, &all)
     }

@@ -10,7 +10,7 @@ use support::worker::Worker;
 use support::world::{
     ASK_INDEX, ASK_VERSION, FILE, INDEX, KEPT_INDEX, ask_file, ask_who, cargo, day_of, index, index_of, passed, published_by, sha256, world,
 };
-use support::{Answer, Mood};
+use support::{Answer, Mood, Registry};
 
 #[test]
 fn cargo_builds_through_it_and_the_second_fetch_is_from_the_cache() {
@@ -342,24 +342,21 @@ fn what_is_known_of_some_versions_counts_without_the_others() {
 /// An index is given out without waiting for long, and a file when it is known.
 #[test]
 fn a_slow_answer_about_the_publisher_is_waited_for_by_a_file() {
-    let world = world("publisher-slow");
+    let (world, api) = (world("publisher-slow"), Registry::start());
     let new = b"of today".as_slice();
     world.registry.put(INDEX, index_of(&[("1.0.0", &world.file, -9), ("1.0.1", new, -1)]));
     world.registry.put("/files/tiny-crate/tiny-crate-1.0.1.crate", new);
-    world.registry.put(&ask_who("tiny-crate", &["1.0.1"]), published_by(&[(new, "ours/tiny")]));
-    let worker = world.worker(&[("INDEX_SECONDS", "2")]);
-    assert_eq!(worker.get(ASK_INDEX).header("x-cache"), "miss");
+    api.put(&ask_who("tiny-crate", &["1.0.1"]), published_by(&[(new, "ours/tiny")]));
+    api.hold(true);
+    let worker = world.worker(&[("CARGO_API", &format!("{}/api", api.url))]);
     worker.r2.put("let-through", "cargo from github:ours\n");
-    #[expect(clippy::disallowed_methods, reason = "only time makes a list old")]
-    std::thread::sleep(Duration::from_millis(2500));
-    world.registry.hold(true);
-    let index = worker.get(ASK_INDEX);
-    assert_eq!((index.header("x-cache"), open_in(&index.body)), ("hit", vec!["1.0.0".to_owned()]));
+    assert_eq!(open_in(&worker.get(ASK_INDEX).body), ["1.0.0"]);
     let mut file = worker.begin("GET", &ask_file("1.0.1", new), &[]);
     assert!(file.is_silent());
-    world.registry.hold(false);
+    api.hold(false);
     assert_eq!(file.end().body, new);
     assert_eq!(open_in(&worker.get(ASK_INDEX).body), ["1.0.0", "1.0.1"]);
+    assert_eq!(api.asked_at_all(), 1);
 }
 
 /// crates.io allows one question a second.
@@ -390,7 +387,8 @@ fn an_index_of_a_publisher_on_the_list_is_checked_often() {
         world.registry.put(INDEX, index_of(&[("1.0.0", &world.file, -1)]));
         let worker = world.worker(&[("INDEX_SECONDS", "1")]);
         worker.r2.put("let-through", list);
-        assert_eq!(worker.get(ASK_INDEX).header("x-cache"), "miss");
+        let first = worker.get(ASK_INDEX);
+        assert!(first.header("x-cache") == "miss" && kept_for(&first) <= 1, "{first:?}");
         world.registry.put(INDEX, index_of(&[("1.0.0", &world.file, -9)]));
         let later = [(); 2].map(|()| {
             #[expect(clippy::disallowed_methods, reason = "only time makes an index old")]

@@ -11,7 +11,7 @@ use web_sys::{Request, Response, Url};
 use crate::answer::{FOR_EVER, IS, SECONDS, X_CACHE, changed, for_now, kept, passing, short};
 use crate::asked::{Asked, Is};
 use crate::cargo;
-use crate::cloudflare::{Env, Kept, hash_of, within};
+use crate::cloudflare::{Env, Kept, hash_of, now, within};
 use crate::download;
 use crate::fail::Fail;
 use crate::file::{Opened, open, pass_on};
@@ -46,6 +46,8 @@ const WAIT: u32 = 26_000;
 /// Milliseconds that an index waits for who published a version, and the seconds it is good for without that.
 const WAIT_WHO: u32 = 3_000;
 const NOT_KNOWN: f64 = 30.0;
+/// Milliseconds kept back of `WAIT` to make the answer from an index.
+const ANSWER: u32 = 2_000;
 
 pub(crate) async fn package(request: &Request, env: &Env) -> Result<Response, Fail> {
     let late = || Fail::Upstream(format!("nothing came in {} s", WAIT / 1000));
@@ -80,11 +82,19 @@ async fn look_for(request: &Request, env: &Env) -> Result<Response, Fail> {
 
 async fn crate_file(env: &Env, head: bool, asked: &Asked, cargo: &cargo::Asked) -> Result<Found<Response>, Fail> {
     match cargo {
-        cargo::Asked::Index(name) => Ok(match current_crate(env, head, asked, name).await? {
-            Found::Here(found) => Found::Here(crate_index(env, head, name, found).await?),
-            Found::Missing(seconds, source) => Found::Missing(seconds, source),
-            Found::In(repo, seconds, source) => Found::In(repo, seconds, source),
-        }),
+        cargo::Asked::Index(name) => {
+            let start = now();
+            Ok(match current_crate(env, head, asked, name).await? {
+                Found::Here(found) => {
+                    // No longer than there is time for an answer: the index may have come late itself.
+                    let left = (f64::from(WAIT - ANSWER) - (now() - start)).clamp(0.0, f64::from(WAIT_WHO));
+                    #[expect(clippy::cast_possible_truncation, clippy::cast_sign_loss, reason = "from 0 to `WAIT_WHO`")]
+                    Found::Here(crate_index(env, head, name, found, left as u32).await?)
+                }
+                Found::Missing(seconds, source) => Found::Missing(seconds, source),
+                Found::In(repo, seconds, source) => Found::In(repo, seconds, source),
+            })
+        }
         cargo::Asked::File { sha256, .. } => file(env, head, asked, &file_key(sha256), GZIP, FOR_EVER).await,
         cargo::Asked::Version { name, version } => {
             // A version can be deleted and published again with another file, so this isn't for ever.
@@ -114,8 +124,8 @@ async fn crate_file(env: &Env, head: bool, asked: &Asked, cargo: &cargo::Asked) 
 const MAY_GO: &str = "3600";
 const GZIP: &str = "application/gzip";
 
-/// An index file, with the versions marked that are held.
-async fn crate_index(env: &Env, head: bool, name: &str, found: Current) -> Result<Response, Fail> {
+/// An index file, with the versions marked that are held. Who published them is waited for so many milliseconds.
+async fn crate_index(env: &Env, head: bool, name: &str, found: Current, wait_who: u32) -> Result<Response, Fail> {
     let Current { kept: found, seconds, source, by } = found;
     let hold = Hold::now(env).await?.filter(|hold| found.note(NEWEST).is_none_or(|newest| hold.is_new(&newest)));
     let etag = found.etag().trim_end_matches('"').to_owned();
@@ -128,7 +138,7 @@ async fn crate_index(env: &Env, head: bool, name: &str, found: Current) -> Resul
         let mut new = cargo::which(&text, is_held).map_err(odd)?;
         // The others stay held: nobody would remember the answer about so many.
         new.drain(..new.len().saturating_sub(KEPT));
-        let by = publishers(env, name, &new, by, WAIT_WHO).await;
+        let by = publishers(env, name, &new, by, wait_who).await;
         all_known = new.iter().all(|line| by.of(&line.cksum).is_some());
         ours = new.into_iter().map(|line| line.cksum).filter(|sha256| by.of(sha256).is_some_and(|by| hold.is_from(by))).collect();
     }

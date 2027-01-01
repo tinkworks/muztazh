@@ -115,10 +115,10 @@ impl Version {
     }
 }
 
-/// What crates.io's API answered.
+/// What crates.io's API answered, which has the newest version first.
 pub(crate) fn read(text: &[u8]) -> Result<Publishers, String> {
     let Answer { versions } = serde_json::from_slice(text).map_err(|error| error.to_string())?;
-    Ok(Publishers(versions.iter().filter(|version| is_sha256(&version.checksum)).map(|v| (v.checksum.clone(), v.by())).collect()))
+    Ok(Publishers(versions.iter().rev().filter(|version| is_sha256(&version.checksum)).map(|v| (v.checksum.clone(), v.by())).collect()))
 }
 
 fn is_part(text: &str) -> bool {
@@ -187,6 +187,19 @@ mod tests {
             all.add(one(of, "-"));
         }
         assert_eq!((all.0.len(), all.of(&sum(0)), all.of(&sum(1))), (KEPT, None, Some("-")));
+    }
+
+    #[test]
+    fn of_too_many_the_newest_stay() {
+        let said = |of: std::ops::Range<u8>| {
+            let one = |of| format!(r#"{{"checksum":"{}","published_by":{{"id":{of}}}}}"#, sum(of));
+            read(format!(r#"{{"versions":[{}]}}"#, of.rev().map(one).collect::<Vec<_>>().join(",")).as_bytes()).unwrap()
+        };
+        let mut all = said(0..50);
+        all.add(said(50..100));
+        all.add(said(100..103));
+        assert!((0..3).all(|of| all.of(&sum(of)).is_none()) && (3..103).all(|of| all.of(&sum(of)).is_some()));
+        assert_eq!(read(br#"{"versions":[{"checksum":"ab","published_by":{"id":1}}]}"#), Ok(Publishers::default()));
     }
 
     #[test]

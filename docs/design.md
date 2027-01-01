@@ -199,17 +199,18 @@ A version is let through 3 days after it was published, because most malicious r
   name says nothing about that, and neither does its index, so crates.io's API is asked. For a version from a workflow
   (trusted publishing) it has the repository, which GitHub signed for, and for the others the user whose token it was. What
   an author writes into `Cargo.toml` doesn't count.
-  - Asked is only about versions that are held, and only if there is such a line: without one the API is never asked. All
-    of a crate's are one question. The Durable Object of the crate's index keeps the answer, by the SHA-256 of the
+  - Asked is only about versions that are held, and only if there is such a line: without one the API is never asked. 50
+    versions of a crate are one question. Of over 100 that are held, the older ones stay held. The Durable Object of the crate's index keeps the answer, by the SHA-256 of the
     file: a version that is deleted and published again, maybe by somebody else, is another one.
   - crates.io allows one request a second. One Durable Object for all crates gives out the turns, 1.1 s apart.
   - **Without an answer a version is held.** The index doesn't wait for one longer than 3 seconds, and is good for 30 then.
     The file waits for 15, and is a 502 then and no 403: it may be one of those let through. After a failure
-    crates.io isn't asked about that crate for 30 seconds.
+    crates.io isn't asked about that crate for 30 seconds, or until its Durable Object is out of memory.
   - Not seen yet: whether crates.io answers this to a Worker on Cloudflare, as it does elsewhere (tried on 2026-12-31).
 - **With Maven a group is enough** (`maven from GROUP`, for it and all below it), because Maven Central checks who owns
-  the domain or account that a group is named after. A group without a dot is refused, and so are those that Central
-  shares out, like `io.github`.
+  the domain or account that a group is named after. The line counts for Google's repository and Gradle's plugin portal too;
+  the portal checks less: mostly a plugin's first version, by hand. A group without a dot is refused, and so are those that
+  Central shares out, like `io.github`. Shared domains, like `co.uk`, aren't known here.
 - It guards updates made through muztazh, and isn't a wall: a build that uses the public registries isn't held.
 
 Maven's lists of versions don't say when each was published, and the date of a file, its `Last-Modified`, isn't enough.

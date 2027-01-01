@@ -97,8 +97,9 @@ github tinkworks/* *
 - `cargo from user:NUMBER`: crates published with a token of this user of crates.io. The number is `user.id` in
   `https://crates.io/api/v1/users/LOGIN`. Whoever steals such a token gets through at once, and stolen tokens are much of
   what the hold is for: prefer the first if you can.
-- `maven from GROUP`: this group and all below it. Maven Central gives a group only to who owns the domain or the account
-  it is named after, so its name says enough.
+- `maven from GROUP`: this group and all below it, in each of the repositories. Maven Central gives a group only to who
+  owns the domain or the account it is named after. Gradle's plugin portal looks at a plugin by hand, mostly only at its first
+  version. So name a group of your own, never one that others have groups below, like `co.uk`.
 - `github OWNER/* *`: the files of all releases of an owner on GitHub.
 
 Whoever takes over that account, or a repository of it, gets through at once too. GitHub's owners are known by name: take
@@ -122,7 +123,7 @@ wrangler r2 object put muztazh/let-through --remote --file FILE
 It counts after 6 minutes at most, or for a crate after an hour if its index in the cache is from before that
 version. That is so for the first version of a crate that muztazh sees from a publisher too, and the next ones come within
 6 minutes. Who published a version is asked only if it is held and a line names a publisher of crates, once, and one crate a
-second: crates.io allows no more. While that isn't known, the version is held, and its file is a 502 and no 403. A version of Maven Central's comes only once Google's copy has it: mostly
+second: crates.io allows no more. With many such crates at once, yours may be held for up to 30 seconds more. While that isn't known, the version is held, and its file is a 502 and no 403. A version of Maven Central's comes only once Google's copy has it: mostly
 within 30 hours of its release, but in April 2026 that copy stood still for 3 weeks. A line that can't be read is named in the log, and the others count.
 
 ### Setting a client up
