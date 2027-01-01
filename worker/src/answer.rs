@@ -20,6 +20,15 @@ pub(crate) fn for_now(seconds: &str) -> String {
     format!("public, max-age={seconds}, must-revalidate")
 }
 
+/// Seconds after those that Cloudflare's cache may go on with an old index for, while it asks for the new one: a night, so
+/// that the first build of a morning doesn't wait for hundreds of them.
+const MEANWHILE: u32 = 12 * 3600;
+
+/// Of what changes, but where nobody misses what is new in it: who asks doesn't wait for it.
+pub(crate) fn for_now_and_meanwhile(seconds: &str) -> String {
+    format!("public, max-age={seconds}, stale-while-revalidate={MEANWHILE}")
+}
+
 /// Of a file that never changes.
 pub(crate) const FOR_EVER: &str = "public, max-age=31536000, immutable";
 

@@ -548,7 +548,7 @@ fn a_crate_is_named_whatever_its_capitals_and_while_the_list_cant_be_read() {
     for (list, broken) in [("cargo Tiny-Crate *\n", false), ("cargo Tiny-* *\n", false), ("", true)] {
         assert_eq!(keep(list, broken), "private, max-age=300, must-revalidate", "{list:?}");
     }
-    assert_eq!(keep("cargo Tiny *\n", false), "private, max-age=3600, must-revalidate");
+    assert_eq!(keep("cargo Tiny *\n", false), "private, max-age=3600, stale-while-revalidate=43200");
 }
 
 /// The index that cargo is shown may be an hour old. One that lets a file in may not.
@@ -679,7 +679,7 @@ fn what_cloudflares_cache_sees() {
     world.registry.put(INDEX, index(&[("1.0.0", &world.file), ("1.0.0+1", &world.file)]));
     for (ask, path, keep) in [
         (file.as_str(), file.as_str(), ("200 public, max-age=31536000", ", immutable")),
-        (ASK_INDEX, ASK_INDEX, ("200 public, max-age=", ", must-revalidate")),
+        (ASK_INDEX, ASK_INDEX, ("200 public, max-age=", ", stale-while-revalidate=43200")),
         (version, "/cargo/crates/tiny-crate/tiny-crate-1.0.0+1.crate", ("200 public, max-age=", ", must-revalidate")),
     ] {
         // One entry for each file, whatever a client sends, and never with a token or a condition in it. Even for who says
@@ -697,12 +697,17 @@ fn what_cloudflares_cache_sees() {
 fn an_index_that_isnt_due_asks_nobody() {
     let world = world("not-due");
     let worker = world.worker(&[]);
-    assert_eq!(worker.get(ASK_INDEX).header("cache-control"), "private, max-age=3600, must-revalidate");
+    assert_eq!(worker.get(ASK_INDEX).header("cache-control"), "private, max-age=3600, stale-while-revalidate=43200");
     let second = worker.get(ASK_INDEX);
     assert_eq!((second.header("x-cache"), world.registry.asked(INDEX)), ("hit", 1));
     // For no longer than it is good, or two caches would keep it for twice the time.
-    let left: u32 =
-        second.header("cache-control").strip_prefix("private, max-age=").unwrap().trim_end_matches(", must-revalidate").parse().unwrap();
+    let left: u32 = second
+        .header("cache-control")
+        .strip_prefix("private, max-age=")
+        .unwrap()
+        .trim_end_matches(", stale-while-revalidate=43200")
+        .parse()
+        .unwrap();
     assert!((3500..=3600).contains(&left), "{left}");
 }
 

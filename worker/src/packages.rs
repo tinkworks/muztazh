@@ -8,7 +8,7 @@ use wasm_bindgen::JsValue;
 use wasm_bindgen_futures::{JsFuture, future_to_promise};
 use web_sys::{Request, Response, Url};
 
-use crate::answer::{FOR_EVER, IS, SECONDS, X_CACHE, changed, for_now, kept, passing, short};
+use crate::answer::{FOR_EVER, IS, SECONDS, X_CACHE, changed, for_now, for_now_and_meanwhile, kept, passing, short};
 use crate::asked::{Asked, Is};
 use crate::cargo;
 use crate::cloudflare::{Context, Env, Kept, hash_of, within};
@@ -38,6 +38,8 @@ struct Current {
     source: String,
     /// Who published versions of a crate, as far as that is known.
     by: Publishers,
+    /// Whether it may be given out old while a new one is asked for.
+    may_be_old: bool,
 }
 
 /// Milliseconds until an answer has to begin. Clients give up after about 30 seconds, and the list
@@ -116,10 +118,11 @@ const GZIP: &str = "application/gzip";
 /// An index file, with the versions marked that are held. Who published them is asked meanwhile, for the next answer: a
 /// build asks for hundreds of indexes, and what is new in most of them is somebody else's.
 async fn crate_index(env: &Env, context: &Context, head: bool, name: &str, found: Current) -> Result<Response, Fail> {
-    let Current { kept: found, seconds, source, by } = found;
+    let Current { kept: found, seconds, source, by, may_be_old } = found;
     let hold = Hold::now(env).await?.filter(|hold| found.note(NEWEST).is_none_or(|newest| hold.is_new(&newest)));
     let etag = found.etag().trim_end_matches('"').to_owned();
-    let Some(hold) = hold else { return Ok(kept(&found, "text/plain", &for_now(&seconds), &source)?) };
+    let keep = |may_be_old: bool, seconds: &str| if may_be_old { for_now_and_meanwhile(seconds) } else { for_now(seconds) };
+    let Some(hold) = hold else { return Ok(kept(&found, "text/plain", &keep(may_be_old, &seconds), &source)?) };
     let mut text = content(&with_content(env, head, &index_key(name), found).await?).await?;
     let odd = |why: String| Fail::Internal(format!("the index of {name} in R2: {why}"));
     let is_held = |line: &cargo::Line| hold.has("cargo", &line.name, &line.vers, line.pubtime.as_deref());
@@ -141,11 +144,12 @@ async fn crate_index(env: &Env, context: &Context, head: bool, name: &str, found
     }
     let marked = cargo::mark(&mut text, |line| is_held(line) && !ours.contains(&line.cksum)).map_err(odd)?;
     // Whoever waits for one of these may get a line for it on the list, and what comes next from our own is wanted at once.
-    let seconds = if marked.is_empty() && ours.is_empty() { seconds } else { Good::read(env)?.at_most(&seconds) };
+    let is_quiet = marked.is_empty() && ours.is_empty();
+    let seconds = if is_quiet { seconds } else { Good::read(env)?.at_most(&seconds) };
     let seconds = if all_known { seconds } else { hold::at_most(&seconds, NOT_KNOWN) };
     // With others marked it is another file.
     let etag = format!("{etag}-{}\"", &sha256(&marked.join(" "))[..16]);
-    Ok(changed(&text, head, &etag, "text/plain", &for_now(&seconds), &source)?)
+    Ok(changed(&text, head, &etag, "text/plain", &keep(may_be_old && is_quiet && all_known, &seconds), &source)?)
 }
 
 /// Who published the versions of a crate that a `publisher::query` names, as far as that is known after so many milliseconds.
@@ -317,7 +321,7 @@ async fn current_crate(env: &Env, head: bool, asked: &Asked, name: &str) -> Resu
     let (hold, found) = join(Hold::now(env), current(env, head, asked, key)).await;
     let (hold, mut found, good) = (hold?, found?, Good::read(env)?);
     let is_ours = |hold: &Hold| matches!(&found, Found::Here(new) if new.by.all().any(|by| hold.is_from(by)));
-    let is_named = hold.is_some_and(|hold| hold.names_crate(name) || is_ours(&hold));
+    let is_named = hold.as_ref().is_some_and(|hold| hold.names_crate(name) || is_ours(hold));
     if is_named
         && let Found::Here(old) = &found
         && old.source == "hit"
@@ -331,6 +335,10 @@ async fn current_crate(env: &Env, head: bool, asked: &Asked, name: &str) -> Resu
         && new.source != "stale"
     {
         new.seconds = good.less(&new.seconds);
+    }
+    if let Found::Here(new) = &mut found {
+        // What is new in it would be held for days anyway.
+        new.may_be_old = hold.is_some() && !is_named && new.source != "stale";
     }
     Ok(found)
 }
@@ -350,7 +358,7 @@ async fn current_from(env: &Env, head: bool, asked: &Asked, key: &str, queries: 
             Is::In(repo) => return Ok(Found::In(repo, seconds, source)),
         }
         if let Some(kept) = find(env, head, key).await? {
-            return Ok(Found::Here(Current { kept, seconds, source, by }));
+            return Ok(Found::Here(Current { kept, seconds, source, by, may_be_old: false }));
         }
     }
     Err(Fail::Internal(format!("{key} is gone from R2")))

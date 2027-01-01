@@ -156,8 +156,8 @@ object `let-through` in the bucket:
 wrangler r2 object put muztazh/let-through --remote --file FILE
 ```
 
-It counts after 6 minutes at most, or for a crate after an hour if its index in the cache is from before that
-version. That is so for the first version of a crate that muztazh sees from a publisher too, and the next ones come within
+It counts after 6 minutes at most. A crate's index in the cache may be from before that version: it is used for an hour, and
+for 12 more until somebody asks, who still gets the old one. So if cargo doesn't see the version, ask again after a few seconds. That is so for the first version of a crate that muztazh sees from a publisher too, and the next ones come within
 6 minutes. Who published a version is asked only if it is held and a line names a publisher of crates, once, and one crate a
 second: crates.io allows no more. cargo doesn't wait for that: who asks first for an index with a new version of yours may not get
 that version yet, and it comes 10 seconds later, or with many new crates at once after a minute or more. Its file waits for the
