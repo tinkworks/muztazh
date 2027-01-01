@@ -20,6 +20,24 @@ pub(crate) fn for_now(seconds: &str) -> String {
     format!("public, max-age={seconds}, must-revalidate")
 }
 
+/// The same, but for so many seconds more Cloudflare's cache may go on with the old answer while it asks for the new one.
+/// After them it waits again, and an error is an error: without the last word it would go on with the old one then too.
+pub(crate) fn for_now_and_meanwhile(seconds: &str, meanwhile: f64) -> String {
+    if meanwhile < 1.0 {
+        return for_now(seconds);
+    }
+    format!("public, max-age={seconds}{MEANWHILE}{meanwhile:.0}, stale-if-error=0")
+}
+
+const MEANWHILE: &str = ", stale-while-revalidate=";
+
+/// What a client is told of that. A cache between here and there knows nothing of tokens, and would add its own time to
+/// Cloudflare's.
+pub(crate) fn for_client(keep: &str) -> String {
+    let keep = keep.replace("public", "private");
+    keep.split_once(MEANWHILE).map_or(keep.clone(), |(now, _)| format!("{now}, must-revalidate"))
+}
+
 /// Of a file that never changes.
 pub(crate) const FOR_EVER: &str = "public, max-age=31536000, immutable";
 
