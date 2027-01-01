@@ -348,7 +348,7 @@ mod tests {
 
     #[test]
     fn what_doesnt_end_by_itself_is_ended() {
-        let (mut tail, events) = tail(r#"trap '' TERM; echo '{}'; exec sleep 60"#);
+        let (mut tail, events) = tail("trap '' TERM; echo '{}'; exec sleep 60");
         events.recv().unwrap();
         let start = Instant::now();
         tail.end(Duration::from_millis(50));
