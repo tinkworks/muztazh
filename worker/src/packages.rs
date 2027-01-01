@@ -1,5 +1,7 @@
 //! What is behind Cloudflare's cache: answers from R2, and has a Durable Object fetch what isn't there.
 
+use std::collections::HashSet;
+
 use futures_util::future::join;
 use muztazh_tokens::sha256;
 use wasm_bindgen::JsValue;
@@ -13,9 +15,10 @@ use crate::cloudflare::{Env, Kept, hash_of, within};
 use crate::download;
 use crate::fail::Fail;
 use crate::file::{Opened, open, pass_on};
-use crate::hold::{Good, Hold};
+use crate::hold::{self, Good, Hold};
 use crate::maven::{self, Kind, Repo, Sum};
 use crate::one::{MAX_INDEX, NEWEST, file_key, index_key};
+use crate::publisher::{self, BY, KEPT, Publishers};
 use crate::upstream::{length, read};
 use crate::versions::{noted, versions, without};
 
@@ -33,11 +36,16 @@ struct Current {
     kept: Kept,
     seconds: String,
     source: String,
+    /// Who published versions of a crate, as far as that is known.
+    by: Publishers,
 }
 
 /// Milliseconds until an answer has to begin. Clients give up after about 30 seconds, and the list
 /// of tokens may have taken 3 before.
 const WAIT: u32 = 26_000;
+/// Milliseconds that an index waits for who published a version, and the seconds it is good for without that.
+const WAIT_WHO: u32 = 3_000;
+const NOT_KNOWN: f64 = 30.0;
 
 pub(crate) async fn package(request: &Request, env: &Env) -> Result<Response, Fail> {
     let late = || Fail::Upstream(format!("nothing came in {} s", WAIT / 1000));
@@ -108,18 +116,43 @@ const GZIP: &str = "application/gzip";
 
 /// An index file, with the versions marked that are held.
 async fn crate_index(env: &Env, head: bool, name: &str, found: Current) -> Result<Response, Fail> {
-    let Current { kept: found, seconds, source } = found;
+    let Current { kept: found, seconds, source, by } = found;
     let hold = Hold::now(env).await?.filter(|hold| found.note(NEWEST).is_none_or(|newest| hold.is_new(&newest)));
     let etag = found.etag().trim_end_matches('"').to_owned();
     let Some(hold) = hold else { return Ok(kept(&found, "text/plain", &for_now(&seconds), &source)?) };
     let mut text = content(&with_content(env, head, &index_key(name), found).await?).await?;
-    let marked = cargo::mark(&mut text, |name, version, published| hold.has("cargo", name, version, published));
-    let marked = marked.map_err(|why| Fail::Internal(format!("the index of {name} in R2: {why}")))?;
-    // Whoever waits for one of these may get a line for it on the list.
-    let seconds = if marked.is_empty() { seconds } else { Good::read(env)?.at_most(&seconds) };
+    let odd = |why: String| Fail::Internal(format!("the index of {name} in R2: {why}"));
+    let is_held = |line: &cargo::Line| hold.has("cargo", &line.name, &line.vers, line.pubtime.as_deref());
+    let (mut ours, mut all_known) = (HashSet::new(), true);
+    if hold.asks_who() {
+        let mut new = cargo::which(&text, is_held).map_err(odd)?;
+        // The others stay held: nobody would remember the answer about so many.
+        new.drain(..new.len().saturating_sub(KEPT));
+        let by = publishers(env, name, &new, by, WAIT_WHO).await;
+        all_known = new.iter().all(|line| by.of(&line.cksum).is_some());
+        ours = new.into_iter().map(|line| line.cksum).filter(|sha256| by.of(sha256).is_some_and(|by| hold.is_from(by))).collect();
+    }
+    let marked = cargo::mark(&mut text, |line| is_held(line) && !ours.contains(&line.cksum)).map_err(odd)?;
+    // Whoever waits for one of these may get a line for it on the list, and what comes next from our own is wanted at once.
+    let seconds = if marked.is_empty() && ours.is_empty() { seconds } else { Good::read(env)?.at_most(&seconds) };
+    let seconds = if all_known { seconds } else { hold::at_most(&seconds, NOT_KNOWN) };
     // With others marked it is another file.
     let etag = format!("{etag}-{}\"", &sha256(&marked.join(" "))[..16]);
     Ok(changed(&text, head, &etag, "text/plain", &for_now(&seconds), &source)?)
+}
+
+/// Who published these versions of a crate, as far as that is known after so many milliseconds. `known` is from before.
+pub(crate) async fn publishers(env: &Env, name: &str, of: &[cargo::Line], known: Publishers, wait: u32) -> Publishers {
+    let missing: Vec<_> = of.iter().filter(|line| known.of(&line.cksum).is_none()).collect();
+    if missing.is_empty() {
+        return known;
+    }
+    let (index, query) = (Asked::Cargo(cargo::Asked::Index(name.to_ascii_lowercase())), publisher::query(missing.into_iter()));
+    // The Durable Object writes into the log why not, and a version that is held can wait.
+    match within(wait, see_to(env, &index, &query)).await {
+        Ok(Some(Ok(said))) => said.by,
+        _ => known,
+    }
 }
 
 /// What a `HEAD` didn't ask for.
@@ -147,7 +180,7 @@ async fn less(found: &Kept, held: &[String]) -> Result<String, Fail> {
 }
 
 async fn maven_list(env: &Env, head: bool, list: &maven::Asked, kind: &str, found: Current) -> Result<Response, Fail> {
-    let Current { kept: found, seconds, source } = found;
+    let Current { kept: found, seconds, source, .. } = found;
     let too_new = held_in(env, list, &found).await?;
     if too_new.is_empty() {
         return Ok(kept(&found, kind, &for_now(&seconds), &source)?);
@@ -202,7 +235,7 @@ async fn in_one(env: &Env, head: bool, maven: &maven::Asked) -> Result<Found<Res
         Kind::MetadataSum(sum) => {
             let of = maven.of();
             Ok(match current(env, false, &Asked::Maven(of.clone()), &of.key()).await? {
-                Found::Here(Current { kept, seconds, source }) => {
+                Found::Here(Current { kept, seconds, source, .. }) => {
                     // Of the list as it is given out.
                     let too_new = held_in(env, &of, &kept).await?;
                     let hex = if too_new.is_empty() {
@@ -252,6 +285,7 @@ struct Said {
     is: Is,
     source: String,
     seconds: String,
+    by: Publishers,
 }
 
 /// Has a Durable Object see to it that something is in R2, if there is such a thing.
@@ -261,7 +295,7 @@ async fn see_to(env: &Env, asked: &Asked, query: &str) -> Result<Said, Fail> {
     if said.status() == 204 {
         let is = header(IS)?;
         let is = Is::read(&is).ok_or_else(|| Fail::Internal(format!("{}: a Durable Object says {is:?}", asked.path())))?;
-        return Ok(Said { is, source: header(X_CACHE)?, seconds: header(SECONDS)? });
+        return Ok(Said { is, source: header(X_CACHE)?, seconds: header(SECONDS)?, by: Publishers::read(&header(BY)?) });
     }
     let text = JsFuture::from(said.text()?).await?.as_string().unwrap_or_default();
     let why = text.trim_end().split_once(": ").map_or("", |(_, why)| why).to_owned();
@@ -273,14 +307,14 @@ async fn see_to(env: &Env, asked: &Asked, query: &str) -> Result<Said, Fail> {
     })
 }
 
-/// A crate's index. One with a line on the list of what is let through is good for less long: what is new in it is wanted
-/// now. The list is read meanwhile, so that nobody waits for it first.
+/// A crate's index. One with a line on the list of what is let through, or from a publisher on it, is good for less long:
+/// what is new in it is wanted now. The list is read meanwhile, so that nobody waits for it first.
 async fn current_crate(env: &Env, head: bool, asked: &Asked, name: &str) -> Result<Found<Current>, Fail> {
     let key = &index_key(name);
     let (hold, found) = join(Hold::now(env), current(env, head, asked, key)).await;
-    let is_named = hold?.is_some_and(|hold| hold.names_crate(name));
-    let good = Good::read(env)?;
-    let mut found = found?;
+    let (hold, mut found, good) = (hold?, found?, Good::read(env)?);
+    let is_ours = |hold: &Hold| matches!(&found, Found::Here(new) if new.by.all().any(|by| hold.is_from(by)));
+    let is_named = hold.is_some_and(|hold| hold.names_crate(name) || is_ours(&hold));
     if is_named
         && let Found::Here(old) = &found
         && old.source == "hit"
@@ -306,14 +340,14 @@ async fn current(env: &Env, head: bool, asked: &Asked, key: &str) -> Result<Foun
 
 async fn current_from(env: &Env, head: bool, asked: &Asked, key: &str, queries: &[&str]) -> Result<Found<Current>, Fail> {
     for query in queries {
-        let Said { is, source, seconds } = see_to(env, asked, query).await?;
+        let Said { is, source, seconds, by } = see_to(env, asked, query).await?;
         match is {
             Is::Here => {}
             Is::Missing => return Ok(Found::Missing(seconds, source)),
             Is::In(repo) => return Ok(Found::In(repo, seconds, source)),
         }
         if let Some(kept) = find(env, head, key).await? {
-            return Ok(Found::Here(Current { kept, seconds, source }));
+            return Ok(Found::Here(Current { kept, seconds, source, by }));
         }
     }
     Err(Fail::Internal(format!("{key} is gone from R2")))

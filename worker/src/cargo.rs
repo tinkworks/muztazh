@@ -21,10 +21,10 @@ pub(crate) enum Asked {
 }
 
 /// A line of an index file, as far as it is read here.
-#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, Deserialize, PartialEq, Eq)]
 pub(crate) struct Line {
-    name: String,
-    vers: String,
+    pub(crate) name: String,
+    pub(crate) vers: String,
     pub(crate) cksum: String,
     /// When it was published. Every line of crates.io has it, and not every one of others.
     pub(crate) pubtime: Option<String>,
@@ -38,7 +38,7 @@ fn is_name(name: &str) -> bool {
 }
 
 /// A version in an address, where some clients escape the `+` of `1.0.0+abi.2`.
-fn version(text: &str) -> Option<String> {
+pub(crate) fn version(text: &str) -> Option<String> {
     let version = text.replace("%2B", "+").replace("%2b", "+");
     let fits = version.len() <= 128
         && version.bytes().next().is_some_and(|b| b.is_ascii_digit())
@@ -117,17 +117,29 @@ pub(crate) fn check(text: &[u8], lower: &str) -> Result<Option<String>, String> 
     Ok(Some(times.max().unwrap_or_default()))
 }
 
+/// The versions in an index file of which this is so.
+pub(crate) fn which(text: &[u8], is_so: impl Fn(&Line) -> bool) -> Result<Vec<Line>, String> {
+    let mut all = Vec::new();
+    for line in text.split(|b| *b == b'\n').filter(|line| !line.is_empty()) {
+        let line = serde_json::from_slice(line).map_err(|error| error.to_string())?;
+        if is_so(&line) {
+            all.push(line);
+        }
+    }
+    Ok(all)
+}
+
 /// Marks the versions that are held as yanked, and returns which it marked. cargo doesn't pick a yanked version. It does
 /// take one that a lock file names, and then asks for its file, which is where it is told why not. In place, because an
 /// index can be a good part of the memory there is.
-pub(crate) fn mark(text: &mut [u8], is_held: impl Fn(&str, &str, Option<&str>) -> bool) -> Result<Vec<String>, String> {
+pub(crate) fn mark(text: &mut [u8], is_held: impl Fn(&Line) -> bool) -> Result<Vec<String>, String> {
     // In a string these quotes would have a `\` before them.
     const NOT: &[u8] = b"\"yanked\":false";
     const YES: &[u8] = b"\"yanked\":true";
     let mut marked = Vec::new();
     for line in text.split_mut(|b| *b == b'\n').filter(|line| !line.is_empty()) {
-        let Line { name, vers, pubtime, .. } = serde_json::from_slice(line).map_err(|error| error.to_string())?;
-        if is_held(&name, &vers, pubtime.as_deref()) {
+        let read: Line = serde_json::from_slice(line).map_err(|error| error.to_string())?;
+        if is_held(&read) {
             if let Some(at) = line.windows(NOT.len()).position(|part| part == NOT) {
                 line[at..at + NOT.len()].copy_from_slice(b"\"yanked\":true ");
             } else if line.windows(YES.len()).any(|part| part == YES) {
@@ -136,7 +148,7 @@ pub(crate) fn mark(text: &mut [u8], is_held: impl Fn(&str, &str, Option<&str>) -
                 // Written in another way. Without its line cargo doesn't know the version at all.
                 line.fill(b'\n');
             }
-            marked.push(vers);
+            marked.push(read.vers);
         }
     }
     Ok(marked)
@@ -238,7 +250,7 @@ mod tests {
         assert_eq!(check(odd.as_bytes(), "a"), Ok(Some(new.to_owned())));
         let marked = |version: &str| {
             let mut out = text.clone().into_bytes();
-            let marked = mark(&mut out, |_, this, _| this == version).unwrap();
+            let marked = mark(&mut out, |line| line.vers == version).unwrap();
             (marked.join(" "), String::from_utf8(out).unwrap())
         };
         assert_eq!(marked("2.0.0"), (String::new(), text.clone()));

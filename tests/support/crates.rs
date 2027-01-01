@@ -86,6 +86,24 @@ pub(crate) fn index(versions: &[(&str, &[u8])]) -> String {
     versions.iter().map(line).collect()
 }
 
+/// Where crates.io's API has these versions of a crate.
+pub(crate) fn ask_who(name: &str, versions: &[&str]) -> String {
+    let versions: Vec<_> = versions.iter().map(|version| format!("nums%5B%5D={version}")).collect();
+    format!("/api/crates/{name}/versions?{}", versions.join("&"))
+}
+
+/// What it says of them: each file, and the repository it was published from, or the number of a user.
+pub(crate) fn published_by(versions: &[(&[u8], &str)]) -> String {
+    let version = |(file, by): &(&[u8], &str)| {
+        let by = match by.parse::<u64>() {
+            Ok(id) => format!("\"published_by\":{{\"id\":{id}}},\"trustpub_data\":null"),
+            Err(_) => format!("\"published_by\":null,\"trustpub_data\":{{\"provider\":\"github\",\"repository\":\"{by}\"}}"),
+        };
+        format!("{{\"checksum\":\"{}\",{by}}}", sha256(file))
+    };
+    format!("{{\"versions\":[{}]}}", versions.iter().map(version).collect::<Vec<_>>().join(","))
+}
+
 /// Where a file of that crate is, for who has its hash from the index.
 pub(crate) fn ask_file(version: &str, file: &[u8]) -> String {
     format!("/cargo/files/tiny-crate/{version}/{}", sha256(file))
@@ -98,7 +116,8 @@ impl World {
 
     pub(crate) fn worker(&self, settings: &[(&str, &str)]) -> Worker {
         let (index, files) = (format!("{}/index", self.registry.url), format!("{}/files", self.registry.url));
-        let mut all = vec![("CARGO_INDEX", index.as_str()), ("CARGO_FILES", files.as_str())];
+        let api = format!("{}/api", self.registry.url);
+        let mut all = vec![("CARGO_INDEX", index.as_str()), ("CARGO_FILES", files.as_str()), ("CARGO_API", api.as_str())];
         all.extend(settings);
         Worker::start(&self.dir, &all)
     }

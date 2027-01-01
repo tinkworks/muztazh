@@ -82,25 +82,47 @@ only the address; ask for it with a token to see the text.
 In crates' index such a version is marked as yanked, so `cargo update --precise` and `cargo install --version` say that
 it was, though its author did no such thing.
 
-To let a version through at once, put it on a list, a line for each:
+To let versions through at once, put them on a list. Your own packages need one line for each publisher:
 
 ```
-cargo serde 1.0.230
-cargo our-* *
-maven org.slf4j:slf4j-api 2.1.0
+cargo from github:tinkworks
+cargo from user:42
+maven from org.slf4j
 github tinkworks/* *
 ```
 
-A name may end with `*`, and a version may be `*`. Anyone can publish a crate whose name starts with `our-`, so name
-each of your own if you can. A Gradle plugin is two packages, and needs a line for each: its marker,
-`ID:ID.gradle.plugin`, and what that names. The list is the object `let-through` in the bucket:
+- `cargo from github:OWNER`, or `github:OWNER/REPOSITORY`: crates that a workflow there published with
+  [trusted publishing](https://crates.io/docs/trusted-publishing). crates.io has noted that with the version. Of GitLab it
+  isn't read.
+- `cargo from user:NUMBER`: crates published with a token of this user of crates.io. The number is `user.id` in
+  `https://crates.io/api/v1/users/LOGIN`. Whoever steals such a token gets through at once, and stolen tokens are much of
+  what the hold is for: prefer the first if you can.
+- `maven from GROUP`: this group and all below it. Maven Central gives a group only to who owns the domain or the account
+  it is named after, so its name says enough.
+- `github OWNER/* *`: the files of all releases of an owner on GitHub.
+
+Whoever takes over that account, or a repository of it, gets through at once too. GitHub's owners are known by name: take
+the line out before you give a name up. What was fetched meanwhile stays.
+
+A line can also name a package and its version, for one that is urgent:
+
+```
+cargo serde 1.0.230
+maven org.slf4j:slf4j-api 2.1.0
+```
+
+A name may end with `*`, and a version may be `*`. Anyone can publish a crate whose name starts with `our-`, so don't name
+your own like that. A Gradle plugin is two packages: its marker, `ID:ID.gradle.plugin`, and what that names. The list is the
+object `let-through` in the bucket:
 
 ```bash
 wrangler r2 object put muztazh/let-through --remote --file FILE
 ```
 
 It counts after 6 minutes at most, or for a crate after an hour if its index in the cache is from before that
-version. A version of Maven Central's comes only once Google's copy has it: mostly
+version. That is so for the first version of a crate that muztazh sees from a publisher too, and the next ones come within
+6 minutes. Who published a version is asked only if it is held and a line names a publisher of crates, once, and one crate a
+second: crates.io allows no more. While that isn't known, the version is held, and its file is a 502 and no 403. A version of Maven Central's comes only once Google's copy has it: mostly
 within 30 hours of its release, but in April 2026 that copy stood still for 3 weeks. A line that can't be read is named in the log, and the others count.
 
 ### Setting a client up

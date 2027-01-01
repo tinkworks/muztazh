@@ -57,7 +57,8 @@ client ──> answer ──> Cloudflare's cache ──> packages ──> R2
   Object knows when that was last done, and tells the cache how much of the 5 minutes is left. After that the
   cache has to ask again (`must-revalidate`): it would otherwise answer an error with what it had, for ever and
   unmarked.
-- **A crate's index is good for an hour** if the `let-through` list has no line on the crate: a version that comes out
+- **A crate's index is good for an hour** if the `let-through` list has no line on the crate, nor on who published a
+  version of it before: a version that comes out
   meanwhile would be held for days anyway. With a line it is 5 minutes, as our own versions are wanted at once, and so
   it is without the hold. While a version in it is held, the cache has the answer for 5 minutes only, so that a new line counts
   soon. A version that is yanked or deleted is seen to be so an hour later at most. Before a file is
@@ -188,12 +189,27 @@ A version is let through 3 days after it was published, because most malicious r
   file that already names it fails, and not as if there were no such version: hidden from the index, it would. The file
   isn't fetched either. One that is in R2 was let through once, and stays.
 - **A list lets versions through at once**: urgent fixes, and packages of our own. It is the object `let-through` in R2,
-  with a line for each, `cargo NAME VERSION` or `maven GROUP:ARTIFACT VERSION`. It is read again after a minute, and an
+  with a line for each, `cargo NAME VERSION` or `maven GROUP:ARTIFACT VERSION`, or for a publisher (below). It is read again after a minute, and an
   index that has the version may be in the cache for 5. One from before the version, of a crate that had no line, may
   be there for an hour. Without the list nothing is let through early. While it can't be read, and never was
   before, every crate's index is good for 5 minutes only: nobody knows which it names.
 - The index says when a file's version was published. Where it isn't in R2 yet, it is fetched before the file. A file
   that the index doesn't name isn't given out, even if its registry still has it: it may have been taken back.
+- **A line for a publisher** (`cargo from github:OWNER`, `cargo from user:NUMBER`) stands for all that they publish. A crate's
+  name says nothing about that, and neither does its index, so crates.io's API is asked. For a version from a workflow
+  (trusted publishing) it has the repository, which GitHub signed for, and for the others the user whose token it was. What
+  an author writes into `Cargo.toml` doesn't count.
+  - Asked is only about versions that are held, and only if there is such a line: without one the API is never asked. All
+    of a crate's are one question. The Durable Object of the crate's index keeps the answer, by the SHA-256 of the
+    file: a version that is deleted and published again, maybe by somebody else, is another one.
+  - crates.io allows one request a second. One Durable Object for all crates gives out the turns, 1.1 s apart.
+  - **Without an answer a version is held.** The index doesn't wait for one longer than 3 seconds, and is good for 30 then.
+    The file waits for 15, and is a 502 then and no 403: it may be one of those let through. After a failure
+    crates.io isn't asked about that crate for 30 seconds.
+  - Not seen yet: whether crates.io answers this to a Worker on Cloudflare, as it does elsewhere (tried on 2026-12-31).
+- **With Maven a group is enough** (`maven from GROUP`, for it and all below it), because Maven Central checks who owns
+  the domain or account that a group is named after. A group without a dot is refused, and so are those that Central
+  shares out, like `io.github`.
 - It guards updates made through muztazh, and isn't a wall: a build that uses the public registries isn't held.
 
 Maven's lists of versions don't say when each was published, and the date of a file, its `Last-Modified`, isn't enough.
