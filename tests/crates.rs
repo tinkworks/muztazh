@@ -364,7 +364,10 @@ fn a_slow_answer_about_the_publisher_is_waited_for_by_a_file() {
     api.hold(true);
     let worker = world.worker(&[("CARGO_API", &format!("{}/api", api.url))]);
     worker.r2.put("let-through", "cargo from github:ours\n");
+    let start = Instant::now();
     let first = worker.get(ASK_INDEX);
+    // It waited for 3 seconds once.
+    assert!(start.elapsed() < Duration::from_secs(2), "{:?}", start.elapsed());
     assert!(open_in(&first.body) == ["1.0.0"] && kept_for(&first) <= 10, "{first:?}");
     // The question goes on without who asked for the index.
     api.wait_for(1);
