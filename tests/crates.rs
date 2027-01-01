@@ -564,6 +564,31 @@ fn an_index_is_given_out_old_only_where_nobody_misses_what_is_new() {
     assert_eq!(keep(&[]), "200 public, max-age=300, must-revalidate");
 }
 
+/// Another file of the same version would be held, so the old one does while it is looked up again.
+#[test]
+fn a_file_by_its_name_is_given_out_old_only_while_another_would_be_held() {
+    let world = world("meanwhile-file");
+    let new = b"of today".as_slice();
+    world.registry.put(INDEX, index_of(&[("1.0.0", &world.file, -9), ("1.0.1", new, 0)]));
+    world.registry.put("/files/tiny-crate/tiny-crate-1.0.1.crate", new);
+    let keep = |settings: &[(&str, &str)], list: &str, ask: &str| {
+        let worker = world.worker(settings);
+        worker.r2.put("let-through", list);
+        let got = worker.get(ask);
+        (got.status, got.header("x-keep").to_owned())
+    };
+    let now = (200, "200 public, max-age=300, must-revalidate".to_owned());
+    let old = |seconds: u32| (200, format!("200 public, max-age=300, stale-while-revalidate={seconds}, stale-if-error=0"));
+    assert_eq!(keep(&[], "cargo other *\n", ASK_VERSION), old(259_200));
+    assert_eq!(keep(&[("HOLD_SECONDS", "7200")], "cargo other *\n", ASK_VERSION), old(7200));
+    assert_eq!(keep(&[("HOLD_SECONDS", "0")], "cargo other *\n", ASK_VERSION), now);
+    // A line on any version of it: the next may be let through at once. So may one that was let through itself.
+    assert_eq!(keep(&[], "cargo tiny-crate 2.0.0\n", ASK_VERSION), now);
+    let by = &ask_who("tiny-crate", &["1.0.1"]);
+    world.registry.put(by, published_by(&[(new, "ours/tiny")]));
+    assert_eq!(keep(&[], "cargo from github:ours\n", "/cargo/crates/tiny-crate/tiny-crate-1.0.1.crate"), now);
+}
+
 /// The index that cargo is shown may be an hour old. One that lets a file in may not.
 #[test]
 fn a_file_that_was_taken_back_isnt_fetched_by_an_old_index() {
@@ -693,7 +718,7 @@ fn what_cloudflares_cache_sees() {
     for (ask, path, keep) in [
         (file.as_str(), file.as_str(), ("200 public, max-age=31536000", ", immutable")),
         (ASK_INDEX, ASK_INDEX, ("200 public, max-age=", ", stale-while-revalidate=43200, stale-if-error=0")),
-        (version, "/cargo/crates/tiny-crate/tiny-crate-1.0.0+1.crate", ("200 public, max-age=", ", must-revalidate")),
+        (version, "/cargo/crates/tiny-crate/tiny-crate-1.0.0+1.crate", ("200 public, max-age=300", ", must-revalidate")),
     ] {
         // One entry for each file, whatever a client sends, and never with a token or a condition in it. Even for who says
         // that they have whatever there is.

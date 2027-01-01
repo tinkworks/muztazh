@@ -88,13 +88,17 @@ async fn crate_file(env: &Env, context: &Context, head: bool, asked: &Asked, car
         }),
         cargo::Asked::File { sha256, .. } => file(env, head, asked, &file_key(sha256), GZIP, FOR_EVER).await,
         cargo::Asked::Version { name, version } => {
-            // A version can be deleted and published again with another file, so this isn't for ever.
-            let keep = &for_now("300");
             let of = |sha256: &str| {
                 let (name, version, sha256) = (name.clone(), version.clone(), sha256.to_owned());
                 (file_key(&sha256), Asked::Cargo(cargo::Asked::File { name, version, sha256 }))
             };
-            let sha256 = line_of(env, name, version, "").await?.cksum;
+            let (hold, line) = join(Hold::now(env), line_of(env, name, version, "")).await;
+            let (hold, line) = (hold?, line?);
+            // A version can be deleted and published again with another file, so this isn't for ever. That one is held, so
+            // nobody asks for it yet, and meanwhile the old one will do while this is looked up again.
+            let meanwhile = hold.map_or(0.0, |hold| hold.meanwhile_file(name, line.pubtime.as_deref()));
+            let keep = &for_now_and_meanwhile("300", meanwhile);
+            let sha256 = line.cksum;
             let (key, asked) = of(&sha256);
             let got = file(env, head, &asked, &key, GZIP, keep).await;
             if !matches!(got, Err(Fail::Upstream(_))) {
@@ -106,7 +110,7 @@ async fn crate_file(env: &Env, context: &Context, head: bool, asked: &Asked, car
                 return got;
             }
             let (key, asked) = of(&newer);
-            file(env, head, &asked, &key, GZIP, keep).await
+            file(env, head, &asked, &key, GZIP, &for_now("300")).await
         }
     }
 }
