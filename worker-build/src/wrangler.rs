@@ -348,12 +348,13 @@ mod tests {
 
     #[test]
     fn what_doesnt_end_by_itself_is_ended() {
-        let (mut tail, events) = tail(r#"trap '' TERM; echo "{\"pid\": $$}"; exec sleep 60"#);
-        let pid = events.recv().unwrap()["pid"].to_string();
+        let (mut tail, events) = tail(r#"trap '' TERM; echo '{}'; exec sleep 60"#);
+        events.recv().unwrap();
         let start = Instant::now();
         tail.end(Duration::from_millis(50));
+        // Its output is closed, so it has ended, though nobody may have asked for its status yet.
+        assert_eq!(events.recv_timeout(Duration::from_secs(5)).unwrap()["event"]["type"], seen::END);
         assert!(start.elapsed() < Duration::from_secs(5), "{:?}", start.elapsed());
-        assert!(!Command::new("kill").args(["-0", &pid]).stderr(Stdio::null()).status().unwrap().success());
     }
 
     #[test]
