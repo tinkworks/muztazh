@@ -7,6 +7,8 @@ use std::net::TcpListener;
 use std::os::fd::OwnedFd;
 use std::path::Path;
 use std::process::{Command, Output, Stdio};
+use std::sync::LazyLock;
+use std::time::SystemTime;
 
 use super::r2::R2;
 use super::{Answer, Begun, Muztazh};
@@ -46,22 +48,30 @@ fn workerd() -> Command {
 /// Puts the Worker into `dir`. It is packed once for all tests of a run, each of which is a process: cargo and wasm-bindgen
 /// take most of a second even if nothing has changed.
 fn built_into(dir: &Path) {
+    /// Of nextest's run, or else of this process, whose number alone comes again.
+    static RUN: LazyLock<String> = LazyLock::new(|| {
+        let started = || format!("{} {:?}", std::process::id(), SystemTime::now());
+        std::env::var("NEXTEST_RUN_ID").unwrap_or_else(|_| started())
+    });
     let tmp = Path::new(env!("CARGO_TARGET_TMPDIR"));
-    let (packed, run) = (tmp.join("worker-packed"), std::env::var("NEXTEST_RUN_ID").unwrap_or_else(|_| std::process::id().to_string()));
+    let packed = tmp.join("worker-packed");
     std::fs::create_dir_all(&packed).unwrap();
     let lock = File::create(tmp.join("worker-packed.lock")).unwrap();
     lock.lock().unwrap();
     let of = packed.join("run");
-    if std::fs::read_to_string(&of).unwrap_or_default() != run {
+    if std::fs::read_to_string(&of).unwrap_or_default() != *RUN {
+        // First, as a build may fail halfway.
+        std::fs::write(&of, "").unwrap();
         muztazh_worker_build::build(&tmp.join("worker-target"), &packed).expect("the Worker");
         // At the end, so that what is there is all of it.
-        std::fs::write(&of, run).unwrap();
+        std::fs::write(&of, &*RUN).unwrap();
     }
-    drop(lock);
     std::fs::create_dir_all(dir).unwrap();
     for file in muztazh_worker_build::FILES {
         std::fs::copy(packed.join(file), dir.join(file)).unwrap();
     }
+    // Another run may pack its own now.
+    drop(lock);
 }
 
 /// Starts the Worker, with its files in `dir` and these settings.
