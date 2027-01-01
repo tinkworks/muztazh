@@ -10,12 +10,19 @@ const TO_ANYBODY: [u64; 2] = [401, 405];
 const HEALTH: &str = "/healthz";
 const TOKEN: &str = "/token";
 
+/// The type of an event that `wrangler.rs` adds when the connection was lost.
+pub(crate) const GAP: &str = "gap";
+
 #[derive(Debug, PartialEq)]
 pub(crate) enum Seen {
     /// One request, of a client or of the Worker to itself.
     Request(Request),
-    /// More happens than is told.
-    NotAll,
+    /// From here on more happens than is told.
+    Part,
+    /// And from here on all is told again.
+    Whole,
+    /// For a while nothing was told.
+    Gap,
 }
 
 #[derive(Debug, PartialEq)]
@@ -31,8 +38,11 @@ pub(crate) struct Request {
 impl Seen {
     /// Returns nothing for another version's.
     pub(crate) fn read(event: &Value, version: &str) -> Option<Seen> {
-        if event["event"]["type"] == "overload" {
-            return Some(Seen::NotAll);
+        match event["event"]["type"].as_str() {
+            Some("overload") => return Some(Seen::Part),
+            Some("overload-stop") => return Some(Seen::Whole),
+            Some(GAP) => return Some(Seen::Gap),
+            _ => {}
         }
         if event["scriptVersion"]["id"] != version {
             return None;
@@ -117,8 +127,10 @@ pub(crate) mod tests {
     fn another_version_isnt_seen_and_what_is_left_out_is() {
         assert_eq!(Seen::read(&event("/healthz", 200), "old"), None);
         assert_eq!(Seen::read(&json!({}), "new"), None);
-        let overload = json!({"event": {"type": "overload", "message": "Tail is currently in sampling mode"}});
-        assert_eq!(Seen::read(&overload, "new"), Some(Seen::NotAll));
+        for (name, seen) in [("overload", Seen::Part), ("overload-stop", Seen::Whole), (GAP, Seen::Gap)] {
+            let event = json!({"event": {"type": name, "message": "Tail is currently in sampling mode"}});
+            assert_eq!(Seen::read(&event, "new"), Some(seen));
+        }
     }
 
     #[test]

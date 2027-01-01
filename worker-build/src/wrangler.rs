@@ -1,16 +1,17 @@
 //! Cloudflare, by way of `wrangler`, which has its owner's sign-in.
 
-use std::io::BufReader;
+use std::io::{BufRead as _, BufReader, Write as _};
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
-use std::sync::mpsc::channel;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::sync::mpsc::{Receiver, channel};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use serde_json::Value;
+use serde_json::{Value, json};
 use ureq::Agent;
 
 use crate::deploy::{Cloudflare, Deployment, say};
-use crate::watch::{Mark, Watch};
+use crate::seen::GAP;
+use crate::watch::{Ask, Question, Watch};
 
 /// The Worker's name in `wrangler.toml`.
 const NAME: &str = "muztazh";
@@ -24,6 +25,10 @@ const LONGEST: Duration = Duration::from_mins(20);
 /// How often it is tried to put a version back, and how long after the last time.
 const TRIES: usize = 3;
 const PAUSE: Duration = Duration::from_secs(5);
+/// How long `wrangler tail` has to sign off.
+const END: Duration = Duration::from_secs(10);
+/// What it says when its connection is gone.
+const LOST: &str = "connection lost";
 
 pub(crate) struct Wrangler {
     /// Where `wrangler.toml` is.
@@ -64,29 +69,39 @@ impl Wrangler {
         format!("{path}?deploy={now}-{}", self.asked)
     }
 
+    fn health(&mut self) -> Question<'static> {
+        Question { path: self.marked("/healthz"), token: None, is_post: false, wanted: 200 }
+    }
+
     fn watched(&self) -> Result<&Watch, String> {
         self.watched.as_ref().map(|(watch, _)| watch).ok_or_else(|| "nothing is watched".to_owned())
     }
 }
 
-/// Asks this version, as long as it is in use at all, and returns the status.
-fn ask(address: &str, path: &str, version: &str, token: Option<&str>, is_post: bool) -> Result<u16, String> {
-    let config = Agent::config_builder().timeout_global(Some(Duration::from_secs(30))).max_redirects(0).http_status_as_error(false);
-    let agent = config.build().new_agent();
-    let mut request = ureq::http::Request::builder().uri(format!("{address}{path}")).method(if is_post { "POST" } else { "GET" });
-    request = request.header("cloudflare-workers-version-overrides", format!("{NAME}=\"{version}\""));
-    if let Some(token) = token {
-        request = request.header("authorization", format!("Bearer {token}"));
-    }
-    let request = request.body(()).map_err(|error| format!("{path}: {error}"))?;
-    agent.run(request).map(|response| response.status().as_u16()).map_err(|error| format!("{path}: {error}"))
+/// Asks this version, as long as it is in use at all.
+struct Asker {
+    agent: Agent,
+    address: String,
+    version: String,
 }
 
-/// Whether it is there, whichever version says so.
-fn is_well(address: &str, path: &str, version: &str) -> Result<(), String> {
-    match ask(address, path, version, None, false)? {
-        200 => Ok(()),
-        status => Err(format!("{path}: {status}")),
+impl Asker {
+    fn new(address: &str, version: &str) -> Asker {
+        let config = Agent::config_builder().timeout_global(Some(Duration::from_secs(30))).max_redirects(0).http_status_as_error(false);
+        Asker { agent: config.build().new_agent(), address: address.to_owned(), version: version.to_owned() }
+    }
+}
+
+impl Ask for Asker {
+    fn ask(&mut self, question: &Question) -> Result<u16, String> {
+        let method = if question.is_post { "POST" } else { "GET" };
+        let mut request = ureq::http::Request::builder().uri(format!("{}{}", self.address, question.path)).method(method);
+        request = request.header("cloudflare-workers-version-overrides", format!("{NAME}=\"{}\"", self.version));
+        if let Some(token) = question.token {
+            request = request.header("authorization", format!("Bearer {token}"));
+        }
+        let request = request.body(()).map_err(|error| error.to_string())?;
+        self.agent.run(request).map(|response| response.status().as_u16()).map_err(|error| error.to_string())
     }
 }
 
@@ -131,16 +146,7 @@ impl Cloudflare for Wrangler {
                 other => Err(format!("Cloudflare says {other:?}")),
             }
         };
-        let mut done = once();
-        for _ in 1..TRIES {
-            if done.is_ok() {
-                break;
-            }
-            #[expect(clippy::disallowed_methods, reason = "nothing says when a network that failed is there again")]
-            std::thread::sleep(PAUSE);
-            done = once();
-        }
-        done
+        tries(PAUSE, once)
     }
 
     fn try_out(&mut self, version: &str) -> Result<(), String> {
@@ -148,43 +154,67 @@ impl Cloudflare for Wrangler {
         let (tail, events) = Tail::start(command)?;
         let again = Duration::from_secs(2);
         let watch = Watch { events, version: version.to_owned(), calm: CALM, longest: LONGEST, spread: SPREAD, again };
-        let (address, token) = (self.address.clone(), self.token.clone());
-        let mark = Mark(self.marked("/healthz"));
-        watch.answers(&mark, |path| is_well(&address, path, version))?;
-        let mut asks = vec![(self.marked(INDEX), None, false, 401), (self.marked("/token"), Some("junk"), true, 401)];
+        let token = self.token.clone();
+        let mut questions = vec![
+            self.health(),
+            Question { path: self.marked(INDEX), token: None, is_post: false, wanted: 401 },
+            Question { path: self.marked("/token"), token: Some("junk"), is_post: true, wanted: 401 },
+        ];
         if token.is_some() {
-            asks.push((INDEX.to_owned(), token.as_deref(), false, 200));
+            questions.push(Question { path: INDEX.to_owned(), token: token.as_deref(), is_post: false, wanted: 200 });
         } else {
             say(&format!("{version}: is asked for no package, as MUZTAZH_TOKEN isn't set"));
         }
-        for (path, token, is_post, wanted) in asks {
-            let status = ask(&address, &path, version, token, is_post)?;
-            if status != wanted {
-                return Err(format!("{path}: {status} and not {wanted}"));
-            }
-            // Cloudflare may have given the question to the old one.
-            watch.answered(&path, wanted.into())?;
-        }
+        watch.answers(&questions, &mut Asker::new(&self.address, version))?;
         self.watched = Some((watch, tail));
         Ok(())
     }
 
     fn watch(&mut self, version: &str, enough: usize) -> Result<usize, String> {
-        let mark = Mark(self.marked("/healthz"));
-        self.watched()?.clients(enough, &mark, |path| is_well(&self.address, path, version))
+        let last = self.health();
+        self.watched()?.clients(enough, &last, &mut Asker::new(&self.address, version))
     }
+}
+
+/// Does this until it is done, a few times at most.
+fn tries(pause: Duration, mut once: impl FnMut() -> Result<(), String>) -> Result<(), String> {
+    let mut done = once();
+    for _ in 1..TRIES {
+        if done.is_ok() {
+            break;
+        }
+        rest(pause);
+        done = once();
+    }
+    done
+}
+
+#[expect(clippy::disallowed_methods, reason = "nothing says when a network is there again, or that a process has ended")]
+fn rest(pause: Duration) {
+    std::thread::sleep(pause);
 }
 
 /// `wrangler tail`, which runs until this is dropped.
 struct Tail(Child);
 
 impl Tail {
-    fn start(mut command: Command) -> Result<(Tail, std::sync::mpsc::Receiver<Value>), String> {
-        let mut child = command.stdout(Stdio::piped()).spawn().map_err(|error| format!("wrangler: {error}"))?;
-        let out = child.stdout.take();
-        let tail = Tail(child);
-        let out = out.ok_or("wrangler tail: no output")?;
+    fn start(mut command: Command) -> Result<(Tail, Receiver<Value>), String> {
+        let child = command.stdout(Stdio::piped()).stderr(Stdio::piped()).spawn();
+        let mut tail = Tail(child.map_err(|error| format!("wrangler: {error}"))?);
+        let (Some(out), Some(errors)) = (tail.0.stdout.take(), tail.0.stderr.take()) else {
+            return Err("wrangler tail: no output".to_owned());
+        };
         let (sender, events) = channel();
+        let gaps = sender.clone();
+        std::thread::spawn(move || {
+            for line in BufReader::new(errors).lines().map_while(Result::ok) {
+                let _ = writeln!(std::io::stderr(), "{line}");
+                // It connects again by itself, and what happened meanwhile isn't told.
+                if line.contains(LOST) && gaps.send(json!({"event": {"type": GAP}})).is_err() {
+                    break;
+                }
+            }
+        });
         std::thread::spawn(move || {
             let all = serde_json::Deserializer::from_reader(BufReader::new(out)).into_iter::<Value>();
             all.map_while(Result::ok).all(|event| sender.send(event).is_ok())
@@ -197,8 +227,16 @@ impl Drop for Tail {
     /// `wrangler` only starts another process, which goes on without it, and Cloudflare allows ten that watch. The other one
     /// signs off when it is asked to end, and `wrangler` ends with it.
     fn drop(&mut self) {
-        let asked = Command::new("pkill").args(["-TERM", "-P", &self.0.id().to_string()]).status();
-        if !asked.is_ok_and(|status| status.success()) {
+        let id = self.0.id().to_string();
+        let to_its_child = |signal: &str| Command::new("pkill").args([signal, "-P", &id]).status().is_ok_and(|status| status.success());
+        let start = Instant::now();
+        if to_its_child("-TERM") {
+            while start.elapsed() < END && matches!(self.0.try_wait(), Ok(None)) {
+                rest(END / 100);
+            }
+        }
+        if matches!(self.0.try_wait(), Ok(None)) {
+            to_its_child("-KILL");
             let _ = self.0.kill();
         }
         let _ = self.0.wait();
@@ -212,7 +250,11 @@ fn deployments(text: &str) -> Result<Vec<Deployment>, String> {
     let share = |one: &Value| Some((one["version_id"].as_str()?.to_owned(), one["percentage"].as_f64()?));
     let read = |one: &Value| {
         let message = one["annotations"]["workers/message"].as_str().unwrap_or_default().to_owned();
-        Some(Deployment { shares: one["versions"].as_array()?.iter().map(share).collect::<Option<_>>()?, message })
+        Some(Deployment {
+            id: one["id"].as_str()?.to_owned(),
+            shares: one["versions"].as_array()?.iter().map(share).collect::<Option<_>>()?,
+            message,
+        })
     };
     all.iter().map(read).collect::<Option<_>>().ok_or_else(cant)
 }
@@ -234,7 +276,8 @@ mod tests {
         let all = deployments(text).unwrap();
         assert!(all[0].alone() == Some("a") && all[0].message == "main 1", "{all:?}");
         assert!(all[1].alone().is_none() && all[1].shares == [("b".to_owned(), 87.5), ("c".to_owned(), 12.5)], "{all:?}");
-        for wrong in ["", "{}", r#"[{"versions": [{"version_id": "a"}]}]"#, "[{}]"] {
+        assert!(all[0].id == "1" && all[1].id == "2", "{all:?}");
+        for wrong in ["", "{}", r#"[{"id": "1", "versions": [{"version_id": "a"}]}]"#, r#"[{"versions": []}]"#, "[{}]"] {
             deployments(wrong).unwrap_err();
         }
     }
@@ -247,11 +290,35 @@ mod tests {
     }
 
     #[test]
-    fn nothing_is_left_of_a_tail() {
+    fn a_tokens_owner_keeps_it() {
+        let wrangler = Wrangler::new(PathBuf::from("."), String::new(), Some("mzt_x".to_owned()));
+        let command = wrangler.command(&["--version"]);
+        assert!(command.get_envs().any(|(name, value)| name == "MUZTAZH_TOKEN" && value.is_none()), "{command:?}");
+    }
+
+    #[test]
+    fn it_is_tried_three_times() {
+        for (fails, done) in [(0, 1), (2, 3), (9, 3)] {
+            let mut tried = 0;
+            let once = || {
+                tried += 1;
+                if tried > fails { Ok(()) } else { Err("no".to_owned()) }
+            };
+            assert_eq!(tries(Duration::ZERO, once).is_ok(), fails < 3);
+            assert_eq!(tried, done);
+        }
+    }
+
+    /// As `wrangler` is: a process that starts another, and waits for it.
+    fn tail(script: &str) -> (Tail, Receiver<Value>) {
         let mut command = Command::new("sh");
-        // As `wrangler` does: a process that starts another, and waits for it.
-        command.args(["-c", "sh -c 'echo \"{\\\"pid\\\": $$}\"; exec sleep 60' & wait; exit 0"]);
-        let (tail, events) = Tail::start(command).unwrap();
+        command.args(["-c", "sh -c \"$1\" & wait; exit 0", "sh", script]);
+        Tail::start(command).unwrap()
+    }
+
+    #[test]
+    fn nothing_is_left_of_a_tail() {
+        let (tail, events) = tail(r#"echo "{\"pid\": $$}"; exec sleep 60"#);
         let pid = events.recv().unwrap()["pid"].to_string();
         let is_there = || Command::new("kill").args(["-0", &pid]).stderr(Stdio::null()).status().unwrap().success();
         assert!(is_there());
@@ -259,5 +326,12 @@ mod tests {
         // Its output is closed, so it has ended.
         events.recv().unwrap_err();
         assert!(!is_there());
+    }
+
+    #[test]
+    fn a_lost_connection_is_a_gap() {
+        let (_tail, events) =
+            tail("echo Banner >&2; echo 'Tail connection lost. Reconnecting (attempt 1 of 5) in 1s...' >&2; exec sleep 60");
+        assert_eq!(events.recv().unwrap()["event"]["type"], GAP);
     }
 }

@@ -14,13 +14,14 @@ const BACK: &str = "back";
 
 #[derive(Clone, Debug)]
 pub(crate) struct Deployment {
+    pub(crate) id: String,
     /// Versions, and how many percent of the requests each has.
     pub(crate) shares: Vec<(String, f64)>,
     pub(crate) message: String,
 }
 
 impl Deployment {
-    /// The version that has all requests.
+    /// The version that has all requests, and was found good if it was deployed here: until then the old one is beside it.
     pub(crate) fn alone(&self) -> Option<&str> {
         if let [(version, _)] = self.shares.as_slice() { Some(version) } else { None }
     }
@@ -46,6 +47,29 @@ pub(crate) fn say(text: &str) {
     let _ = writeln!(std::io::stdout(), "{text}");
 }
 
+/// One deploy.
+struct Run {
+    old: String,
+    new: String,
+    /// The deployment that it found.
+    found: String,
+    /// Of each of its own deployments. Nobody else's has this one, as it names the new version.
+    message: String,
+}
+
+enum Fail {
+    /// Something is wrong with the new version, or it isn't known that nothing is.
+    Bad(String),
+    /// Somebody else has changed what is in use, and is to be left alone.
+    Other(String),
+}
+
+impl From<String> for Fail {
+    fn from(why: String) -> Fail {
+        Fail::Bad(why)
+    }
+}
+
 /// Returns the name of the new version, which has all requests then.
 pub(crate) fn roll_out(cloudflare: &mut impl Cloudflare, message: &str) -> Result<String, String> {
     let now = cloudflare.deployments()?.pop().ok_or("there is no deployment yet: the first one is made with `wrangler deploy`")?;
@@ -54,42 +78,52 @@ pub(crate) fn roll_out(cloudflare: &mut impl Cloudflare, message: &str) -> Resul
     })?;
     let new = cloudflare.upload(message)?;
     say(&format!("{new}: uploaded. {old} has all requests"));
-    let Err(why) = steps(cloudflare, old, &new, message) else { return Ok(new) };
-    if let Ok(Some(other)) = stranger(cloudflare, old, &new) {
-        return Err(format!("{new}: {why}\nNothing was put back, as {other} is in use by now: another deploy is under way"));
-    }
+    let run = Run { old: old.to_owned(), message: format!("{message}, {new}"), new, found: now.id };
+    let Run { old, new, .. } = &run;
+    let why = match run.steps(cloudflare) {
+        Ok(()) => return Ok(run.new),
+        Err(Fail::Other(why)) => return Err(format!("{new}: {why}")),
+        // If that can't be told now, it is better put back.
+        Err(Fail::Bad(why)) => match run.is_undisturbed(cloudflare) {
+            Err(Fail::Other(other)) => return Err(format!("{new}: {why}\n{other}")),
+            _ => why,
+        },
+    };
     Err(match cloudflare.put_back(old, &format!("{BACK} from {new}")) {
         Ok(()) => format!("{new}: {why}\n{old} has all requests again"),
         Err(error) => format!("{new}: {why}\nAND IT MAY STILL BE IN USE: {error}\nTry `back {old}`"),
     })
 }
 
-fn steps(cloudflare: &mut impl Cloudflare, old: &str, new: &str, message: &str) -> Result<(), String> {
-    split(cloudflare, old, new, 0, message)?;
-    cloudflare.try_out(new)?;
-    say(&format!("{new}: answers as it should"));
-    split(cloudflare, old, new, SHARE, message)?;
-    say(&format!("{new}: has {SHARE}% of the requests, and needs {ENOUGH} of clients"));
-    say(&format!("{new}: {} requests of clients without an error", cloudflare.watch(new, ENOUGH)?));
-    split(cloudflare, old, new, 100, message)?;
-    say(&format!("{new}: has all requests"));
-    say(&format!("{new}: {} more without an error", cloudflare.watch(new, 0)?));
-    Ok(())
-}
-
-fn split(cloudflare: &impl Cloudflare, old: &str, new: &str, share: u8, message: &str) -> Result<(), String> {
-    if let Some(other) = stranger(cloudflare, old, new)? {
-        return Err(format!("{other} is in use by now"));
+impl Run {
+    fn steps(&self, cloudflare: &mut impl Cloudflare) -> Result<(), Fail> {
+        let new = &self.new;
+        self.split(cloudflare, 0)?;
+        cloudflare.try_out(new)?;
+        say(&format!("{new}: answers as it should"));
+        self.split(cloudflare, SHARE)?;
+        say(&format!("{new}: has {SHARE}% of the requests, and needs {ENOUGH} of clients"));
+        say(&format!("{new}: {} requests of clients without an error", cloudflare.watch(new, ENOUGH)?));
+        self.split(cloudflare, 100)?;
+        say(&format!("{new}: has all requests"));
+        say(&format!("{new}: {} more without an error", cloudflare.watch(new, 0)?));
+        // Only now is it one that another deploy may go back to.
+        self.is_undisturbed(cloudflare)?;
+        Ok(cloudflare.split(&[(new, 100)], &self.message)?)
     }
-    let shares = [(old, 100 - share), (new, share)];
-    cloudflare.split(if share == 100 { &shares[1..] } else { &shares }, message)
-}
 
-/// A version in use that is neither of these.
-fn stranger(cloudflare: &impl Cloudflare, old: &str, new: &str) -> Result<Option<String>, String> {
-    let newest = cloudflare.deployments()?.pop();
-    let mut versions = newest.into_iter().flat_map(|newest| newest.shares).map(|(version, _)| version);
-    Ok(versions.find(|version| version != old && version != new))
+    fn split(&self, cloudflare: &impl Cloudflare, share: u8) -> Result<(), Fail> {
+        self.is_undisturbed(cloudflare)?;
+        Ok(cloudflare.split(&[(&self.old, 100 - share), (&self.new, share)], &self.message)?)
+    }
+
+    /// Whether the newest deployment is the one that it found, or its own.
+    fn is_undisturbed(&self, cloudflare: &impl Cloudflare) -> Result<(), Fail> {
+        match cloudflare.deployments()?.pop() {
+            Some(newest) if newest.id == self.found || newest.message == self.message => Ok(()),
+            newest => Err(Fail::Other(format!("somebody else has changed what is in use, and it was left like that: {newest:?}"))),
+        }
+    }
 }
 
 /// Gives all requests to this version, or else to the last one that had them all before. Returns its name.
@@ -124,8 +158,9 @@ mod tests {
         deployments: RefCell<Vec<Deployment>>,
         fails: Vec<&'static str>,
         done: RefCell<Vec<String>>,
-        /// After so many things done somebody else deploys.
+        /// After so many things done somebody else does this.
         other_after: Cell<Option<usize>>,
+        other: RefCell<Option<Deployment>>,
     }
 
     impl Noted {
@@ -136,7 +171,8 @@ mod tests {
             let fails = self.fails.iter().any(|one| what.starts_with(one));
             self.done.borrow_mut().push(what);
             if self.other_after.get() == Some(self.done.borrow().len()) {
-                self.deployments.borrow_mut().push(shared("old", "other", 0));
+                let other = self.other.borrow().clone();
+                self.deployments.borrow_mut().extend(other);
             }
             if fails { Err("no".to_owned()) } else { Ok(()) }
         }
@@ -151,7 +187,7 @@ mod tests {
         }
         fn split(&self, shares: &[(&str, u8)], message: &str) -> Result<(), String> {
             let all = shares.iter().map(|(version, share)| ((*version).to_owned(), f64::from(*share))).collect();
-            self.deployments.borrow_mut().push(Deployment { shares: all, message: message.to_owned() });
+            self.deployments.borrow_mut().push(Deployment { id: "its".to_owned(), shares: all, message: message.to_owned() });
             let shares: Vec<_> = shares.iter().map(|(version, share)| format!("{version}={share}")).collect();
             self.note(format!("split {}", shares.join(" ")))
         }
@@ -168,16 +204,24 @@ mod tests {
         }
     }
 
-    const ALL: [&str; 7] =
-        ["upload main", "split old=100 new=0", "try new", "split old=90 new=10", "watch new 20", "split new=100", "watch new 0"];
+    const ALL: [&str; 8] = [
+        "upload main",
+        "split old=100 new=0",
+        "try new",
+        "split old=90 new=10",
+        "watch new 20",
+        "split old=0 new=100",
+        "watch new 0",
+        "split new=100",
+    ];
 
     fn alone(version: &str) -> Deployment {
-        Deployment { shares: vec![(version.to_owned(), 100.0)], message: "main".to_owned() }
+        Deployment { id: format!("{version} alone"), shares: vec![(version.to_owned(), 100.0)], message: "main".to_owned() }
     }
 
     fn shared(old: &str, new: &str, share: u8) -> Deployment {
         let shares = vec![(old.to_owned(), f64::from(100 - share)), (new.to_owned(), f64::from(share))];
-        Deployment { shares, message: "main".to_owned() }
+        Deployment { id: format!("{old} {new} {share}"), shares, message: "main".to_owned() }
     }
 
     #[test]
@@ -212,7 +256,9 @@ mod tests {
 
     #[test]
     fn nothing_is_done_without_an_upload_or_beside_another_deploy() {
-        for (deployments, done) in [(vec![], 0), (vec![alone("old"), shared("old", "other", 10)], 0), (vec![alone("old")], 1)] {
+        // The last step of the other one is no exception: nobody knows yet whether its version is good.
+        let others = [shared("old", "other", 10), shared("old", "other", 100)].map(|other| (vec![alone("old"), other], 0));
+        for (deployments, done) in [(vec![], 0), (vec![alone("old")], 1)].into_iter().chain(others) {
             let mut cloudflare = Noted { fails: vec!["upload"], ..Noted::after(deployments) };
             roll_out(&mut cloudflare, "main").unwrap_err();
             assert_eq!(cloudflare.done.borrow().len(), done);
@@ -220,23 +266,36 @@ mod tests {
     }
 
     #[test]
-    fn another_deploy_that_began_meanwhile_is_left_alone() {
-        for after in [1, 3, 5] {
-            let mut cloudflare = Noted::after(vec![alone("old")]);
-            cloudflare.other_after = Cell::new(Some(after));
-            let why = roll_out(&mut cloudflare, "main").unwrap_err();
-            assert!(why.contains("other is in use by now"), "{why}");
-            assert_eq!(*cloudflare.done.borrow(), ALL[..after]);
+    fn what_somebody_else_did_meanwhile_is_left_alone() {
+        // Another deploy, and somebody who puts the old version back by hand.
+        for other in [shared("old", "other", 0), Deployment { message: BACK.to_owned(), ..alone("old") }] {
+            let other = Deployment { id: "others".to_owned(), ..other };
+            // Before each split, and while it is watched with all requests.
+            for after in [1, 3, 5, 7] {
+                for fails in [vec![], vec![ALL[after - 1]]] {
+                    if after == 1 && !fails.is_empty() {
+                        continue;
+                    }
+                    let mut cloudflare = Noted { fails, ..Noted::after(vec![alone("old")]) };
+                    (cloudflare.other_after, cloudflare.other) = (Cell::new(Some(after)), RefCell::new(Some(other.clone())));
+                    let why = roll_out(&mut cloudflare, "main").unwrap_err();
+                    assert!(why.contains("somebody else has changed"), "{why}");
+                    assert_eq!(*cloudflare.done.borrow(), ALL[..after]);
+                }
+            }
         }
     }
 
     #[test]
     fn back_is_to_the_last_other_version_that_had_all_requests() {
-        let rolled_out = [alone("older"), alone("old"), shared("old", "new", 0), shared("old", "new", 10), alone("new")];
-        for (until, to) in [(5, Some("old")), (4, Some("old")), (3, Some("old")), (2, Some("older")), (1, None), (0, None)] {
+        let steps = [0, 10, 100].map(|share| shared("old", "new", share));
+        let rolled_out = [vec![alone("older"), alone("old")], steps.to_vec(), vec![alone("new")]].concat();
+        for (until, to) in
+            [(6, Some("old")), (5, Some("old")), (4, Some("old")), (3, Some("old")), (2, Some("older")), (1, None), (0, None)]
+        {
             assert_eq!(before(&rolled_out[..until]).ok().as_deref(), to, "{until}");
         }
-        let cloudflare = Noted::after(rolled_out.to_vec());
+        let cloudflare = Noted::after(rolled_out.clone());
         assert_eq!(back(&cloudflare, None).unwrap(), "old");
         back(&cloudflare, None).unwrap_err();
         assert_eq!(back(&cloudflare, Some("oldest".to_owned())).unwrap(), "oldest");
