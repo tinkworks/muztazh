@@ -123,7 +123,12 @@ fn set_up(client: Setup) -> Result<(), String> {
     }
     // Before the address, which a stranger's pull request may not get either.
     if token.is_empty() {
-        return turn_off(client, &home, "no token in MUZTAZH_TOKEN");
+        turn_off(client, &home, "no token in MUZTAZH_TOKEN")?;
+        // In a job that is meant: a stranger's pull request gets no token. A person would take it for done.
+        if !is_github_job() {
+            eprintln!("muztazh: {name} isn't set up. Set MUZTAZH_URL and MUZTAZH_TOKEN, and run this again");
+        }
+        return Ok(());
     }
     let (url, token) = (setup::address(&url)?, setup::token(&token)?);
     match health::ask(url, token)? {
@@ -133,11 +138,15 @@ fn set_up(client: Setup) -> Result<(), String> {
     Ok(())
 }
 
+fn is_github_job() -> bool {
+    std::env::var("GITHUB_ACTIONS").is_ok_and(|value| value == "true")
+}
+
 /// Because muztazh can't be used now, though it should be.
 fn do_without(client: Client, home: &Path, why: &str) -> Result<(), String> {
     turn_off(client, home, why)?;
     // Or nobody sees that every job does without it, as with a wrong address.
-    if std::env::var("GITHUB_ACTIONS").is_ok_and(|value| value == "true") {
+    if is_github_job() {
         let why = why.replace(['\r', '\n'], " ");
         println!("::warning::{} uses the public registries, because muztazh can't be used: {why}", client.name());
     }

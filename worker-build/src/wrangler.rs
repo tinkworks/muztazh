@@ -52,9 +52,16 @@ impl Wrangler {
         command
     }
 
+    /// Says what to do if `wrangler` isn't there or isn't signed in. What else may be wrong, the deploy itself finds out.
+    pub(crate) fn can_deploy(&self) -> Result<(), String> {
+        let out = self.command(&["whoami"]).output().map_err(|error| not_started(&error))?;
+        let said = [out.stdout, out.stderr].map(|said| String::from_utf8_lossy(&said).into_owned()).concat();
+        signed_in(&said)
+    }
+
     /// What it printed, if it did what it was told.
     fn run(&self, args: &[&str]) -> Result<String, String> {
-        let out = self.command(args).output().map_err(|error| format!("wrangler: {error}"))?;
+        let out = self.command(args).output().map_err(|error| not_started(&error))?;
         let said = String::from_utf8_lossy(&out.stdout).into_owned();
         if out.status.success() {
             return Ok(said);
@@ -76,6 +83,24 @@ impl Wrangler {
     fn watched(&self) -> Result<&Watch, String> {
         self.watched.as_ref().map(|(watch, _)| watch).ok_or_else(|| "nothing is watched".to_owned())
     }
+}
+
+fn not_started(error: &std::io::Error) -> String {
+    match error.kind() {
+        std::io::ErrorKind::NotFound => {
+            "there is no `wrangler` on the PATH: install it (https://developers.cloudflare.com/workers/wrangler/install-and-update/)"
+                .to_owned()
+        }
+        _ => format!("wrangler: {error}"),
+    }
+}
+
+/// From what `wrangler whoami` said. It doesn't always fail when nobody is signed in.
+fn signed_in(said: &str) -> Result<(), String> {
+    if said.to_lowercase().contains("not authenticated") {
+        return Err("`wrangler` isn't signed in to Cloudflare: run `wrangler login`, or set CLOUDFLARE_API_TOKEN".to_owned());
+    }
+    Ok(())
 }
 
 /// Asks this version, as long as it is in use at all.
@@ -304,6 +329,15 @@ mod tests {
         let wrangler = Wrangler::new(PathBuf::from("."), String::new(), Some("mzt_x".to_owned()));
         let command = wrangler.command(&["--version"]);
         assert!(command.get_envs().any(|(name, value)| name == "MUZTAZH_TOKEN" && value.is_none()), "{command:?}");
+    }
+
+    #[test]
+    fn a_missing_or_signed_out_wrangler_is_named_with_what_to_do() {
+        let missing = not_started(&std::io::Error::from(std::io::ErrorKind::NotFound));
+        assert!(missing.contains("no `wrangler` on the PATH: install it"), "{missing}");
+        let out = signed_in("You are not authenticated. Please run `wrangler login`.\n").unwrap_err();
+        assert!(out.contains("run `wrangler login`, or set CLOUDFLARE_API_TOKEN"), "{out}");
+        assert!(signed_in("You are logged in with an API Token.\n").is_ok());
     }
 
     #[test]
