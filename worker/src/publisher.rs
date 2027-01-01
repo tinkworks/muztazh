@@ -7,10 +7,9 @@ use serde::Deserialize;
 
 use crate::cargo::{Line, version};
 
-/// The Durable Object that says when crates.io's API may be asked next.
-pub(crate) const TURN: &str = "/crates-io-turn";
-/// How a Durable Object is asked for the publishers of versions, and the header it names them in.
-pub(crate) const QUERY: &str = "?by=";
+/// How a Durable Object is asked for the publishers of versions, for an index and for a file, and the header it names them in.
+const QUERY: &str = "?by=";
+const FIRST: &str = "?by-first=";
 pub(crate) const BY: &str = "x-by";
 /// Versions asked about in one request to crates.io.
 pub(crate) const MOST: usize = 50;
@@ -54,21 +53,32 @@ impl Publishers {
     }
 }
 
-/// Asks for the publishers of these versions.
+/// Asks for the publishers of these versions of an index, which nobody waits for.
 pub(crate) fn query<'a>(lines: impl Iterator<Item = &'a Line>) -> String {
+    format!("{QUERY}{}", named(lines))
+}
+
+/// Asks for the publisher of this version before others are asked about: its file is waited for.
+pub(crate) fn query_first(line: &Line) -> String {
+    format!("{FIRST}{}", named(std::iter::once(line)))
+}
+
+fn named<'a>(lines: impl Iterator<Item = &'a Line>) -> String {
     // Any other can't be a part of an address.
     let fit = lines.filter(|line| version(&line.vers).is_some_and(|version| version == line.vers));
     let all: Vec<_> = fit.take(KEPT).map(|line| format!("{}:{}", line.vers, line.cksum)).collect();
-    format!("{QUERY}{}", all.join(","))
+    all.join(",")
 }
 
-/// Versions and their SHA-256s, as `query` has them after its `QUERY`.
-pub(crate) fn wanted(text: &str) -> Vec<(String, String)> {
+/// What `query` or `query_first` asks: versions and their SHA-256s, and whether a file is waited for.
+pub(crate) fn wanted(query: &str) -> Option<(Vec<(String, String)>, bool)> {
+    let of_index = query.strip_prefix(QUERY).map(|text| (text, false));
+    let (text, is_first) = of_index.or_else(|| Some((query.strip_prefix(FIRST)?, true)))?;
     let one = |one: &str| {
         let (number, sha256) = one.split_once(':')?;
         Some((version(number)?, is_sha256(sha256).then(|| sha256.to_owned())?))
     };
-    text.split(',').filter_map(one).collect()
+    Some((text.split(',').filter_map(one).collect(), is_first))
 }
 
 /// Where crates.io's API says who published these versions.
@@ -206,7 +216,10 @@ mod tests {
     fn a_question_is_read_as_it_was_written() {
         let line = |version: &str| Line { vers: version.to_owned(), cksum: sum(1), ..Line::default() };
         let lines = [line("1.0.0+abi.2"), line("1.0.1,2"), line("1.0.1-rc.1"), line("../x")];
-        let wanted = wanted(query(lines.iter()).strip_prefix(QUERY).unwrap());
+        let (wanted, is_first) = wanted(&query(lines.iter())).unwrap();
+        assert!(!is_first);
+        assert_eq!(super::wanted(&query_first(&lines[0])), Some((vec![("1.0.0+abi.2".to_owned(), sum(1))], true)));
+        assert_eq!(super::wanted("?now"), None);
         assert_eq!(wanted, ["1.0.0+abi.2", "1.0.1-rc.1"].map(|version| (version.to_owned(), sum(1))));
         assert_eq!(address("https://x", "a", &wanted), "https://x/crates/a/versions?nums%5B%5D=1.0.0%2Babi.2&nums%5B%5D=1.0.1-rc.1");
     }

@@ -22,7 +22,8 @@ use crate::file::{Begun, MAX_SUM, Opened, in_header, md5, open, uploaded_at};
 use crate::hold::{self, Good, Hold, INDEX, seconds};
 use crate::job;
 use crate::maven::{self, Kind, Sum};
-use crate::publisher::{self, BY, MOST, Publishers, TURN};
+use crate::publisher::{self, BY, MOST, Publishers};
+use crate::turn::{FIRST, HURRY, LATER, LONGEST, Line, TURN, Turn};
 use crate::upstream::{self, Got, Known, body, length, read};
 use crate::versions::{self, Search};
 
@@ -51,14 +52,12 @@ pub(crate) const NEWEST: &str = "newest";
 const NOTE: &str = "note";
 /// And under this one the object of a crate's index who published its versions.
 const PUBLISHERS: &str = "publishers";
-/// Milliseconds between two requests to crates.io's API, which allows one a second, and how long one may wait for its turn.
-const APART: f64 = 1_100.0;
-const LINE: f64 = 60_000.0;
-/// Milliseconds and bytes its answer may have. A version has some KB there.
+/// Milliseconds and bytes the answer of crates.io's API may have. A version has some KB there.
 const WAIT_WHO: u32 = 10_000;
 const MAX_WHO: u32 = 8 << 20;
-/// Milliseconds for all of that, whatever hangs.
-const WAIT_ASKING: u32 = 90_000;
+/// Milliseconds for that and the wait before it, whatever hangs.
+#[expect(clippy::cast_possible_truncation, clippy::cast_sign_loss, reason = "far below 2^32")]
+const WAIT_ASKING: u32 = LONGEST as u32 + 30_000;
 
 /// How it was found out where something is.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -144,8 +143,8 @@ struct Inner {
     /// The question who published versions of this crate, while it is under way, and until when it isn't asked again.
     asking: RefCell<Option<Asking>>,
     rest_who: Cell<f64>,
-    /// When crates.io's API may be asked next, in the one object that says so.
-    turn: Cell<f64>,
+    /// Who waits to ask crates.io's API, in the one object that has the line.
+    line: RefCell<Line>,
 }
 
 #[wasm_bindgen]
@@ -153,13 +152,13 @@ impl One {
     #[wasm_bindgen(constructor)]
     pub fn new(state: JsValue, env: JsValue) -> One {
         let (state, env) = (state.unchecked_into(), env.unchecked_into());
-        let (running, rest, asking, rest_who, turn) = Default::default();
-        One(Rc::new(Inner { state, env, running, rest, asking, rest_who, turn }))
+        let (running, rest, asking, rest_who, line) = Default::default();
+        One(Rc::new(Inner { state, env, running, rest, asking, rest_who, line }))
     }
 
     /// For a path that names something: sees to it that it is in R2, or says where else it is. With `?now` an index is
     /// checked although it isn't due, and with `?soon` if it is older than one that is good for the shortest time. With `?known` upstream isn't asked: it is a 404 if nothing was noted.
-    /// With `?by=` it is found out who published these versions of a crate. What is known of that is in each answer about its index.
+    /// With a `publisher::query` it is found out who published these versions of a crate. What is known of that is in each answer about its index.
     pub fn fetch(&self, request: Request) -> Promise {
         let inner = Rc::clone(&self.0);
         future_to_promise(async move {
@@ -168,14 +167,14 @@ impl One {
                 return Ok(inner.key(&url.search()).await?.into());
             }
             if url.pathname() == TURN {
-                return Ok(inner.turn().await?.into());
+                return Ok(inner.turn(&url.search()).await?.into());
             }
             let (asked, query) = (Asked::read(&url.pathname()), url.search());
             let index = if let Some(Asked::Cargo(cargo::Asked::Index(name))) = &asked { Some(name.clone()) } else { None };
             let got = match asked {
                 Some(_) if query == "?known" => inner.known().await,
-                Some(_) if let (Some(name), Some(wanted)) = (&index, query.strip_prefix(publisher::QUERY)) => {
-                    inner.find_out(name, wanted).await.map(|()| (Is::Here, Source::Hit, 0.0))
+                Some(_) if let (Some(name), Some((wanted, is_first))) = (&index, publisher::wanted(&query)) => {
+                    inner.find_out(name, &wanted, is_first).await.map(|()| (Is::Here, Source::Hit, 0.0))
                 }
                 Some(asked) => inner.see_to(asked, When::read(&query)).await,
                 None => Err(Fail::Missing),
@@ -220,16 +219,26 @@ impl Inner {
         text(200, &key)
     }
 
-    /// Answers when crates.io's API may be asked: it is the same API for all crates, and there is one object of this name.
-    async fn turn(&self) -> Result<Response, JsValue> {
-        let (now, at) = (now(), self.turn.get().max(now()));
-        if at - now > LINE {
-            return text(503, "too many are waiting\n");
+    /// Answers when crates.io's API may be asked about a crate.
+    async fn turn(&self, query: &str) -> Result<Response, JsValue> {
+        if let Some(name) = query.strip_prefix(HURRY) {
+            self.line.borrow_mut().hurry(name);
+            return nothing(204);
         }
-        self.turn.set(at + APART);
-        #[expect(clippy::cast_possible_truncation, clippy::cast_sign_loss, reason = "from 0 to `LINE`")]
-        within((at - now) as u32, pending::<()>()).await?;
-        nothing(204)
+        let (name, is_first) = match (query.strip_prefix(FIRST), query.strip_prefix(LATER)) {
+            (Some(name), _) => (name, true),
+            (_, Some(name)) => (name, false),
+            _ => return text(404, "not found\n"),
+        };
+        loop {
+            let turn = self.line.borrow_mut().ask(name, is_first, now());
+            match turn {
+                Turn::Now => return nothing(204),
+                Turn::TooLong => return text(503, "too many are waiting\n"),
+                #[expect(clippy::cast_possible_truncation, clippy::cast_sign_loss, reason = "a second at most")]
+                Turn::Wait(more) => within(more as u32 + 1, pending::<()>()).await?,
+            };
+        }
     }
 
     async fn publishers(&self) -> Result<Publishers, JsValue> {
@@ -237,8 +246,8 @@ impl Inner {
     }
 
     /// Sees to it that it is known who published these versions of a crate, but for those that crates.io's API doesn't have yet.
-    async fn find_out(self: &Rc<Self>, name: &str, wanted: &str) -> Result<(), Fail> {
-        let wanted = publisher::wanted(wanted);
+    /// `is_first` if a file is waited for.
+    async fn find_out(self: &Rc<Self>, name: &str, wanted: &[(String, String)], is_first: bool) -> Result<(), Fail> {
         // The first time it may be a question of somebody else's that is waited for.
         for _ in 0..3 {
             let known = self.publishers().await?;
@@ -247,17 +256,21 @@ impl Inner {
                 break;
             }
             let asking = self.asking.borrow().clone();
-            asking.unwrap_or_else(|| self.ask_who(name.to_owned(), missing)).await?;
+            if is_first && asking.is_some() {
+                // If that fails the question comes as late as it would have, and who waits is told.
+                let _ = self.env.ask_one(TURN, &format!("{HURRY}{name}")).await;
+            }
+            asking.unwrap_or_else(|| self.ask_who(name.to_owned(), missing, is_first)).await?;
         }
         Ok(())
     }
 
     /// Asks crates.io. It goes on when nobody waits for it any more.
-    fn ask_who(self: &Rc<Self>, name: String, wanted: Vec<(String, String)>) -> Asking {
+    fn ask_who(self: &Rc<Self>, name: String, wanted: Vec<(String, String)>, is_first: bool) -> Asking {
         let inner = Rc::clone(self);
         let work = async move {
             let late = || Fail::Upstream(format!("crates.io: who published {name} didn't come in {} s", WAIT_ASKING / 1000));
-            let got = within(WAIT_ASKING, inner.ask_crates_io(&name, &wanted)).await;
+            let got = within(WAIT_ASKING, inner.ask_crates_io(&name, &wanted, is_first)).await;
             let got = got.map_err(Fail::from).and_then(|got| got.ok_or_else(late)?);
             // One that it doesn't know may be a moment too new for it.
             if !matches!(got, Ok(true)) {
@@ -281,9 +294,10 @@ impl Inner {
     }
 
     /// Returns whether crates.io knew all of them.
-    async fn ask_crates_io(&self, name: &str, wanted: &[(String, String)]) -> Result<bool, Fail> {
+    async fn ask_crates_io(&self, name: &str, wanted: &[(String, String)], is_first: bool) -> Result<bool, Fail> {
         let url = &publisher::address(&self.env.base("CARGO_API", "https://crates.io/api/v1")?, name, wanted);
-        if self.env.ask_one(TURN, "").await?.status() != 204 {
+        let turn = format!("{}{name}", if is_first { FIRST } else { LATER });
+        if self.env.ask_one(TURN, &turn).await?.status() != 204 {
             return Err(Fail::Upstream(format!("{}: too many questions are waiting", upstream::shown(url))));
         }
         let got = upstream::once(url, &Known::default(), WAIT_WHO, async |got| body(url, &got.file(url)?, MAX_WHO).await).await;
