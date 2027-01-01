@@ -203,10 +203,12 @@ A version is let through 3 days after it was published, because most malicious r
     versions of a crate are one question. Of over 100 that are held, the older ones stay held. The Durable Object of the crate's index keeps the answer, by the SHA-256 of the
     file: a version that is deleted and published again, maybe by somebody else, is another one.
   - crates.io allows one request a second. One Durable Object for all crates gives out the turns, 1.1 s apart.
-  - **Without an answer a version is held.** The index doesn't wait for one longer than 3 seconds, and is good for 30 then.
+  - **Without an answer a version is held.** The index doesn't wait for one: it is good for 10 seconds then, and the answer
+    counts from the next on. It waited for up to 3 seconds at first, and a build that met 11 crates with something new took 12
+    seconds for `cargo fetch` and not 4 (muztazh's own CI, one run each, 2027-01-01), for versions of others.
     The file waits for 15, and is a 502 then and no 403: it may be one of those let through. After a failure
     crates.io isn't asked about that crate for 30 seconds, or until its Durable Object is out of memory.
-  - Not seen yet: whether crates.io answers this to a Worker on Cloudflare, as it does elsewhere (tried on 2026-12-31).
+  - crates.io answers this to a Worker on Cloudflare too, in about 0.2 seconds (seen on 2027-01-01).
 - **With Maven a group is enough** (`maven from GROUP`, for it and all below it), because Maven Central checks who owns
   the domain or account that a group is named after. The line counts for Google's repository and Gradle's plugin portal too;
   the portal checks less: mostly a plugin's first version, by hand. A group without a dot is refused, and so are those that

@@ -5,13 +5,13 @@ use std::collections::HashSet;
 use futures_util::future::join;
 use muztazh_tokens::sha256;
 use wasm_bindgen::JsValue;
-use wasm_bindgen_futures::JsFuture;
+use wasm_bindgen_futures::{JsFuture, future_to_promise};
 use web_sys::{Request, Response, Url};
 
 use crate::answer::{FOR_EVER, IS, SECONDS, X_CACHE, changed, for_now, kept, passing, short};
 use crate::asked::{Asked, Is};
 use crate::cargo;
-use crate::cloudflare::{Env, Kept, hash_of, now, within};
+use crate::cloudflare::{Context, Env, Kept, hash_of, within};
 use crate::download;
 use crate::fail::Fail;
 use crate::file::{Opened, open, pass_on};
@@ -43,22 +43,19 @@ struct Current {
 /// Milliseconds until an answer has to begin. Clients give up after about 30 seconds, and the list
 /// of tokens may have taken 3 before.
 const WAIT: u32 = 26_000;
-/// Milliseconds that an index waits for who published a version, and the seconds it is good for without that.
-const WAIT_WHO: u32 = 3_000;
-const NOT_KNOWN: f64 = 30.0;
-/// Milliseconds kept back of `WAIT` to make the answer from an index.
-const ANSWER: u32 = 2_000;
+/// Seconds that an index is good for while it isn't known who published a version in it.
+const NOT_KNOWN: f64 = 10.0;
 
-pub(crate) async fn package(request: &Request, env: &Env) -> Result<Response, Fail> {
+pub(crate) async fn package(request: &Request, env: &Env, context: &Context) -> Result<Response, Fail> {
     let late = || Fail::Upstream(format!("nothing came in {} s", WAIT / 1000));
-    within(WAIT, look_for(request, env)).await?.ok_or_else(late)?
+    within(WAIT, look_for(request, env, context)).await?.ok_or_else(late)?
 }
 
-async fn look_for(request: &Request, env: &Env) -> Result<Response, Fail> {
+async fn look_for(request: &Request, env: &Env, context: &Context) -> Result<Response, Fail> {
     let asked = Asked::read(&Url::new(&request.url())?.pathname()).ok_or(Fail::Missing)?;
     let head = request.method() == "HEAD";
     match &asked {
-        Asked::Cargo(cargo) => match crate_file(env, head, &asked, cargo).await? {
+        Asked::Cargo(cargo) => match crate_file(env, context, head, &asked, cargo).await? {
             Found::Here(response) => Ok(response),
             Found::Missing(..) => Err(Fail::Missing),
             Found::In(repo, ..) => Err(Fail::Internal(format!("{} is in {}", asked.path(), repo.name()))),
@@ -80,21 +77,13 @@ async fn look_for(request: &Request, env: &Env) -> Result<Response, Fail> {
     }
 }
 
-async fn crate_file(env: &Env, head: bool, asked: &Asked, cargo: &cargo::Asked) -> Result<Found<Response>, Fail> {
+async fn crate_file(env: &Env, context: &Context, head: bool, asked: &Asked, cargo: &cargo::Asked) -> Result<Found<Response>, Fail> {
     match cargo {
-        cargo::Asked::Index(name) => {
-            let start = now();
-            Ok(match current_crate(env, head, asked, name).await? {
-                Found::Here(found) => {
-                    // No longer than there is time for an answer: the index may have come late itself.
-                    let left = (f64::from(WAIT - ANSWER) - (now() - start)).clamp(0.0, f64::from(WAIT_WHO));
-                    #[expect(clippy::cast_possible_truncation, clippy::cast_sign_loss, reason = "from 0 to `WAIT_WHO`")]
-                    Found::Here(crate_index(env, head, name, found, left as u32).await?)
-                }
-                Found::Missing(seconds, source) => Found::Missing(seconds, source),
-                Found::In(repo, seconds, source) => Found::In(repo, seconds, source),
-            })
-        }
+        cargo::Asked::Index(name) => Ok(match current_crate(env, head, asked, name).await? {
+            Found::Here(found) => Found::Here(crate_index(env, context, head, name, found).await?),
+            Found::Missing(seconds, source) => Found::Missing(seconds, source),
+            Found::In(repo, seconds, source) => Found::In(repo, seconds, source),
+        }),
         cargo::Asked::File { sha256, .. } => file(env, head, asked, &file_key(sha256), GZIP, FOR_EVER).await,
         cargo::Asked::Version { name, version } => {
             // A version can be deleted and published again with another file, so this isn't for ever.
@@ -124,8 +113,9 @@ async fn crate_file(env: &Env, head: bool, asked: &Asked, cargo: &cargo::Asked) 
 const MAY_GO: &str = "3600";
 const GZIP: &str = "application/gzip";
 
-/// An index file, with the versions marked that are held. Who published them is waited for so many milliseconds.
-async fn crate_index(env: &Env, head: bool, name: &str, found: Current, wait_who: u32) -> Result<Response, Fail> {
+/// An index file, with the versions marked that are held. Who published them is asked meanwhile, for the next answer: a
+/// build asks for hundreds of indexes, and what is new in most of them is somebody else's.
+async fn crate_index(env: &Env, context: &Context, head: bool, name: &str, found: Current) -> Result<Response, Fail> {
     let Current { kept: found, seconds, source, by } = found;
     let hold = Hold::now(env).await?.filter(|hold| found.note(NEWEST).is_none_or(|newest| hold.is_new(&newest)));
     let etag = found.etag().trim_end_matches('"').to_owned();
@@ -138,8 +128,15 @@ async fn crate_index(env: &Env, head: bool, name: &str, found: Current, wait_who
         let mut new = cargo::which(&text, is_held).map_err(odd)?;
         // The others stay held: nobody would remember the answer about so many.
         new.drain(..new.len().saturating_sub(KEPT));
-        let by = publishers(env, name, &new, by, wait_who).await;
-        all_known = new.iter().all(|line| by.of(&line.cksum).is_some());
+        let missing: Vec<_> = new.iter().filter(|line| by.of(&line.cksum).is_none()).collect();
+        all_known = missing.is_empty();
+        if !all_known {
+            let (env, name, query) = (env.clone(), name.to_owned(), publisher::query(missing.into_iter()));
+            context.go_on(&future_to_promise(async move {
+                publishers(&env, &name, &query, WAIT).await;
+                Ok(JsValue::UNDEFINED)
+            }));
+        }
         ours = new.into_iter().map(|line| line.cksum).filter(|sha256| by.of(sha256).is_some_and(|by| hold.is_from(by))).collect();
     }
     let marked = cargo::mark(&mut text, |line| is_held(line) && !ours.contains(&line.cksum)).map_err(odd)?;
@@ -151,17 +148,13 @@ async fn crate_index(env: &Env, head: bool, name: &str, found: Current, wait_who
     Ok(changed(&text, head, &etag, "text/plain", &for_now(&seconds), &source)?)
 }
 
-/// Who published these versions of a crate, as far as that is known after so many milliseconds. `known` is from before.
-pub(crate) async fn publishers(env: &Env, name: &str, of: &[cargo::Line], known: Publishers, wait: u32) -> Publishers {
-    let missing: Vec<_> = of.iter().filter(|line| known.of(&line.cksum).is_none()).collect();
-    if missing.is_empty() {
-        return known;
-    }
-    let (index, query) = (Asked::Cargo(cargo::Asked::Index(name.to_ascii_lowercase())), publisher::query(missing.into_iter()));
-    // The Durable Object writes into the log why not, and a version that is held can wait.
-    match within(wait, see_to(env, &index, &query)).await {
+/// Who published the versions of a crate that a `publisher::query` names, as far as that is known after so many milliseconds.
+pub(crate) async fn publishers(env: &Env, name: &str, query: &str, wait: u32) -> Publishers {
+    let index = Asked::Cargo(cargo::Asked::Index(name.to_ascii_lowercase()));
+    // The Durable Object goes on by itself, and writes into the log why not. A version that is held can wait.
+    match within(wait, see_to(env, &index, query)).await {
         Ok(Some(Ok(said))) => said.by,
-        _ => known,
+        _ => Publishers::default(),
     }
 }
 

@@ -59,8 +59,8 @@ pub async fn answer(request: Request, env: JsValue, context: JsValue) -> Result<
 
 /// The entry point behind Cloudflare's cache. Only `answer` calls it, with a path that names something.
 #[wasm_bindgen]
-pub async fn packages(request: Request, env: JsValue) -> Result<Response, JsValue> {
-    or_say(packages::package(&request, &env.unchecked_into()).await)
+pub async fn packages(request: Request, env: JsValue, context: JsValue) -> Result<Response, JsValue> {
+    or_say(packages::package(&request, &env.unchecked_into(), &context.unchecked_into()).await)
 }
 
 fn or_say(response: Result<Response, Fail>) -> Result<Response, JsValue> {

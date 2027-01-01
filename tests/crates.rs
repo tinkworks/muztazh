@@ -239,6 +239,21 @@ fn open_in(index: &[u8]) -> Vec<String> {
     lines.map(|line| line.split("\"vers\":\"").nth(1).unwrap().split('"').next().unwrap().to_owned()).collect()
 }
 
+/// An index is given out before it is known who published what is new in it. Returns the first one that has these versions.
+fn once_open(worker: &Worker, index: &str, versions: &[&str]) -> Answer {
+    let start = Instant::now();
+    loop {
+        let got = worker.get(index);
+        let open = open_in(&got.body);
+        if open == versions {
+            return got;
+        }
+        assert!(start.elapsed() < Duration::from_secs(20), "{open:?}");
+        #[expect(clippy::disallowed_methods, reason = "nothing says when crates.io has answered")]
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
 /// For how many seconds a client may keep an answer that changes.
 fn kept_for(answer: &Answer) -> u32 {
     let keep = answer.header("cache-control");
@@ -267,6 +282,7 @@ fn what_a_publisher_on_the_list_publishes_is_let_through_at_once() {
 
     let worker = world.worker(&[("INDEX_SECONDS", "0")]);
     worker.r2.put("let-through", "cargo from github:ours\n");
+    once_open(&worker, ASK_INDEX, &["1.0.0", "1.0.1"]);
     let (home, app) = world.project("app", &worker.muztazh);
     passed(&cargo(&home, &app).env("CARGO_REGISTRIES_MUZTAZH_TOKEN", &worker.token).arg("generate-lockfile").output().unwrap());
     let lock = std::fs::read_to_string(app.join("Cargo.lock")).unwrap();
@@ -303,7 +319,7 @@ fn a_version_is_held_while_nobody_knows_who_published_it() {
         for _ in 0..2 {
             let index = worker.get(ASK_INDEX);
             assert_eq!(open_in(&index.body), ["1.0.0"]);
-            assert!(kept_for(&index) <= 30, "{index:?}");
+            assert!(kept_for(&index) <= 10, "{index:?}");
         }
         let file = worker.get(&ask_file("1.0.1", new));
         let why = String::from_utf8(file.body).unwrap();
@@ -329,17 +345,15 @@ fn what_is_known_of_some_versions_counts_without_the_others() {
     }
     let worker = world.worker(&[]);
     worker.r2.put("let-through", "cargo from github:ours\n");
-    let ours: Vec<_> = files[20..119].iter().map(|(version, _)| version.clone()).collect();
+    let ours: Vec<_> = files[20..119].iter().map(|(version, _)| version.as_str()).collect();
     for _ in 0..2 {
-        let index = worker.get(ASK_INDEX);
-        assert_eq!(open_in(&index.body), ours);
-        assert!(kept_for(&index) <= 30);
+        assert!(kept_for(&once_open(&worker, ASK_INDEX, &ours)) <= 10);
     }
     // The index, and two questions.
     assert_eq!(world.registry.asked_at_all(), 3);
 }
 
-/// An index is given out without waiting for long, and a file when it is known.
+/// An index is given out without waiting, and a file when it is known.
 #[test]
 fn a_slow_answer_about_the_publisher_is_waited_for_by_a_file() {
     let (world, api) = (world("publisher-slow"), Registry::start());
@@ -350,7 +364,13 @@ fn a_slow_answer_about_the_publisher_is_waited_for_by_a_file() {
     api.hold(true);
     let worker = world.worker(&[("CARGO_API", &format!("{}/api", api.url))]);
     worker.r2.put("let-through", "cargo from github:ours\n");
-    assert_eq!(open_in(&worker.get(ASK_INDEX).body), ["1.0.0"]);
+    let start = Instant::now();
+    let first = worker.get(ASK_INDEX);
+    // It waited for 3 seconds once.
+    assert!(start.elapsed() < Duration::from_secs(2), "{:?}", start.elapsed());
+    assert!(open_in(&first.body) == ["1.0.0"] && kept_for(&first) <= 10, "{first:?}");
+    // The question goes on without who asked for the index.
+    api.wait_for(1);
     let mut file = worker.begin("GET", &ask_file("1.0.1", new), &[]);
     assert!(file.is_silent());
     api.hold(false);
@@ -371,9 +391,12 @@ fn crates_are_asked_about_one_after_another() {
         world.registry.put(&ask_who(name, &["1.0.0"]), published_by(&[(name.as_bytes(), "ours/x")]));
     }
     let start = Instant::now();
-    let asked = names.map(|name| worker.begin("GET", &format!("/cargo/index/ti/ny/{name}"), &[]));
-    for asked in asked {
-        assert_eq!(open_in(&asked.end().body), ["1.0.0"]);
+    let indexes = names.map(|name| format!("/cargo/index/ti/ny/{name}"));
+    for index in &indexes {
+        assert_eq!(open_in(&worker.get(index).body), [""; 0]);
+    }
+    for index in &indexes {
+        once_open(&worker, index, &["1.0.0"]);
     }
     assert!(start.elapsed() > Duration::from_secs(2), "{:?}", start.elapsed());
 }

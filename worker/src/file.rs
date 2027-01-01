@@ -19,7 +19,7 @@ use crate::fail::{Fail, said};
 use crate::hold::{self, Hold, seconds};
 use crate::maven::{self, Repo, Sum, plugin_file};
 use crate::packages::{Listed, line_of, listed, publishers};
-use crate::publisher::Publishers;
+use crate::publisher;
 use crate::upstream::{self, Got, Known, body, length};
 use crate::versions::STAGED;
 
@@ -95,7 +95,7 @@ async fn not_held(env: &Env, name: &str, version: &str, sha256: &str) -> Result<
     if !hold.asks_who() {
         return Err(refusal);
     }
-    match publishers(env, name, &[line], Publishers::default(), WAIT_WHO).await.of(sha256) {
+    match publishers(env, name, &publisher::query(std::iter::once(&line)), WAIT_WHO).await.of(sha256) {
         Some(by) if hold.is_from(by) => Ok(()),
         Some(_) => Err(refusal),
         // It may be one of those let through: to be tried again, and no answer for good.

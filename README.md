@@ -123,7 +123,9 @@ wrangler r2 object put muztazh/let-through --remote --file FILE
 It counts after 6 minutes at most, or for a crate after an hour if its index in the cache is from before that
 version. That is so for the first version of a crate that muztazh sees from a publisher too, and the next ones come within
 6 minutes. Who published a version is asked only if it is held and a line names a publisher of crates, once, and one crate a
-second: crates.io allows no more. With many such crates at once, yours may be held for up to 30 seconds more. While that isn't known, the version is held, and its file is a 502 and no 403. A version of Maven Central's comes only once Google's copy has it: mostly
+second: crates.io allows no more. cargo doesn't wait for that: who asks first for an index with a new version of yours may not get
+that version yet, and it comes 10 seconds later, or with many new crates at once after a minute or more. Its file waits for the
+answer, and is a 502 and no 403 if there is none after 15 seconds. A version of Maven Central's comes only once Google's copy has it: mostly
 within 30 hours of its release, but in April 2026 that copy stood still for 3 weeks. A line that can't be read is named in the log, and the others count.
 
 ### Setting a client up
