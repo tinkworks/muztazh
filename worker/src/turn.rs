@@ -10,8 +10,8 @@ pub(crate) const FIRST: &str = "?first=";
 pub(crate) const HURRY: &str = "?hurry=";
 /// Milliseconds between two requests.
 const APART: f64 = 1_100.0;
-/// How long one may wait for its turn. That is enough for over 100.
-pub(crate) const LONGEST: f64 = 120_000.0;
+/// Seconds one may wait for its turn. That is enough for over 100.
+pub(crate) const LONGEST: f64 = 120.0;
 /// After this long without a word, whoever waited is gone. They ask again after `APART` at most.
 const GONE: f64 = 5_000.0;
 /// And after this at least: the one whose turn it is may not have been here yet.
@@ -41,8 +41,8 @@ pub(crate) struct Line {
 }
 
 impl Line {
-    /// Whether it is this crate's turn at this time.
-    pub(crate) fn ask(&mut self, name: &str, is_first: bool, now: f64) -> Turn {
+    /// Whether it is this crate's turn at this time, if it may wait for so many milliseconds.
+    pub(crate) fn ask(&mut self, name: &str, is_first: bool, longest: f64, now: f64) -> Turn {
         match self.waiting.iter_mut().find(|one| one.name == name) {
             Some(one) => (one.seen, one.is_first) = (now, one.is_first || is_first),
             None => self.waiting.push(Waiting { name: name.to_owned(), is_first, since: now, seen: now }),
@@ -55,7 +55,7 @@ impl Line {
             self.waiting.remove(at);
             return Turn::Now;
         }
-        if now - self.waiting[at].since > LONGEST {
+        if now - self.waiting[at].since > longest {
             self.waiting.remove(at);
             return Turn::TooLong;
         }
@@ -74,6 +74,8 @@ impl Line {
 mod tests {
     use super::*;
 
+    const WAIT: f64 = LONGEST * 1000.0;
+
     /// Has these wait, each asking again when it was told to, and returns who got a turn and when.
     fn run(line: &mut Line, names: &[(String, bool)], start: f64) -> Vec<(String, f64)> {
         let mut due: Vec<_> = names.iter().map(|(name, is_first)| (start, name.clone(), *is_first)).collect();
@@ -81,7 +83,7 @@ mod tests {
         while !due.is_empty() {
             let soonest = (0..due.len()).min_by(|a, b| due[*a].0.total_cmp(&due[*b].0)).unwrap();
             let (now, name, is_first) = due.remove(soonest);
-            match line.ask(&name, is_first, now) {
+            match line.ask(&name, is_first, WAIT, now) {
                 Turn::Now => got.push((name, now)),
                 Turn::Wait(more) => due.push((now + more, name, is_first)),
                 Turn::TooLong => got.push((format!("not {name}"), now)),
@@ -99,7 +101,7 @@ mod tests {
         let got = run(&mut Line::default(), &names("index", 100, false), 0.0);
         assert!(got.iter().map(|(name, _)| name.clone()).eq(names("index", 100, false).into_iter().map(|(name, _)| name)), "{got:?}");
         assert!(got.windows(2).all(|two| (APART..APART + 2.0 * SOON).contains(&(two[1].1 - two[0].1))), "{got:?}");
-        assert!(got[99].1 < LONGEST, "{got:?}");
+        assert!(got[99].1 < WAIT, "{got:?}");
     }
 
     #[test]
@@ -122,16 +124,16 @@ mod tests {
     #[test]
     fn an_index_that_a_file_waits_for_goes_first_too() {
         let mut line = Line::default();
-        assert_eq!(line.ask("a", false, 0.0), Turn::Now);
+        assert_eq!(line.ask("a", false, WAIT, 0.0), Turn::Now);
         for name in ["b", "c", "d"] {
-            assert_eq!(line.ask(name, false, 0.0), Turn::Wait(APART));
+            assert_eq!(line.ask(name, false, WAIT, 0.0), Turn::Wait(APART));
         }
         line.hurry("d");
         line.hurry("unknown");
-        assert_eq!(line.ask("b", false, APART), Turn::Wait(SOON));
-        assert_eq!(line.ask("d", false, APART), Turn::Now);
-        assert_eq!(line.ask("b", false, 2.0 * APART), Turn::Now);
-        assert_eq!(line.ask("c", false, 3.0 * APART), Turn::Now);
+        assert_eq!(line.ask("b", false, WAIT, APART), Turn::Wait(SOON));
+        assert_eq!(line.ask("d", false, WAIT, APART), Turn::Now);
+        assert_eq!(line.ask("b", false, WAIT, 2.0 * APART), Turn::Now);
+        assert_eq!(line.ask("c", false, WAIT, 3.0 * APART), Turn::Now);
         assert_eq!(line.waiting.len(), 0);
     }
 
@@ -139,8 +141,8 @@ mod tests {
     #[test]
     fn nobody_waits_for_one_that_is_gone() {
         let mut line = Line::default();
-        assert_eq!(line.ask("a", false, 0.0), Turn::Now);
-        assert_eq!(line.ask("gone", true, 0.0), Turn::Wait(APART));
+        assert_eq!(line.ask("a", false, WAIT, 0.0), Turn::Now);
+        assert_eq!(line.ask("gone", true, WAIT, 0.0), Turn::Wait(APART));
         let (name, at) = run(&mut line, &names("b", 1, false), 0.0).remove(0);
         assert!(name == "b0" && at > GONE && at < GONE + 2.0 * APART, "{at}");
     }

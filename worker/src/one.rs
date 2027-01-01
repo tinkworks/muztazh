@@ -57,7 +57,7 @@ const WAIT_WHO: u32 = 10_000;
 const MAX_WHO: u32 = 8 << 20;
 /// Milliseconds for that and the wait before it, whatever hangs.
 #[expect(clippy::cast_possible_truncation, clippy::cast_sign_loss, reason = "far below 2^32")]
-const WAIT_ASKING: u32 = LONGEST as u32 + 30_000;
+const WAIT_ASKING: u32 = (LONGEST as u32 + 30) * 1000;
 
 /// How it was found out where something is.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -167,7 +167,8 @@ impl One {
                 return Ok(inner.key(&url.search()).await?.into());
             }
             if url.pathname() == TURN {
-                return Ok(inner.turn(&url.search()).await?.into());
+                let turn = inner.turn(&url.search()).await;
+                return Ok(turn.or_else(|fail| text(fail.status(), &format!("{fail}\n")))?.into());
             }
             let (asked, query) = (Asked::read(&url.pathname()), url.search());
             let index = if let Some(Asked::Cargo(cargo::Asked::Index(name))) = &asked { Some(name.clone()) } else { None };
@@ -220,21 +221,22 @@ impl Inner {
     }
 
     /// Answers when crates.io's API may be asked about a crate.
-    async fn turn(&self, query: &str) -> Result<Response, JsValue> {
+    async fn turn(&self, query: &str) -> Result<Response, Fail> {
         if let Some(name) = query.strip_prefix(HURRY) {
             self.line.borrow_mut().hurry(name);
-            return nothing(204);
+            return Ok(nothing(204)?);
         }
         let (name, is_first) = match (query.strip_prefix(FIRST), query.strip_prefix(LATER)) {
             (Some(name), _) => (name, true),
             (_, Some(name)) => (name, false),
-            _ => return text(404, "not found\n"),
+            _ => return Ok(text(404, "not found\n")?),
         };
+        let longest = self.env.seconds("TURN_SECONDS", LONGEST)?;
         loop {
-            let turn = self.line.borrow_mut().ask(name, is_first, now());
+            let turn = self.line.borrow_mut().ask(name, is_first, longest, now());
             match turn {
-                Turn::Now => return nothing(204),
-                Turn::TooLong => return text(503, "too many are waiting\n"),
+                Turn::Now => return Ok(nothing(204)?),
+                Turn::TooLong => return Ok(text(503, "too many are waiting\n")?),
                 #[expect(clippy::cast_possible_truncation, clippy::cast_sign_loss, reason = "a second at most")]
                 Turn::Wait(more) => within(more as u32 + 1, pending::<()>()).await?,
             };
@@ -270,10 +272,15 @@ impl Inner {
         let inner = Rc::clone(self);
         let work = async move {
             let late = || Fail::Upstream(format!("crates.io: who published {name} didn't come in {} s", WAIT_ASKING / 1000));
-            let got = within(WAIT_ASKING, inner.ask_crates_io(&name, &wanted, is_first)).await;
-            let got = got.map_err(Fail::from).and_then(|got| got.ok_or_else(late)?);
-            // One that it doesn't know may be a moment too new for it.
-            if !matches!(got, Ok(true)) {
+            let had_turn = Cell::new(false);
+            let ask = async {
+                inner.take_turn(&name, is_first).await?;
+                had_turn.set(true);
+                inner.ask_crates_io(&name, &wanted).await
+            };
+            let got = within(WAIT_ASKING, ask).await.map_err(Fail::from).and_then(|got| got.ok_or_else(late)?);
+            // One that it doesn't know may be a moment too new for it. Who only waited too long may go on waiting at once.
+            if had_turn.get() && !matches!(got, Ok(true)) {
                 inner.rest_who.set(now() + REST);
             }
             if let Err(fail) = &got {
@@ -293,13 +300,18 @@ impl Inner {
         work
     }
 
-    /// Returns whether crates.io knew all of them.
-    async fn ask_crates_io(&self, name: &str, wanted: &[(String, String)], is_first: bool) -> Result<bool, Fail> {
-        let url = &publisher::address(&self.env.base("CARGO_API", "https://crates.io/api/v1")?, name, wanted);
+    /// Waits until crates.io may be asked about this crate.
+    async fn take_turn(&self, name: &str, is_first: bool) -> Result<(), Fail> {
         let turn = format!("{}{name}", if is_first { FIRST } else { LATER });
-        if self.env.ask_one(TURN, &turn).await?.status() != 204 {
-            return Err(Fail::Upstream(format!("{}: too many questions are waiting", upstream::shown(url))));
+        if self.env.ask_one(TURN, &turn).await?.status() == 204 {
+            return Ok(());
         }
+        Err(Fail::Upstream(format!("crates.io: who published {name}: too many questions are waiting")))
+    }
+
+    /// Returns whether crates.io knew all of them.
+    async fn ask_crates_io(&self, name: &str, wanted: &[(String, String)]) -> Result<bool, Fail> {
+        let url = &publisher::address(&self.env.base("CARGO_API", "https://crates.io/api/v1")?, name, wanted);
         let got = upstream::once(url, &Known::default(), WAIT_WHO, async |got| body(url, &got.file(url)?, MAX_WHO).await).await;
         let text = got.map_err(|fail| match fail {
             // Its index has it.

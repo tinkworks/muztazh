@@ -126,8 +126,8 @@ version. That is so for the first version of a crate that muztazh sees from a pu
 second: crates.io allows no more. cargo doesn't wait for that: who asks first for an index with a new version of yours may not get
 that version yet, and it comes 10 seconds later, or with many new crates at once after a minute or more. Its file waits for the
 answer, and its question goes before those of indexes. It is a 502 and no 403 if there is none after 15 seconds, and the next try
-goes on waiting for the same answer: cargo makes 4. So a first build with more than about 100 new versions of yours fails, and the
-next one goes on from there. A line on the list with the crate's name needs no question. A version of Maven Central's comes only once Google's copy has it: mostly
+goes on waiting for the same answer: cargo makes 4. So a first build with 180 new versions of yours takes three and a half
+minutes longer, and the next one doesn't. A line on the list with the crate's name needs no question. A version of Maven Central's comes only once Google's copy has it: mostly
 within 30 hours of its release, but in April 2026 that copy stood still for 3 weeks. A line that can't be read is named in the log, and the others count.
 
 ### Setting a client up
