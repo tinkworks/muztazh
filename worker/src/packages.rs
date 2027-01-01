@@ -92,12 +92,18 @@ async fn crate_file(env: &Env, context: &Context, head: bool, asked: &Asked, car
                 let (name, version, sha256) = (name.clone(), version.clone(), sha256.to_owned());
                 (file_key(&sha256), Asked::Cargo(cargo::Asked::File { name, version, sha256 }))
             };
-            let (hold, line) = join(Hold::now(env), line_of(env, name, version, "")).await;
-            let (hold, line) = (hold?, line?);
-            // A version can be deleted and published again with another file, so this isn't for ever. That one is held, so
-            // nobody asks for it yet, and meanwhile the old one will do while this is looked up again.
-            let meanwhile = hold.map_or(0.0, |hold| hold.meanwhile_file(name, line.pubtime.as_deref()));
-            let keep = &for_now_and_meanwhile("300", meanwhile);
+            // A version can be taken back, so this isn't for ever, and the index that names it may not be an old one.
+            let (hold, found) = join(Hold::now(env), line_and_source(env, name, version, "?soon")).await;
+            let (line, is_current) = match found {
+                Ok((line, source)) => (line, source != "stale"),
+                // Nobody can say so now.
+                Err(Fail::Upstream(_)) => (line_of(env, name, version, "").await?, false),
+                Err(fail) => return Err(fail),
+            };
+            // It may be published again with another file, too. That one is held, so nobody asks for it yet, and meanwhile the old
+            // one will do while this is looked up again.
+            let meanwhile = hold?.filter(|_| is_current).map_or(0.0, |hold| hold.meanwhile_file(name, line.pubtime.as_deref()));
+            let keep = &for_now_and_meanwhile("300", meanwhile.min(Good::read(env)?.by_name()));
             let sha256 = line.cksum;
             let (key, asked) = of(&sha256);
             let got = file(env, head, &asked, &key, GZIP, keep).await;
@@ -435,6 +441,11 @@ async fn content(kept: &Kept) -> Result<Vec<u8>, Fail> {
 /// What the index has about a version. An index that is in R2 will do however old it is, but for `?now` and `?soon`. A
 /// version that isn't in it may be newer, so upstream is asked before the answer is no.
 pub(crate) async fn line_of(env: &Env, name: &str, version: &str, query: &str) -> Result<cargo::Line, Fail> {
+    Ok(line_and_source(env, name, version, query).await?.0)
+}
+
+/// The same, and how the index was come by.
+async fn line_and_source(env: &Env, name: &str, version: &str, query: &str) -> Result<(cargo::Line, String), Fail> {
     let lower = name.to_ascii_lowercase();
     let index = &Asked::Cargo(cargo::Asked::Index(lower.clone()));
     let look = async || {
@@ -447,7 +458,7 @@ pub(crate) async fn line_of(env: &Env, name: &str, version: &str, query: &str) -
             source = see_to(env, index, query).await?.source;
         }
         if let Some(line) = look().await? {
-            return Ok(line);
+            return Ok((line, source));
         }
         if source != "hit" {
             break;

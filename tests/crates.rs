@@ -579,8 +579,11 @@ fn a_file_by_its_name_is_given_out_old_only_while_another_would_be_held() {
     };
     let now = (200, "200 public, max-age=300, must-revalidate".to_owned());
     let old = |seconds: u32| (200, format!("200 public, max-age=300, stale-while-revalidate={seconds}, stale-if-error=0"));
-    assert_eq!(keep(&[], "cargo other *\n", ASK_VERSION), old(259_200));
-    assert_eq!(keep(&[("HOLD_SECONDS", "7200")], "cargo other *\n", ASK_VERSION), old(7200));
+    assert_eq!(keep(&[], "cargo other *\n", ASK_VERSION), old(3000));
+    // An hour in all, with the time that the index may have been here; and never for longer than a version is held.
+    assert_eq!(keep(&[("INDEX_SECONDS", "1000")], "cargo other *\n", ASK_VERSION), old(2300));
+    assert_eq!(keep(&[("INDEX_SECONDS", "3600")], "cargo other *\n", ASK_VERSION), now);
+    assert_eq!(keep(&[("HOLD_SECONDS", "600")], "cargo other *\n", ASK_VERSION), old(600));
     assert_eq!(keep(&[("HOLD_SECONDS", "0")], "cargo other *\n", ASK_VERSION), now);
     // A line on any version of it: the next may be let through at once. So may one that was let through itself.
     assert_eq!(keep(&[], "cargo tiny-crate 2.0.0\n", ASK_VERSION), now);
@@ -724,7 +727,7 @@ fn what_cloudflares_cache_sees() {
         // that they have whatever there is.
         let all = [("if-none-match", "*"), ("cookie", "a=b"), ("x-other", "c"), ("cache-control", "no-cache"), ("range", "bytes=0-1")];
         let answer = worker.ask("GET", &format!("{ask}?x=1"), &all);
-        assert_eq!((answer.status, answer.header("x-asked")), (304, format!("https://packages{path}?1 range").as_str()));
+        assert_eq!((answer.status, answer.header("x-asked")), (304, format!("https://packages{path}?2 range").as_str()));
         // Of an index's seconds one may be gone.
         let (seen, (start, end)) = (answer.header("x-keep"), keep);
         assert!(seen.starts_with(start) && seen.ends_with(end), "{seen}");
@@ -793,6 +796,41 @@ fn a_version_published_again_is_another_file() {
     // For that file the new index was fetched.
     assert_eq!(worker.get(ASK_INDEX).header("x-cache"), "checked");
     assert_eq!(worker.get(ASK_VERSION).body, b"again");
+}
+
+/// By its name. Who has its hash still gets it.
+#[test]
+fn a_version_that_was_taken_back_is_gone_though_its_file_is_here() {
+    for (case, rest) in [("version", Some(index_of(&[("0.9.0", b"another", -9)]))), ("crate", None)] {
+        let world = world(&format!("gone-{case}"));
+        world.registry.put(INDEX, index_of(&[("1.0.0", &world.file, -9)]));
+        let worker = world.worker(&[("INDEX_SECONDS", "2")]);
+        assert_eq!(worker.get(ASK_VERSION).body, world.file);
+        match rest {
+            Some(rest) => world.registry.put(INDEX, rest),
+            None => world.registry.remove(INDEX),
+        }
+        #[expect(clippy::disallowed_methods, reason = "only time makes an index old")]
+        std::thread::sleep(Duration::from_millis(2500));
+        let gone = worker.get(ASK_VERSION);
+        assert_eq!((gone.status, gone.header("x-keep")), (404, "404 no-store"), "{case}");
+        assert_eq!(worker.get(&world.ask_file()).body, world.file);
+    }
+}
+
+/// However old the index here is. But not for longer than usual: it may be gone by the time that the registry is back.
+#[test]
+fn a_file_is_found_by_its_name_while_the_registry_is_down() {
+    let world = world("name-down");
+    world.registry.put(INDEX, index_of(&[("1.0.0", &world.file, -9)]));
+    for stale in ["604800", "0"] {
+        world.registry.mood(Mood::Well);
+        let worker = world.worker(&[("INDEX_SECONDS", "0"), ("STALE_SECONDS", stale)]);
+        assert!(worker.get(ASK_VERSION).header("x-keep").ends_with("stale-while-revalidate=3300, stale-if-error=0"));
+        world.registry.mood(Mood::Down);
+        let kept = worker.get(ASK_VERSION);
+        assert_eq!((&kept.body, kept.header("x-keep")), (&world.file, "200 public, max-age=300, must-revalidate"), "{stale}");
+    }
 }
 
 #[test]
