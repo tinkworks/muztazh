@@ -38,7 +38,7 @@ Fetches packages from public registries once, checks them, and serves them to ev
   - `src/asked.rs`: a path, in whichever format. `src/cargo.rs`: crates: which paths there are, the sparse index, and
     the hashes in it. `src/maven.rs`: the same for Maven's repositories, and where the plugin portal sends on to.
   - `src/hold.rs`: the hold on new versions, and the list of those let through.
-  - `src/publisher.rs`: who published a version of a crate, by crates.io's API.
+  - `src/publisher.rs`: who published a version of a crate, by crates.io's API. `src/turn.rs`: which crate it is asked about next.
   - `src/versions.rs`: Maven's lists of versions, and which of them are new.
   - `src/download.rs`: plain downloads: the hosts, what a path names on each, and where each may send on to.
   - `src/upstream.rs`: requests to registries.

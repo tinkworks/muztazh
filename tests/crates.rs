@@ -401,6 +401,59 @@ fn crates_are_asked_about_one_after_another() {
     assert!(start.elapsed() > Duration::from_secs(2), "{:?}", start.elapsed());
 }
 
+/// A build waits for a file, and nobody for what is new in an index.
+#[test]
+fn a_file_goes_before_the_indexes_that_wait_to_ask_about_their_crates() {
+    let world = world("publisher-first");
+    let worker = world.worker(&[]);
+    worker.r2.put("let-through", "cargo from github:ours\n");
+    let names: Vec<_> = (b'a'..=b'j').map(|last| format!("tiny-{}", char::from(last))).collect();
+    for name in &names {
+        world.registry.put(&format!("/index/ti/ny/{name}"), index_of(&[("1.0.0", name.as_bytes(), -1)]).replace("tiny-crate", name));
+        world.registry.put(&ask_who(name, &["1.0.0"]), published_by(&[(name.as_bytes(), "ours/x")]));
+        world.registry.put(&format!("/files/{name}/{name}-1.0.0.crate"), name.as_bytes());
+    }
+    let (unasked, asked) = names.split_last().unwrap();
+    for name in asked {
+        assert_eq!(open_in(&worker.get(&format!("/cargo/index/ti/ny/{name}")).body), [""; 0]);
+    }
+    let start = Instant::now();
+    // The last in the line, and one that isn't in it.
+    for name in [asked.last().unwrap(), unasked] {
+        let file = ask_file("1.0.0", name.as_bytes()).replace("tiny-crate", name);
+        assert_eq!(worker.get(&file).body, name.as_bytes());
+    }
+    // Behind the others they would be there after 9 seconds.
+    assert!(start.elapsed() < Duration::from_secs(5), "{:?}", start.elapsed());
+    for name in asked {
+        once_open(&worker, &format!("/cargo/index/ti/ny/{name}"), &["1.0.0"]);
+        assert_eq!(world.registry.asked(&ask_who(name, &["1.0.0"])), 1, "{name}");
+    }
+}
+
+/// crates.io wasn't asked then, so it didn't fail, and nothing has to be left alone for a while.
+#[test]
+fn who_waited_too_long_for_its_turn_may_go_on_waiting_at_once() {
+    let world = world("publisher-turned-away");
+    let worker = world.worker(&[("TURN_SECONDS", "1")]);
+    worker.r2.put("let-through", "cargo from github:ours\n");
+    let names = ["tiny-a", "tiny-b", "tiny-c", "tiny-d"];
+    let files = names.map(|name| {
+        world.registry.put(&format!("/index/ti/ny/{name}"), index_of(&[("1.0.0", name.as_bytes(), -1)]).replace("tiny-crate", name));
+        world.registry.put(&ask_who(name, &["1.0.0"]), published_by(&[(name.as_bytes(), "ours/x")]));
+        world.registry.put(&format!("/files/{name}/{name}-1.0.0.crate"), name.as_bytes());
+        ask_file("1.0.0", name.as_bytes()).replace("tiny-crate", name)
+    });
+    let all = files.each_ref().map(|file| worker.begin("GET", file, &[]));
+    let turned_away: Vec<_> = all.into_iter().zip(&files).filter_map(|(got, file)| (got.end().status == 502).then_some(file)).collect();
+    assert!((1..4).contains(&turned_away.len()), "{turned_away:?}");
+    let start = Instant::now();
+    for file in turned_away {
+        assert_eq!(worker.get(file).status, 200, "{file}");
+    }
+    assert!(start.elapsed() < Duration::from_secs(10), "{:?}", start.elapsed());
+}
+
 /// What a publisher on the list brings out next is wanted at once, also when nothing of it is new now.
 #[test]
 fn an_index_of_a_publisher_on_the_list_is_checked_often() {

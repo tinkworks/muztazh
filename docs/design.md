@@ -1,7 +1,7 @@
 # Design
 
 Status: **a Cloudflare Worker and nothing else, decided on 2026-12-29.** It serves crates, Maven's repositories and plain
-downloads. It was deployed on 2026-12-29, and no build uses it yet. Of what follows, `muztazh setup` for all but cargo and Gradle isn't built.
+downloads. It was deployed on 2026-12-29, and CI jobs of several repositories fetch through it. Of what follows, `muztazh setup` for all but cargo and Gradle isn't built.
 
 ## The design
 
@@ -202,7 +202,12 @@ A version is let through 3 days after it was published, because most malicious r
   - Asked is only about versions that are held, and only if there is such a line: without one the API is never asked. 50
     versions of a crate are one question. Of over 100 that are held, the older ones stay held. The Durable Object of the crate's index keeps the answer, by the SHA-256 of the
     file: a version that is deleted and published again, maybe by somebody else, is another one.
-  - crates.io allows one request a second. One Durable Object for all crates gives out the turns, 1.1 s apart.
+  - crates.io allows one request a second. One Durable Object for all crates gives out the turns, 1.1 s apart. A file goes before
+    the indexes, also when the question about its crate is in the line for an index already. One may be in the line for 2 minutes,
+    which is enough for over 100 crates, and may go on waiting after that. At first it was one line for all, a minute long, and files were turned away: cargo with 50
+    new crates of ours, while 60 of others were in the line, failed after 11 seconds in one run and had them
+    after 114 in another. Now it has them after 55, and 180 of ours after 207 (against a registry on the same Mac, 2027-01-01).
+    A question goes on when its client has left: the next build needs the answer too.
   - **Without an answer a version is held.** The index doesn't wait for one: it is good for 10 seconds then, and the answer
     counts from the next on. It waited for up to 3 seconds at first, and a build that met 11 crates with something new took 12
     seconds for `cargo fetch` and not 4 (muztazh's own CI, one run each, 2027-01-01), for versions of others.
