@@ -7,8 +7,21 @@ fail-fast = false
 # No retries: a retry hides a real bug.
 retries = 0
 failure-output = "immediate-final"
+# On 4 cores. Most tests wait: for a time to be over, or a registry that hangs.
+test-threads = 12
 
-# Gradle starts from nothing in each, as on a new machine: about 25 s on GitHub's runners.
+# Gradle starts from nothing in each, and keeps a core or two busy. Together at the end they would be all that is left to wait for.
+[[profile.ci.overrides]]
+filter = "test(/^gradle_/) | test(a_version_that_the_list_offers_has_its_files) | test(a_version_of_mavens_on_the_list_is_let_through_at_once)"
+priority = 100
+threads-required = 3
+
+# These mostly wait, for 8 seconds or more.
+[[profile.ci.overrides]]
+filter = "test(a_registry_that_never_begins_its_answer_is_given_up) | test(a_file_that_comes_slowly_after_it_wasnt_there_is_there) | test(what_was_noted_outlives_an_idle_time) | test(the_token_goes_nowhere_else_and_nothing_waits_for_long) | binary(tokens)"
+priority = 50
+
+# Gradle starts from nothing in each, as on a new machine: 10 to 25 s on GitHub's runners.
 [[profile.default.overrides]]
 filter = "test(/^gradle_/)"
 slow-timeout = { period = "30s", terminate-after = 4 }
