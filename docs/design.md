@@ -78,8 +78,8 @@ client ──> answer ──> Cloudflare's cache ──> packages ──> R2
   them, for 50 minutes or as long as versions are held if that is less, Cloudflare's cache answers with the old file while
   it asks again. So a version that is deleted, not only yanked, is gone by its name within an hour of when its registry's
   index stops naming it. By its hash it isn't: who has that has a lockfile that names it, or an older copy of the index. While
-  the registry doesn't answer, or not within 6 seconds, the index here does however old it is. Of a crate that is deleted as a
-  whole it is deleted too, so that it isn't back then. In that hour another file of the same version may
+  the registry doesn't answer, or not within 6 seconds, and for 30 seconds after, the index here does however old it is. Of a crate
+  that is deleted as a whole it is deleted too, once somebody has asked and the registry has said so, and isn't back then. In that hour another file of the same version may
   have been published, but it would be held, so nobody wants it yet. So a crate with a line on the `let-through` list, or a version
   that is itself newer than the hold, isn't given out old. A publisher on the list isn't looked for here: if theirs is deleted and
   published again, the old file may be given out until the hour is over, and Bazel refuses it by its hash.

@@ -836,6 +836,10 @@ fn a_crate_that_was_deleted_stays_gone_when_its_registry_fails() {
     assert_eq!(world.registry.asked_at_all() - before, 2);
     world.registry.mood(Mood::Well);
     assert_eq!(both(), [404, 404]);
+    // One that came into R2 without a note goes too.
+    worker.r2.put("cargo/index/ti/ny/tiny-crate", index_of(&[("1.0.0", &world.file, -9)]));
+    assert_eq!(both(), [404, 404]);
+    assert_eq!(worker.r2.keys("cargo/index/"), [""; 0]);
     // That it was gone may have been a mistake.
     world.registry.put(INDEX, index_of(&[("1.0.0", &world.file, -9)]));
     assert_eq!(both(), [200, 200]);
