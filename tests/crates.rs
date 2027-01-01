@@ -836,9 +836,29 @@ fn a_crate_that_was_deleted_stays_gone_when_its_registry_fails() {
     assert_eq!(world.registry.asked_at_all() - before, 2);
     world.registry.mood(Mood::Well);
     assert_eq!(both(), [404, 404]);
+    // One that came into R2 without a note goes too.
+    worker.r2.put("cargo/index/ti/ny/tiny-crate", index_of(&[("1.0.0", &world.file, -9)]));
+    assert_eq!(both(), [404, 404]);
+    assert_eq!(worker.r2.keys("cargo/index/"), [""; 0]);
     // That it was gone may have been a mistake.
     world.registry.put(INDEX, index_of(&[("1.0.0", &world.file, -9)]));
     assert_eq!(both(), [200, 200]);
+}
+
+/// What is looked up in R2, or deleted there, isn't waited for for long.
+#[test]
+fn a_crate_that_was_never_there_is_a_404_while_r2_hangs() {
+    for (case, ask) in [("index", "/cargo/index/ot/he/other"), ("name", "/cargo/crates/other/other-1.0.0.crate")] {
+        let world = world(&format!("never-hangs-{case}"));
+        let worker = world.worker(&[]);
+        // The tokens and the list are known by now, and not due again yet.
+        assert_eq!(worker.get(ASK_VERSION).status, 200);
+        worker.r2.hold(true);
+        let start = Instant::now();
+        assert_eq!(worker.get(ask).status, 404, "{case}");
+        assert!(start.elapsed() < Duration::from_secs(6), "{case}: {:?}", start.elapsed());
+        worker.r2.hold(false);
+    }
 }
 
 /// Though its index is too old for who asks for that.
