@@ -86,11 +86,7 @@ async fn check_and_pass_on(request: &Request, env: &Env, context: &Context) -> R
         return Ok(response);
     }
     if path == "/healthz" {
-        let response = text(200, "ok\n")?;
-        if let Some(version) = env.version() {
-            response.headers().set("x-muztazh-version", &version)?;
-        }
-        return Ok(response);
+        return Ok(text(200, "ok\n")?);
     }
     let Some(sent) = request.headers().get("authorization")?.as_deref().and_then(token) else {
         return refuse("a token is needed\n");

@@ -3,6 +3,7 @@
 
 mod deploy;
 mod seen;
+mod watch;
 mod wrangler;
 
 use std::path::PathBuf;
@@ -24,7 +25,7 @@ fn main() -> ExitCode {
     };
     match done {
         Ok(said) => {
-            println!("{said}");
+            deploy::say(&said);
             ExitCode::SUCCESS
         }
         Err(error) => {

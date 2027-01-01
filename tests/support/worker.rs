@@ -61,8 +61,7 @@ fn start(dir: &Path, r2: &R2, settings: &[(&str, &str)]) -> Muztazh {
         "using Workerd = import \"/workerd/workerd.capnp\";\n\
          const config :Workerd.Config = (\n\
          services = [(name = \"muztazh\", worker = (modules = [(name = \"seen.js\", esModule = embed \"seen.js\"), {}], compatibilityDate = \"2026-12-01\",\n\
-         bindings = [(name = \"FILES\", r2Bucket = \"r2\"), (name = \"ONE\", durableObjectNamespace = \"One\"), \
-         (name = \"VERSION\", json = \"{{\\\"id\\\": \\\"this-one\\\"}}\"), {}],\n\
+         bindings = [(name = \"FILES\", r2Bucket = \"r2\"), (name = \"ONE\", durableObjectNamespace = \"One\"), {}],\n\
          durableObjectNamespaces = [(className = \"One\", uniqueKey = \"one\", enableSql = true)],\n\
          durableObjectStorage = (localDisk = \"notes\"), globalOutbound = \"registries\")),\n\
          (name = \"r2\", external = (address = \"{}\", http = ())),\n\

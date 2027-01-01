@@ -49,13 +49,14 @@ packs the Worker and puts it in the old one's place step by step, with the `wran
 
 1. It uploads the new version and asks it a few things while clients still get the old one. With a client's token in
    `MUZTAZH_TOKEN`, a package's index is among them.
-2. The new version gets 10% of the requests, until it answered 20 of clients and a minute is over. Start a job that
+2. The new version gets 10% of the requests, until it answered 20 of clients and two minutes are over. Start a job that
    fetches through muztazh then, or it waits: after 20 minutes without enough it gives up.
-3. It gets all requests, and is watched for another minute.
+3. It gets all requests, and is watched for two more minutes.
 
 An error of the new version at any step gives all requests to the old one again, and the command fails and says why. An
 error is an answer of 500 or more, one that the Worker logs, or a request that Cloudflare ended. So a registry that is down
-just then ends a deploy too: run it again later.
+just then ends a deploy too: run it again later. Each step ends only when a request that the command itself sent is seen in the
+Worker's log, so that silence is never taken for success.
 
 If something turns up later,
 
@@ -63,7 +64,8 @@ If something turns up later,
 cargo run -p muztazh-worker-build -- back
 ```
 
-gives all requests to the last other version that had them all, or to the one that is named after `back`. It is also what
+gives all requests to the last other version that had them all, or to the one that is named after `back`. Right after a
+version was put back it wants a name, as the one before is the bad one. It is also what
 ends a deploy that was broken off, by Ctrl-C for instance: until then both versions are in use. What a bad version has put
 into Cloudflare's cache or R2 stays there: [docs/design.md](docs/design.md) says how to take it out.
 
