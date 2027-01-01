@@ -1,6 +1,7 @@
 //! Tokens, and the Worker in Cloudflare's own runtime, `workerd`, with an R2 on this machine. Only Cloudflare's cache is missing
 //! here.
 
+use std::fs::File;
 use std::io::{BufRead as _, BufReader};
 use std::net::TcpListener;
 use std::os::fd::OwnedFd;
@@ -42,12 +43,32 @@ fn workerd() -> Command {
     Command::new(std::env::var_os("WORKERD").unwrap_or_else(|| "workerd".into()))
 }
 
+/// Puts the Worker into `dir`. It is packed once for all tests of a run, each of which is a process: cargo and wasm-bindgen
+/// take most of a second even if nothing has changed.
+fn built_into(dir: &Path) {
+    let tmp = Path::new(env!("CARGO_TARGET_TMPDIR"));
+    let (packed, run) = (tmp.join("worker-packed"), std::env::var("NEXTEST_RUN_ID").unwrap_or_else(|_| std::process::id().to_string()));
+    std::fs::create_dir_all(&packed).unwrap();
+    let lock = File::create(tmp.join("worker-packed.lock")).unwrap();
+    lock.lock().unwrap();
+    let of = packed.join("run");
+    if std::fs::read_to_string(&of).unwrap_or_default() != run {
+        muztazh_worker_build::build(&tmp.join("worker-target"), &packed).expect("the Worker");
+        // At the end, so that what is there is all of it.
+        std::fs::write(&of, run).unwrap();
+    }
+    drop(lock);
+    std::fs::create_dir_all(dir).unwrap();
+    for file in muztazh_worker_build::FILES {
+        std::fs::copy(packed.join(file), dir.join(file)).unwrap();
+    }
+}
+
 /// Starts the Worker, with its files in `dir` and these settings.
 fn start(dir: &Path, r2: &R2, settings: &[(&str, &str)]) -> Muztazh {
     let listener = TcpListener::bind("127.0.0.1:0").expect("a port");
     let address = listener.local_addr().expect("its address");
-    let target = Path::new(env!("CARGO_TARGET_TMPDIR")).join("worker-target");
-    muztazh_worker_build::build(&target, dir).expect("the Worker");
+    built_into(dir);
     let modules = muztazh_worker_build::FILES.map(|file| {
         let kind = if file.rsplit('.').next() == Some("wasm") { "wasm" } else { "esModule" };
         format!("(name = \"{file}\", {kind} = embed \"{file}\")")
