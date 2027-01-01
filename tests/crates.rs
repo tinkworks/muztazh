@@ -818,6 +818,42 @@ fn a_version_that_was_taken_back_is_gone_though_its_file_is_here() {
     }
 }
 
+/// A question that fails is no reason to have it back: not for who asks for the index, nor by the file's name.
+#[test]
+fn a_crate_that_was_deleted_stays_gone_when_its_registry_fails() {
+    let world = world("deleted-down");
+    world.registry.put(INDEX, index_of(&[("1.0.0", &world.file, -9)]));
+    let worker = world.worker(&[("INDEX_SECONDS", "0")]);
+    let both = || [worker.get(ASK_VERSION).status, worker.get(ASK_INDEX).status];
+    assert_eq!(both(), [200, 200]);
+    world.registry.remove(INDEX);
+    assert_eq!(both(), [404, 404]);
+    world.registry.mood(Mood::Down);
+    assert_eq!(both(), [502, 502]);
+    // And a crate that was never here is asked for no more often than it has to be.
+    let before = world.registry.asked_at_all();
+    assert_eq!(worker.get("/cargo/crates/other/other-1.0.0.crate").status, 502);
+    assert_eq!(world.registry.asked_at_all() - before, 2);
+    world.registry.mood(Mood::Well);
+    assert_eq!(both(), [404, 404]);
+    // That it was gone may have been a mistake.
+    world.registry.put(INDEX, index_of(&[("1.0.0", &world.file, -9)]));
+    assert_eq!(both(), [200, 200]);
+}
+
+/// Though its index is too old for who asks for that.
+#[test]
+fn a_file_is_found_by_its_name_soon_while_the_registry_hangs() {
+    let world = world("name-hangs");
+    world.registry.put(INDEX, index_of(&[("1.0.0", &world.file, -9)]));
+    let worker = world.worker(&[("INDEX_SECONDS", "0"), ("STALE_SECONDS", "0")]);
+    assert_eq!(worker.get(ASK_VERSION).status, 200);
+    world.registry.hold(true);
+    let start = Instant::now();
+    assert_eq!(worker.get(ASK_VERSION).body, world.file);
+    assert!(start.elapsed() < Duration::from_secs(10), "{:?}", start.elapsed());
+}
+
 /// However old the index here is. But not for longer than usual: it may be gone by the time that the registry is back.
 #[test]
 fn a_file_is_found_by_its_name_while_the_registry_is_down() {
