@@ -10,7 +10,7 @@ use std::rc::Rc;
 use futures_util::future::{FutureExt as _, LocalBoxFuture, Shared, join_all};
 use js_sys::{Object, Promise, Reflect, Uint8Array};
 use wasm_bindgen::prelude::*;
-use wasm_bindgen_futures::future_to_promise;
+use wasm_bindgen_futures::{JsFuture, future_to_promise};
 use web_sys::{Request, Response, Url, console};
 
 use crate::answer::{IS, SECONDS, X_CACHE, nothing, text};
@@ -303,10 +303,15 @@ impl Inner {
     /// Waits until crates.io may be asked about this crate.
     async fn take_turn(&self, name: &str, is_first: bool) -> Result<(), Fail> {
         let turn = format!("{}{name}", if is_first { FIRST } else { LATER });
-        if self.env.ask_one(TURN, &turn).await?.status() == 204 {
-            return Ok(());
+        let said = self.env.ask_one(TURN, &turn).await?;
+        match said.status() {
+            204 => Ok(()),
+            503 => Err(Fail::Upstream(format!("crates.io: who published {name}: too many questions are waiting"))),
+            status => {
+                let why = JsFuture::from(said.text()?).await?.as_string().unwrap_or_default();
+                Err(Fail::Internal(format!("the turn of {name}: {status} {}", why.trim_end())))
+            }
         }
-        Err(Fail::Upstream(format!("crates.io: who published {name}: too many questions are waiting")))
     }
 
     /// Returns whether crates.io knew all of them.
