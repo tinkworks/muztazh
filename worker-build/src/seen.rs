@@ -10,8 +10,9 @@ const TO_ANYBODY: [u64; 2] = [401, 405];
 const HEALTH: &str = "/healthz";
 const TOKEN: &str = "/token";
 
-/// The type of an event that `wrangler.rs` adds when the connection was lost.
+/// The types of events that `wrangler.rs` adds: when the connection was lost, and when nothing more comes.
 pub(crate) const GAP: &str = "gap";
+pub(crate) const END: &str = "end";
 
 #[derive(Debug, PartialEq)]
 pub(crate) enum Seen {
@@ -23,6 +24,8 @@ pub(crate) enum Seen {
     Whole,
     /// For a while nothing was told.
     Gap,
+    /// Nothing more will be told.
+    End,
 }
 
 #[derive(Debug, PartialEq)]
@@ -42,6 +45,7 @@ impl Seen {
             Some("overload") => return Some(Seen::Part),
             Some("overload-stop") => return Some(Seen::Whole),
             Some(GAP) => return Some(Seen::Gap),
+            Some(END) => return Some(Seen::End),
             _ => {}
         }
         if event["scriptVersion"]["id"] != version {
@@ -127,7 +131,7 @@ pub(crate) mod tests {
     fn another_version_isnt_seen_and_what_is_left_out_is() {
         assert_eq!(Seen::read(&event("/healthz", 200), "old"), None);
         assert_eq!(Seen::read(&json!({}), "new"), None);
-        for (name, seen) in [("overload", Seen::Part), ("overload-stop", Seen::Whole), (GAP, Seen::Gap)] {
+        for (name, seen) in [("overload", Seen::Part), ("overload-stop", Seen::Whole), (GAP, Seen::Gap), (END, Seen::End)] {
             let event = json!({"event": {"type": name, "message": "Tail is currently in sampling mode"}});
             assert_eq!(Seen::read(&event, "new"), Some(seen));
         }

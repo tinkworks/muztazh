@@ -119,10 +119,12 @@ impl Run {
 
     /// Whether the newest deployment is the one that it found, or its own.
     fn is_undisturbed(&self, cloudflare: &impl Cloudflare) -> Result<(), Fail> {
-        match cloudflare.deployments()?.pop() {
-            Some(newest) if newest.id == self.found || newest.message == self.message => Ok(()),
-            newest => Err(Fail::Other(format!("somebody else has changed what is in use, and it was left like that: {newest:?}"))),
+        // There is one, so a list without any says nothing about who did what.
+        let newest = cloudflare.deployments()?.pop().ok_or_else(|| "Cloudflare lists no deployment".to_owned())?;
+        if newest.id == self.found || newest.message == self.message {
+            return Ok(());
         }
+        Err(Fail::Other(format!("somebody else has changed what is in use, and it was left like that: {newest:?}")))
     }
 }
 
@@ -155,6 +157,8 @@ mod tests {
     /// Notes what is done, and fails at the one that begins with `fails`.
     #[derive(Default)]
     struct Noted {
+        /// After so many things done the deployments are listed like this.
+        listed_after: Option<(usize, Result<(), String>)>,
         deployments: RefCell<Vec<Deployment>>,
         fails: Vec<&'static str>,
         done: RefCell<Vec<String>>,
@@ -180,7 +184,10 @@ mod tests {
 
     impl Cloudflare for Noted {
         fn deployments(&self) -> Result<Vec<Deployment>, String> {
-            Ok(self.deployments.borrow().clone())
+            match &self.listed_after {
+                Some((after, listed)) if self.done.borrow().len() >= *after => listed.clone().map(|()| Vec::new()),
+                _ => Ok(self.deployments.borrow().clone()),
+            }
         }
         fn upload(&self, message: &str) -> Result<String, String> {
             self.note(format!("upload {message}")).map(|()| "new".to_owned())
@@ -244,6 +251,20 @@ mod tests {
             // To be sure, and it must not bring the new one.
             assert!(back(&cloudflare, None).unwrap_err().starts_with("old was put back already"));
             assert_eq!(*cloudflare.done.borrow(), done);
+        }
+    }
+
+    #[test]
+    fn without_a_list_of_deployments_the_old_version_is_put_back() {
+        for listed in [Ok(()), Err("no".to_owned())] {
+            // Before a split, and when something was wrong already.
+            for (after, fails) in [(3, vec![]), (5, vec!["watch"]), (7, vec![])] {
+                let listed_after = Some((after, listed.clone()));
+                let mut cloudflare = Noted { listed_after, fails, ..Noted::after(vec![alone("old")]) };
+                let why = roll_out(&mut cloudflare, "main").unwrap_err();
+                assert!(why.ends_with("old has all requests again"), "{why}");
+                assert_eq!(cloudflare.done.borrow()[after..], ["back old"]);
+            }
         }
     }
 

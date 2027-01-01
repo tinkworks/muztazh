@@ -10,7 +10,7 @@ use serde_json::{Value, json};
 use ureq::Agent;
 
 use crate::deploy::{Cloudflare, Deployment, say};
-use crate::seen::GAP;
+use crate::seen::{self, GAP};
 use crate::watch::{Ask, Question, Watch};
 
 /// The Worker's name in `wrangler.toml`.
@@ -217,22 +217,32 @@ impl Tail {
         });
         std::thread::spawn(move || {
             let all = serde_json::Deserializer::from_reader(BufReader::new(out)).into_iter::<Value>();
-            all.map_while(Result::ok).all(|event| sender.send(event).is_ok())
+            // The other thread may go on, so that it ended must be said.
+            all.map_while(Result::ok).all(|event| sender.send(event).is_ok()) && sender.send(json!({"event": {"type": seen::END}})).is_ok()
         });
         Ok((tail, events))
     }
 }
 
 impl Drop for Tail {
+    fn drop(&mut self) {
+        self.end(END);
+    }
+}
+
+impl Tail {
     /// `wrangler` only starts another process, which goes on without it, and Cloudflare allows ten that watch. The other one
     /// signs off when it is asked to end, and `wrangler` ends with it.
-    fn drop(&mut self) {
+    fn end(&mut self, within: Duration) {
+        if !matches!(self.0.try_wait(), Ok(None)) {
+            return;
+        }
         let id = self.0.id().to_string();
         let to_its_child = |signal: &str| Command::new("pkill").args([signal, "-P", &id]).status().is_ok_and(|status| status.success());
         let start = Instant::now();
         if to_its_child("-TERM") {
-            while start.elapsed() < END && matches!(self.0.try_wait(), Ok(None)) {
-                rest(END / 100);
+            while start.elapsed() < within && matches!(self.0.try_wait(), Ok(None)) {
+                rest(within / 100);
             }
         }
         if matches!(self.0.try_wait(), Ok(None)) {
@@ -324,8 +334,27 @@ mod tests {
         assert!(is_there());
         drop(tail);
         // Its output is closed, so it has ended.
+        assert_eq!(events.recv().unwrap()["event"]["type"], seen::END);
         events.recv().unwrap_err();
         assert!(!is_there());
+    }
+
+    #[test]
+    fn what_cant_be_read_ends_it_though_it_goes_on() {
+        let (_tail, events) = tail("echo '{} no JSON'; exec sleep 60");
+        assert_eq!(events.recv().unwrap(), json!({}));
+        assert_eq!(events.recv().unwrap()["event"]["type"], seen::END);
+    }
+
+    #[test]
+    fn what_doesnt_end_by_itself_is_ended() {
+        let (mut tail, events) = tail("trap '' TERM; echo '{}'; exec sleep 60");
+        events.recv().unwrap();
+        let start = Instant::now();
+        tail.end(Duration::from_millis(50));
+        // Its output is closed, so it has ended, though nobody may have asked for its status yet.
+        assert_eq!(events.recv_timeout(Duration::from_secs(5)).unwrap()["event"]["type"], seen::END);
+        assert!(start.elapsed() < Duration::from_secs(5), "{:?}", start.elapsed());
     }
 
     #[test]
