@@ -18,7 +18,8 @@ use crate::download::{self, To};
 use crate::fail::{Fail, said};
 use crate::hold::{self, Hold, seconds};
 use crate::maven::{self, Repo, Sum, plugin_file};
-use crate::packages::{Listed, line_of, listed};
+use crate::packages::{Listed, line_of, listed, publishers};
+use crate::publisher::Publishers;
 use crate::upstream::{self, Got, Known, body, length};
 use crate::versions::STAGED;
 
@@ -32,6 +33,9 @@ const COPIED: f64 = 48.0 * 3600.0;
 const WAIT_FILE: u32 = 120_000;
 /// How many addresses a download is looked for at: Gradle's sends on to GitHub, and that to where it has the file.
 const HOPS: usize = 4;
+/// Milliseconds that a file waits for who published its version. The client may have waited 8 seconds for this before, and
+/// gets its answer after 26 at most.
+const WAIT_WHO: u32 = 15_000;
 /// Milliseconds a checksum file may take.
 const WAIT_SUM: u32 = 10_000;
 /// Milliseconds without a byte, after which a file that is passed on is given up.
@@ -86,9 +90,16 @@ async fn not_held(env: &Env, name: &str, version: &str, sha256: &str) -> Result<
     if line.cksum != sha256 {
         return Err(Fail::Upstream(format!("{name} {version}: the index names another file")));
     }
-    match line.pubtime {
-        Some(published) if hold.has("cargo", name, version, Some(&published)) => Err(hold.refusal(name, version, &published)),
-        _ => Ok(()),
+    let Some(published) = line.pubtime.clone().filter(|at| hold.has("cargo", name, version, Some(at))) else { return Ok(()) };
+    let refusal = hold.refusal(name, version, &published);
+    if !hold.asks_who() {
+        return Err(refusal);
+    }
+    match publishers(env, name, &[line], Publishers::default(), WAIT_WHO).await.of(sha256) {
+        Some(by) if hold.is_from(by) => Ok(()),
+        Some(_) => Err(refusal),
+        // It may be one of those let through: to be tried again, and no answer for good.
+        None => Err(Fail::Upstream(format!("crates.io doesn't say now who published it, and {refusal}"))),
     }
 }
 

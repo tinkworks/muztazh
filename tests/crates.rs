@@ -6,9 +6,11 @@ mod support;
 
 use std::time::{Duration, Instant};
 
-use support::Mood;
 use support::worker::Worker;
-use support::world::{ASK_INDEX, ASK_VERSION, FILE, INDEX, KEPT_INDEX, ask_file, cargo, day_of, index, index_of, passed, sha256, world};
+use support::world::{
+    ASK_INDEX, ASK_VERSION, FILE, INDEX, KEPT_INDEX, ask_file, ask_who, cargo, day_of, index, index_of, passed, published_by, sha256, world,
+};
+use support::{Answer, Mood, Registry};
 
 #[test]
 fn cargo_builds_through_it_and_the_second_fetch_is_from_the_cache() {
@@ -229,6 +231,172 @@ fn a_change_to_the_list_is_seen_in_the_index() {
     // While R2 doesn't give the list, the one from before is used.
     worker.r2.break_one("let-through");
     assert_eq!(let_through(&worker), (2, [false, true], second));
+}
+
+/// The versions that an index has, but for those marked as yanked.
+fn open_in(index: &[u8]) -> Vec<String> {
+    let lines = std::str::from_utf8(index).unwrap().lines().filter(|line| line.contains("\"yanked\":false"));
+    lines.map(|line| line.split("\"vers\":\"").nth(1).unwrap().split('"').next().unwrap().to_owned()).collect()
+}
+
+/// For how many seconds a client may keep an answer that changes.
+fn kept_for(answer: &Answer) -> u32 {
+    let keep = answer.header("cache-control");
+    let seconds = keep.strip_prefix("private, max-age=").and_then(|keep| keep.strip_suffix(", must-revalidate"));
+    seconds.and_then(|seconds| seconds.parse().ok()).unwrap_or_else(|| panic!("{keep}"))
+}
+
+#[test]
+fn what_a_publisher_on_the_list_publishes_is_let_through_at_once() {
+    let world = world("publisher");
+    let (ours, other, mine) = (b"from our repository".as_slice(), b"from another".as_slice(), b"with a token".as_slice());
+    let versions = [("1.0.0", &world.file[..], -9), ("1.0.1", ours, -1), ("1.0.2", other, -1), ("1.0.3", mine, -1)];
+    world.registry.put(INDEX, index_of(&versions));
+    for (version, file, _) in versions {
+        world.registry.put(&format!("/files/tiny-crate/tiny-crate-{version}.crate"), file);
+    }
+    let who = &ask_who("tiny-crate", &["1.0.1", "1.0.2", "1.0.3"]);
+    world.registry.put(who, published_by(&[(ours, "Ours/tiny"), (other, "ours-not/tiny"), (mine, "42")]));
+
+    // Nobody is asked while no line names a publisher.
+    let plain = world.worker(&[]);
+    plain.r2.put("let-through", "cargo other *\n");
+    assert_eq!(open_in(&plain.get(ASK_INDEX).body), ["1.0.0"]);
+    assert_eq!(world.registry.asked(who), 0);
+    drop(plain);
+
+    let worker = world.worker(&[("INDEX_SECONDS", "0")]);
+    worker.r2.put("let-through", "cargo from github:ours\n");
+    let (home, app) = world.project("app", &worker.muztazh);
+    passed(&cargo(&home, &app).env("CARGO_REGISTRIES_MUZTAZH_TOKEN", &worker.token).arg("generate-lockfile").output().unwrap());
+    let lock = std::fs::read_to_string(app.join("Cargo.lock")).unwrap();
+    assert!(lock.contains("\"1.0.1\""), "{lock}");
+    assert_eq!(worker.get(&ask_file("1.0.1", ours)).body, ours);
+    assert_eq!(worker.get("/cargo/crates/tiny-crate/tiny-crate-1.0.1.crate").body, ours);
+    for (version, file) in [("1.0.2", other), ("1.0.3", mine)] {
+        assert_eq!(worker.get(&ask_file(version, file)).status, 403, "{version}");
+    }
+    // Another line counts for what is known already.
+    worker.r2.put("let-through", "cargo from user:42\n");
+    let got = worker.get(ASK_INDEX);
+    assert_eq!(open_in(&got.body), ["1.0.0", "1.0.3"]);
+    assert_eq!(worker.get(&ask_file("1.0.3", mine)).body, mine);
+    let head = worker.ask("HEAD", ASK_INDEX, &[]);
+    assert_eq!((head.header("etag"), head.header("content-length")), (got.header("etag"), got.body.len().to_string().as_str()));
+    assert_eq!(world.registry.asked(who), 1);
+}
+
+/// Then a version is held, but not refused for good: it may be one of our own.
+#[test]
+fn a_version_is_held_while_nobody_knows_who_published_it() {
+    let world = world("publisher-unknown");
+    let (new, before) = (b"of today".as_slice(), b"deleted, and published again since".as_slice());
+    world.registry.put(INDEX, index_of(&[("1.0.0", &world.file, -9), ("1.0.1", new, -1)]));
+    world.registry.put("/files/tiny-crate/tiny-crate-1.0.1.crate", new);
+    let who = &ask_who("tiny-crate", &["1.0.1"]);
+    for (said, asked) in [(None, 1), (Some("<html>".to_owned()), 2), (Some(published_by(&[(before, "ours/tiny")])), 3)] {
+        if let Some(said) = said {
+            world.registry.put(who, said);
+        }
+        let worker = world.worker(&[]);
+        worker.r2.put("let-through", "cargo from github:ours\n");
+        for _ in 0..2 {
+            let index = worker.get(ASK_INDEX);
+            assert_eq!(open_in(&index.body), ["1.0.0"]);
+            assert!(kept_for(&index) <= 30, "{index:?}");
+        }
+        let file = worker.get(&ask_file("1.0.1", new));
+        let why = String::from_utf8(file.body).unwrap();
+        assert!(file.status == 502 && why.contains("doesn't say now who published it") && why.contains("1.0.1 was published at"), "{why}");
+        assert_eq!(worker.r2.keys("files/").len(), 0);
+        // It was left alone for a while.
+        assert_eq!(world.registry.asked(who), asked);
+    }
+}
+
+/// Of over 100 that are held the newest count, in questions of 50.
+#[test]
+fn what_is_known_of_some_versions_counts_without_the_others() {
+    let world = world("publisher-some");
+    let files: Vec<_> = (0..120).map(|patch| (format!("1.0.{patch}"), format!("file {patch}"))).collect();
+    world.registry.put(INDEX, index_of(&files.iter().map(|(version, file)| (version.as_str(), file.as_bytes(), -1)).collect::<Vec<_>>()));
+    let (first, second) = (&files[20..70], &files[70..]);
+    for part in [first, second] {
+        let who = ask_who("tiny-crate", &part.iter().map(|(version, _)| version.as_str()).collect::<Vec<_>>());
+        // The very last one isn't known there yet.
+        let known = part.iter().filter(|(version, _)| version != "1.0.119").map(|(_, file)| (file.as_bytes(), "ours/tiny"));
+        world.registry.put(&who, published_by(&known.collect::<Vec<_>>()));
+    }
+    let worker = world.worker(&[]);
+    worker.r2.put("let-through", "cargo from github:ours\n");
+    let ours: Vec<_> = files[20..119].iter().map(|(version, _)| version.clone()).collect();
+    for _ in 0..2 {
+        let index = worker.get(ASK_INDEX);
+        assert_eq!(open_in(&index.body), ours);
+        assert!(kept_for(&index) <= 30);
+    }
+    // The index, and two questions.
+    assert_eq!(world.registry.asked_at_all(), 3);
+}
+
+/// An index is given out without waiting for long, and a file when it is known.
+#[test]
+fn a_slow_answer_about_the_publisher_is_waited_for_by_a_file() {
+    let (world, api) = (world("publisher-slow"), Registry::start());
+    let new = b"of today".as_slice();
+    world.registry.put(INDEX, index_of(&[("1.0.0", &world.file, -9), ("1.0.1", new, -1)]));
+    world.registry.put("/files/tiny-crate/tiny-crate-1.0.1.crate", new);
+    api.put(&ask_who("tiny-crate", &["1.0.1"]), published_by(&[(new, "ours/tiny")]));
+    api.hold(true);
+    let worker = world.worker(&[("CARGO_API", &format!("{}/api", api.url))]);
+    worker.r2.put("let-through", "cargo from github:ours\n");
+    assert_eq!(open_in(&worker.get(ASK_INDEX).body), ["1.0.0"]);
+    let mut file = worker.begin("GET", &ask_file("1.0.1", new), &[]);
+    assert!(file.is_silent());
+    api.hold(false);
+    assert_eq!(file.end().body, new);
+    assert_eq!(open_in(&worker.get(ASK_INDEX).body), ["1.0.0", "1.0.1"]);
+    assert_eq!(api.asked_at_all(), 1);
+}
+
+/// crates.io allows one question a second.
+#[test]
+fn crates_are_asked_about_one_after_another() {
+    let world = world("publisher-turns");
+    let worker = world.worker(&[]);
+    worker.r2.put("let-through", "cargo from github:ours\n");
+    let names = ["tiny-a", "tiny-b", "tiny-c"];
+    for name in names {
+        world.registry.put(&format!("/index/ti/ny/{name}"), index_of(&[("1.0.0", name.as_bytes(), -1)]).replace("tiny-crate", name));
+        world.registry.put(&ask_who(name, &["1.0.0"]), published_by(&[(name.as_bytes(), "ours/x")]));
+    }
+    let start = Instant::now();
+    let asked = names.map(|name| worker.begin("GET", &format!("/cargo/index/ti/ny/{name}"), &[]));
+    for asked in asked {
+        assert_eq!(open_in(&asked.end().body), ["1.0.0"]);
+    }
+    assert!(start.elapsed() > Duration::from_secs(2), "{:?}", start.elapsed());
+}
+
+/// What a publisher on the list brings out next is wanted at once, also when nothing of it is new now.
+#[test]
+fn an_index_of_a_publisher_on_the_list_is_checked_often() {
+    let world = world("publisher-often");
+    world.registry.put(&ask_who("tiny-crate", &["1.0.0"]), published_by(&[(&world.file, "ours/tiny")]));
+    for (list, then) in [("cargo from github:ours\n", ["miss", "checked"]), ("cargo from github:other\n", ["hit", "hit"])] {
+        world.registry.put(INDEX, index_of(&[("1.0.0", &world.file, -1)]));
+        let worker = world.worker(&[("INDEX_SECONDS", "1")]);
+        worker.r2.put("let-through", list);
+        let first = worker.get(ASK_INDEX);
+        assert!(first.header("x-cache") == "miss" && kept_for(&first) <= 1, "{first:?}");
+        world.registry.put(INDEX, index_of(&[("1.0.0", &world.file, -9)]));
+        let later = [(); 2].map(|()| {
+            #[expect(clippy::disallowed_methods, reason = "only time makes an index old")]
+            std::thread::sleep(Duration::from_millis(1500));
+            worker.get(ASK_INDEX).header("x-cache").to_owned()
+        });
+        assert_eq!(later, then, "{list}");
+    }
 }
 
 /// What is new in the others is held for days, so nobody misses it.

@@ -17,6 +17,7 @@ mod list;
 mod maven;
 mod one;
 mod packages;
+mod publisher;
 mod upstream;
 mod versions;
 

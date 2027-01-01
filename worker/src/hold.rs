@@ -11,6 +11,7 @@ use web_sys::{Response, console};
 use crate::cloudflare::{Env, now, within};
 use crate::fail::{Fail, said};
 use crate::maven;
+use crate::publisher::{is_by, publisher};
 
 /// Where R2 has the list. No path that a client asks for is under this name.
 const LIST: &str = "let-through";
@@ -24,10 +25,13 @@ pub(crate) const INDEX: f64 = 300.0;
 const HOLD: f64 = 3.0 * 24.0 * 3600.0;
 
 /// Lines `FORMAT NAME VERSION`, as `cargo serde 1.0.230`, `maven org.slf4j:slf4j-api 2.1.0` and
-/// `github bazelbuild/rules_cc 0.1.1`. A name may end with `*`, and a version may be `*`.
+/// `github bazelbuild/rules_cc 0.1.1`. A name may end with `*`, and a version may be `*`. Or `FORMAT from PUBLISHER`, as
+/// `cargo from github:tinkworks`, `cargo from user:42` and `maven from org.slf4j`.
 #[derive(Default)]
 struct Through {
     lines: Vec<[String; 3]>,
+    /// Whose crates are let through.
+    from: Vec<String>,
     /// Whether R2 gave the list, if only an empty one.
     is_known: bool,
 }
@@ -35,10 +39,19 @@ struct Through {
 impl Through {
     /// The list, and the numbers of the lines that can't be read. A slip in one must not hold what the others let through.
     fn read(text: &str) -> (Through, Vec<usize>) {
-        let (mut all, mut bad) = (Vec::new(), Vec::new());
+        let (mut all, mut from, mut bad) = (Vec::new(), Vec::new(), Vec::new());
         for (at, line) in text.lines().enumerate() {
             match words(line)[..] {
                 [] => {}
+                // There is a crate `from` too, with numbers for versions.
+                ["cargo", "from", who] if who != "*" && !who.starts_with(|first: char| first.is_ascii_digit()) => match publisher(who) {
+                    Some(who) => from.push(who),
+                    None => bad.push(at + 1),
+                },
+                ["maven", "from", group] if is_group(group) => {
+                    all.extend([":*", ".*"].map(|rest| ["maven".to_owned(), format!("{group}{rest}"), "*".to_owned()]));
+                }
+                ["maven", "from", _] => bad.push(at + 1),
                 // `*` alone would be every package there is.
                 [format, name, version]
                     if matches!(format, "cargo" | "maven" | "github") && name != "*" && (version == "*" || !version.contains('*')) =>
@@ -50,7 +63,7 @@ impl Through {
                 _ => bad.push(at + 1),
             }
         }
-        (Through { lines: all, is_known: true }, bad)
+        (Through { lines: all, from, is_known: true }, bad)
     }
 
     fn has(&self, format: &str, name: &str, version: &str) -> bool {
@@ -61,6 +74,15 @@ impl Through {
     fn names_crate(&self, name: &str) -> bool {
         !self.is_known || self.lines.iter().any(|[f, n, _]| f == "cargo" && is_it(&n.to_ascii_lowercase(), &name.to_ascii_lowercase()))
     }
+}
+
+/// Groups that are of everybody: Central gives out those below them.
+const SHARED: [&str; 5] = ["com.github", "io.github", "io.gitlab", "io.bitbucket", "io.gitee"];
+
+/// Whether a group of Maven's can be somebody's own, with all below it.
+fn is_group(group: &str) -> bool {
+    let is_part = |part: &str| !part.is_empty() && part.bytes().all(|b| b.is_ascii_alphanumeric() || b"-_".contains(&b));
+    group.contains('.') && group.split('.').all(is_part) && !SHARED.contains(&group)
 }
 
 /// Whether a line's name, which may end with `*`, is this one's.
@@ -92,7 +114,7 @@ impl Good {
 
     /// These seconds, or those of an index if they are fewer.
     pub(crate) fn at_most(&self, seconds: &str) -> String {
-        format!("{:.0}", seconds.parse().unwrap_or(0.0_f64).min(self.index / 1000.0))
+        at_most(seconds, self.index / 1000.0)
     }
 
     /// For how many seconds a crate's index is still good that has a line on the list, if it would be for so many without.
@@ -100,6 +122,10 @@ impl Good {
         let less = (self.held - self.index) / 1000.0;
         format!("{:.0}", (seconds.parse().unwrap_or(0.0_f64) - less).max(0.0))
     }
+}
+
+pub(crate) fn at_most(seconds: &str, most: f64) -> String {
+    format!("{:.0}", seconds.parse().unwrap_or(0.0_f64).min(most))
 }
 
 pub(crate) struct Hold {
@@ -138,6 +164,16 @@ impl Hold {
     /// Whether the list may have a line on a crate, for whichever version: nobody knows while it can't be read.
     pub(crate) fn names_crate(&self, name: &str) -> bool {
         self.through.names_crate(name)
+    }
+
+    /// Whether it matters who published a crate's version that is held by its name.
+    pub(crate) fn asks_who(&self) -> bool {
+        !self.through.from.is_empty()
+    }
+
+    /// Whether the list lets through what this one publishes.
+    pub(crate) fn is_from(&self, by: &str) -> bool {
+        self.through.from.iter().any(|line| is_by(line, by))
     }
 
     /// Whether the list lets a version of Maven's through.
@@ -222,7 +258,7 @@ async fn through(env: &Env) -> Rc<Through> {
         Ok(Some(Ok(text))) => {
             let (through, bad) = Through::read(&text);
             if !bad.is_empty() {
-                console::error_1(&format!("{LIST}: not `FORMAT NAME VERSION`: lines {bad:?}").into());
+                console::error_1(&format!("{LIST}: not `FORMAT NAME VERSION`, nor `FORMAT from PUBLISHER`: lines {bad:?}").into());
             }
             let through = Rc::new(through);
             THROUGH.set(Some((Rc::clone(&through), at)));
@@ -255,6 +291,27 @@ mod tests {
             assert!(!list.has("cargo", name, version), "{name}");
         }
         assert!(!list.has("maven", "serde", "1.0.2"));
+    }
+
+    #[test]
+    fn a_list_names_publishers() {
+        let text = "cargo from github:Ours\ncargo from user:42\nmaven from org.ours\ncargo from 1.0.0\n\
+                    cargo from ours\ncargo from user:me\ncargo from github:*\nmaven from org\nmaven from org.ours.*\nmaven from io.github\n\
+                    maven from io.github.ours\nmaven from org:ours\n";
+        let (list, bad) = Through::read(text);
+        assert_eq!((bad, list.from.join(" ").as_str()), (vec![5, 6, 7, 8, 9, 10, 12], "github:ours user:42"));
+        for (name, is_in) in [
+            ("org.ours:x", true),
+            ("org.ours.sub:x", true),
+            ("org.oursnot:x", false),
+            ("org:ours", false),
+            ("io.github.ours:x", true),
+            ("io.github.oursnot:x", false),
+        ] {
+            assert_eq!(list.has("maven", name, "1"), is_in, "{name}");
+        }
+        // The crate of that name, and only that version of it.
+        assert!(list.has("cargo", "from", "1.0.0") && !list.has("cargo", "from", "1.0.1") && !list.has("cargo", "x", "1.0.0"));
     }
 
     #[test]

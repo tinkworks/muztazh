@@ -4,6 +4,7 @@
 
 use std::cell::{Cell, RefCell};
 use std::collections::HashSet;
+use std::future::pending;
 use std::rc::Rc;
 
 use futures_util::future::{FutureExt as _, LocalBoxFuture, Shared, join_all};
@@ -21,6 +22,7 @@ use crate::file::{Begun, MAX_SUM, Opened, in_header, md5, open, uploaded_at};
 use crate::hold::{self, Good, Hold, INDEX, seconds};
 use crate::job;
 use crate::maven::{self, Kind, Sum};
+use crate::publisher::{self, BY, MOST, Publishers, TURN};
 use crate::upstream::{self, Got, Known, body, length, read};
 use crate::versions::{self, Search};
 
@@ -47,6 +49,16 @@ const DAY: f64 = 24.0 * 3600.0;
 pub(crate) const NEWEST: &str = "newest";
 /// Under this name an object keeps its note.
 const NOTE: &str = "note";
+/// And under this one the object of a crate's index who published its versions.
+const PUBLISHERS: &str = "publishers";
+/// Milliseconds between two requests to crates.io's API, which allows one a second, and how long one may wait for its turn.
+const APART: f64 = 1_100.0;
+const LINE: f64 = 60_000.0;
+/// Milliseconds and bytes its answer may have. A version has some KB there.
+const WAIT_WHO: u32 = 10_000;
+const MAX_WHO: u32 = 8 << 20;
+/// Milliseconds for all of that, whatever hangs.
+const WAIT_ASKING: u32 = 90_000;
 
 /// How it was found out where something is.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -109,6 +121,9 @@ impl When {
     }
 }
 
+/// The question who published versions of a crate.
+type Asking = Shared<LocalBoxFuture<'static, Result<(), Fail>>>;
+
 /// A fetch that is under way.
 #[derive(Clone)]
 struct Flight {
@@ -126,6 +141,11 @@ struct Inner {
     running: RefCell<Option<Flight>>,
     /// Until when upstream isn't asked about what is already known.
     rest: Cell<f64>,
+    /// The question who published versions of this crate, while it is under way, and until when it isn't asked again.
+    asking: RefCell<Option<Asking>>,
+    rest_who: Cell<f64>,
+    /// When crates.io's API may be asked next, in the one object that says so.
+    turn: Cell<f64>,
 }
 
 #[wasm_bindgen]
@@ -133,11 +153,13 @@ impl One {
     #[wasm_bindgen(constructor)]
     pub fn new(state: JsValue, env: JsValue) -> One {
         let (state, env) = (state.unchecked_into(), env.unchecked_into());
-        One(Rc::new(Inner { state, env, running: RefCell::new(None), rest: Cell::new(0.0) }))
+        let (running, rest, asking, rest_who, turn) = Default::default();
+        One(Rc::new(Inner { state, env, running, rest, asking, rest_who, turn }))
     }
 
     /// For a path that names something: sees to it that it is in R2, or says where else it is. With `?now` an index is
     /// checked although it isn't due, and with `?soon` if it is older than one that is good for the shortest time. With `?known` upstream isn't asked: it is a 404 if nothing was noted.
+    /// With `?by=` it is found out who published these versions of a crate. What is known of that is in each answer about its index.
     pub fn fetch(&self, request: Request) -> Promise {
         let inner = Rc::clone(&self.0);
         future_to_promise(async move {
@@ -145,9 +167,17 @@ impl One {
             if url.pathname() == job::KEYS {
                 return Ok(inner.key(&url.search()).await?.into());
             }
-            let got = match Asked::read(&url.pathname()) {
-                Some(_) if url.search() == "?known" => inner.known().await,
-                Some(asked) => inner.see_to(asked, When::read(&url.search())).await,
+            if url.pathname() == TURN {
+                return Ok(inner.turn().await?.into());
+            }
+            let (asked, query) = (Asked::read(&url.pathname()), url.search());
+            let index = if let Some(Asked::Cargo(cargo::Asked::Index(name))) = &asked { Some(name.clone()) } else { None };
+            let got = match asked {
+                Some(_) if query == "?known" => inner.known().await,
+                Some(_) if let (Some(name), Some(wanted)) = (&index, query.strip_prefix(publisher::QUERY)) => {
+                    inner.find_out(name, wanted).await.map(|()| (Is::Here, Source::Hit, 0.0))
+                }
+                Some(asked) => inner.see_to(asked, When::read(&query)).await,
                 None => Err(Fail::Missing),
             };
             Ok(match got {
@@ -156,6 +186,9 @@ impl One {
                     response.headers().set(IS, is.name())?;
                     response.headers().set(X_CACHE, source.name())?;
                     response.headers().set(SECONDS, &format!("{:.0}", good_for / 1000.0))?;
+                    if index.is_some() {
+                        response.headers().set(BY, &inner.publishers().await?.write())?;
+                    }
                     response
                 }
                 Err(fail) => text(fail.status(), &format!("{fail}\n"))?,
@@ -185,6 +218,86 @@ impl Inner {
         let key = job::new_key();
         storage.put(place, &format!("{day} {key}")).await?;
         text(200, &key)
+    }
+
+    /// Answers when crates.io's API may be asked: it is the same API for all crates, and there is one object of this name.
+    async fn turn(&self) -> Result<Response, JsValue> {
+        let (now, at) = (now(), self.turn.get().max(now()));
+        if at - now > LINE {
+            return text(503, "too many are waiting\n");
+        }
+        self.turn.set(at + APART);
+        #[expect(clippy::cast_possible_truncation, clippy::cast_sign_loss, reason = "from 0 to `LINE`")]
+        within((at - now) as u32, pending::<()>()).await?;
+        nothing(204)
+    }
+
+    async fn publishers(&self) -> Result<Publishers, JsValue> {
+        Ok(Publishers::read(&self.state.storage().get(PUBLISHERS).await?.as_string().unwrap_or_default()))
+    }
+
+    /// Sees to it that it is known who published these versions of a crate, but for those that crates.io's API doesn't have yet.
+    async fn find_out(self: &Rc<Self>, name: &str, wanted: &str) -> Result<(), Fail> {
+        let wanted = publisher::wanted(wanted);
+        // The first time it may be a question of somebody else's that is waited for.
+        for _ in 0..3 {
+            let known = self.publishers().await?;
+            let missing: Vec<_> = wanted.iter().filter(|(_, sha256)| known.of(sha256).is_none()).take(MOST).cloned().collect();
+            if missing.is_empty() || now() < self.rest_who.get() {
+                break;
+            }
+            let asking = self.asking.borrow().clone();
+            asking.unwrap_or_else(|| self.ask_who(name.to_owned(), missing)).await?;
+        }
+        Ok(())
+    }
+
+    /// Asks crates.io. It goes on when nobody waits for it any more.
+    fn ask_who(self: &Rc<Self>, name: String, wanted: Vec<(String, String)>) -> Asking {
+        let inner = Rc::clone(self);
+        let work = async move {
+            let late = || Fail::Upstream(format!("crates.io: who published {name} didn't come in {} s", WAIT_ASKING / 1000));
+            let got = within(WAIT_ASKING, inner.ask_crates_io(&name, &wanted)).await;
+            let got = got.map_err(Fail::from).and_then(|got| got.ok_or_else(late)?);
+            // One that it doesn't know may be a moment too new for it.
+            if !matches!(got, Ok(true)) {
+                inner.rest_who.set(now() + REST);
+            }
+            if let Err(fail) = &got {
+                console::error_1(&fail.to_string().into());
+            }
+            inner.asking.take();
+            got.map(|_| ())
+        };
+        let work = work.boxed_local().shared();
+        let all = work.clone();
+        self.state.wait_until(&future_to_promise(async move {
+            // Whoever waits for it is told.
+            let _ = all.await;
+            Ok(JsValue::UNDEFINED)
+        }));
+        self.asking.replace(Some(work.clone()));
+        work
+    }
+
+    /// Returns whether crates.io knew all of them.
+    async fn ask_crates_io(&self, name: &str, wanted: &[(String, String)]) -> Result<bool, Fail> {
+        let url = &publisher::address(&self.env.base("CARGO_API", "https://crates.io/api/v1")?, name, wanted);
+        if self.env.ask_one(TURN, "").await?.status() != 204 {
+            return Err(Fail::Upstream(format!("{}: too many questions are waiting", upstream::shown(url))));
+        }
+        let got = upstream::once(url, &Known::default(), WAIT_WHO, async |got| body(url, &got.file(url)?, MAX_WHO).await).await;
+        let text = got.map_err(|fail| match fail {
+            // Its index has it.
+            Fail::Missing => Fail::Upstream(format!("{}: no such crate", upstream::shown(url))),
+            fail => fail,
+        })?;
+        let said = wrong(upstream::shown(url), publisher::read(&text))?;
+        let knew_all = wanted.iter().all(|(_, sha256)| said.of(sha256).is_some());
+        let mut all = self.publishers().await?;
+        all.add(said);
+        self.state.storage().put(PUBLISHERS, &all.write()).await?;
+        Ok(knew_all)
     }
 
     /// The fetch that is under way, or a new one. It goes on when nobody waits for it any more.
