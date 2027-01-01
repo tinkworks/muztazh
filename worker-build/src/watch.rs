@@ -8,6 +8,8 @@ use serde_json::Value;
 
 use crate::seen::{Request, Seen};
 
+const ENDED: &str = "wrangler tail ended, or can't be read, so nothing more would be seen";
+
 pub(crate) struct Watch {
     pub(crate) events: Receiver<Value>,
     pub(crate) version: String,
@@ -86,7 +88,7 @@ impl Watch {
                 Some(what @ (Seen::Part | Seen::Whole | Seen::Gap)) => {
                     (since, asked, is_part) = (Instant::now(), None, what == Seen::Part);
                 }
-                None => {}
+                Some(Seen::End) | None => {}
             }
         }
     }
@@ -96,10 +98,11 @@ impl Watch {
         match self.events.recv_timeout(self.again / 2) {
             Ok(event) => match Seen::read(&event, &self.version) {
                 Some(Seen::Request(Request { wrong: Some(wrong), .. })) => Err(wrong),
+                Some(Seen::End) => Err(ENDED.to_owned()),
                 seen => Ok(seen),
             },
             Err(RecvTimeoutError::Timeout) => Ok(None),
-            Err(RecvTimeoutError::Disconnected) => Err("wrangler tail ended, so nothing more would be seen".to_owned()),
+            Err(RecvTimeoutError::Disconnected) => Err(ENDED.to_owned()),
         }
     }
 }
@@ -111,8 +114,8 @@ mod tests {
     use serde_json::json;
 
     use super::*;
-    use crate::seen::GAP;
     use crate::seen::tests::event;
+    use crate::seen::{END, GAP};
 
     const SERDE: &str = "/cargo/index/se/rd/serde";
 
@@ -224,9 +227,11 @@ mod tests {
             Ok(200)
         };
         assert!(watch.clients(0, &mark(), &mut ask).unwrap_err().starts_with("answered 500"));
-        drop(sender);
-        // The mark that was sent is still there.
+        // Whether that is said, or nobody is left to say it.
+        sender.send(json!({"event": {"type": END}})).unwrap();
         watch.events.recv().unwrap();
+        assert!(watch.clients(0, &mark(), &mut |_: &Question| Ok(200)).unwrap_err().contains("ended"));
+        drop(sender);
         assert!(watch.clients(0, &mark(), &mut |_: &Question| Ok(200)).unwrap_err().contains("ended"));
     }
 
