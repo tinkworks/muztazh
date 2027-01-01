@@ -41,5 +41,9 @@ cross_version_cache = true
 type = "worker"
 cache = { enabled = true }
 
+# By its name `/healthz` says which version it is, for `muztazh-worker-build deploy`.
+[version_metadata]
+binding = "VERSION"
+
 [observability]
 enabled = true

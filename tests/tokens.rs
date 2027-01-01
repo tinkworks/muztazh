@@ -25,7 +25,9 @@ fn publish(world: &World, worker: &Worker) {
 fn without_a_good_token_nothing_is_said_and_no_registry_is_asked() {
     let world = world("tokens-nobody");
     let worker = world.worker(&[]);
-    assert_eq!(worker.muztazh.get("/healthz", &[]).body, b"ok\n");
+    let health = worker.muztazh.get("/healthz", &[]);
+    // `muztazh-worker-build deploy` goes by this name.
+    assert!(health.body == b"ok\n" && health.header("x-muztazh-version") == "this-one", "{health:?}");
     let file = world.ask_file();
     for path in [CONFIG, ASK_INDEX, &file, "/", "/tokens"] {
         for headers in [vec![], vec![("authorization", "Bearer mzt_wrong")], vec![("authorization", "x y z")], vec![("authorization", "")]]

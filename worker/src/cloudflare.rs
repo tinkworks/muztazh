@@ -125,6 +125,11 @@ impl Env {
         Reflect::get(self, &name.into()).ok()?.as_string()
     }
 
+    /// What Cloudflare calls this version of the Worker.
+    pub(crate) fn version(&self) -> Option<String> {
+        Reflect::get(&Reflect::get(self, &"VERSION".into()).ok()?, &"id".into()).ok()?.as_string()
+    }
+
     /// A setting in seconds, as milliseconds.
     pub(crate) fn seconds(&self, name: &str, otherwise: f64) -> Result<f64, Fail> {
         let Some(text) = self.var(name) else { return Ok(otherwise * 1000.0) };
