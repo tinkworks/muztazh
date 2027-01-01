@@ -70,6 +70,8 @@ fn a_client_isnt_sent_to_what_doesnt_answer_as_muztazh_does() {
             let out = setup(client, &home, url, token);
             passed(&out);
             assert!(said(&out).contains(" uses the public registries: "), "{}", said(&out));
+            // A person without a token isn't left to think that it is done.
+            assert_eq!(said(&out).contains(" isn't set up. Set MUZTAZH_URL and MUZTAZH_TOKEN"), token.is_empty(), "{}", said(&out));
         }
         assert!(!home.exists(), "nothing was set up before, so nothing is written");
     }

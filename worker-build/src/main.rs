@@ -11,7 +11,12 @@ use std::process::{Command, ExitCode};
 
 use crate::wrangler::Wrangler;
 
-const USAGE: &str = "usage: muztazh-worker-build [deploy https://ADDRESS | back [VERSION]]";
+const USAGE: &str = "\
+usage: muztazh-worker-build                            pack the Worker into target/cloudflare/
+       muztazh-worker-build deploy https://ADDRESS     pack it, and put it in the old one's place step by step
+       muztazh-worker-build back [VERSION]             give all requests to the version before, or to this one
+
+A first deploy is `wrangler deploy --domain ADDRESS`, in worker/, after packing. README.md, \"On Cloudflare\", has it all.";
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -21,7 +26,9 @@ fn main() -> ExitCode {
         ["deploy", address] => deploy(address),
         ["back"] => back(None),
         ["back", version] if !version.starts_with('-') => back(Some((*version).to_owned())),
-        _ => Err(USAGE.to_owned()),
+        ["--help" | "-h" | "help"] => Ok(USAGE.to_owned()),
+        ["deploy"] => Err(format!("deploy takes the Worker's address, as https://ADDRESS\n{USAGE}")),
+        _ => Err(format!("`{}` isn't a command\n{USAGE}", args.join(" "))),
     };
     match done {
         Ok(said) => {
@@ -45,12 +52,15 @@ fn pack() -> Result<PathBuf, String> {
 fn deploy(address: &str) -> Result<String, String> {
     let address = address.trim_end_matches('/');
     if !address.starts_with("https://") {
-        return Err(USAGE.to_owned());
+        return Err(format!("deploy takes the Worker's address, as https://ADDRESS, and `{address}` isn't one"));
     }
-    let commit = commit_of_main()?;
-    pack()?;
     let token = std::env::var("MUZTAZH_TOKEN").ok().filter(|token| !token.is_empty());
     let mut cloudflare = Wrangler::new(worker(), address.to_owned(), token);
+    let commit = commit_of_main()?;
+    // Before the minutes that packing takes.
+    deploy::say("asking wrangler who is signed in");
+    cloudflare.can_deploy()?;
+    pack()?;
     deploy::roll_out(&mut cloudflare, &format!("main {commit}")).map(|new| format!("{new}: deployed, from {commit}"))
 }
 
