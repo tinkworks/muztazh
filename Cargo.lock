@@ -467,6 +467,8 @@ dependencies = [
 name = "muztazh-worker-build"
 version = "0.1.2"
 dependencies = [
+ "serde_json",
+ "ureq",
  "wasm-bindgen-cli-support",
 ]
 

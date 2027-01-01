@@ -37,6 +37,42 @@ packs the Worker into `target/cloudflare/`, where `worker/wrangler.toml` looks. 
   day after an amount is reached, for all of the account together, and stops nothing.
 - "Always Use HTTPS" on, or a client with an `http://` address sends its token unencrypted.
 
+### Deploying
+
+The first time, `wrangler deploy --domain ADDRESS` as above. From then on, in a clean checkout of `main`,
+
+```bash
+cargo run -p muztazh-worker-build -- deploy https://ADDRESS
+```
+
+packs the Worker and puts it in the old one's place step by step, with the `wrangler` that is signed in:
+
+1. It uploads the new version and asks it a few things while clients still get the old one. With a client's token in
+   `MUZTAZH_TOKEN`, a package's index is among them.
+2. The new version gets 10% of the requests, until it answered 20 of clients and two minutes are over. Start a job that
+   fetches through muztazh then, or it waits: after 20 minutes without enough it gives up.
+3. It gets all requests, and is watched for two more minutes. Until then a second deploy is refused.
+
+An error of the new version at any step gives all requests to the old one again, and the command fails and says why. An
+error is an answer of 500 or more, one that the Worker logs, or a request that Cloudflare ended. So a registry that is down
+just then ends a deploy too: run it again later. Each step ends only when a request that the command itself sent is seen in the
+Worker's log, so that silence is never taken for success.
+
+If something turns up later,
+
+```bash
+cargo run -p muztazh-worker-build -- back
+```
+
+gives all requests to the last other version that had them all, or to the one that is named after `back`. Right after a
+version was put back it wants a name, as the one before is the bad one; after a `wrangler rollback` it can't know that, so
+name one then too. It is also what ends a deploy that was broken off, by Ctrl-C for instance: until then both versions are in
+use. What a bad version has put
+into Cloudflare's cache or R2 stays there: [docs/design.md](docs/design.md) says how to take it out.
+
+A version that adds, renames or removes a class of Durable Objects can't be deployed like this. That takes `wrangler deploy`,
+which gives it all requests at once, and there is no way back from it.
+
 ### Tokens
 
 Every request needs a token.

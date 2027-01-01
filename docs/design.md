@@ -71,6 +71,9 @@ client ──> answer ──> Cloudflare's cache ──> packages ──> R2
 - **A crate's address has its hash**: cargo puts the SHA-256 from its index into it. So the address is good for ever,
   and a version that is deleted and published again is another address. Bazel names only the version. For it the hash
   is looked up in the index here, and the answer is good for 5 minutes.
+- **Two versions run side by side during a deploy**, and a Durable Object may keep the old code for 5 minutes after it. The
+  new version's requests reach objects of the old one and the other way round, so what they say to each other, and what is
+  kept in R2, must be understood by the version before too. What changes that takes two deploys.
 - **Cloudflare's cache outlives a deploy.** By itself it would begin empty with each version of the Worker, and all
   clients would wait for R2 again. So what a version answers has to be right for the next one too. One that changes
   what an address answers raises `CACHE` in `worker/src/lib.rs`, which begins an empty cache for everybody. One that makes
