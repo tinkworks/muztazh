@@ -99,7 +99,15 @@ fn many_at_once_are_one_fetch() {
         std::thread::sleep(Duration::from_millis(500));
         world.registry.hold(false);
         for answer in asking {
-            assert!(answer.join().unwrap().body == large);
+            let got = answer.join().unwrap();
+            // Without the file itself in the message.
+            assert!(
+                got.body == large,
+                "{} with {} bytes: {}",
+                got.status,
+                got.body.len(),
+                got.body[..got.body.len().min(200)].escape_ascii()
+            );
         }
     });
     assert_eq!(world.registry.asked(FILE), 1);
@@ -452,6 +460,37 @@ fn who_waited_too_long_for_its_turn_may_go_on_waiting_at_once() {
         assert_eq!(worker.get(file).status, 200, "{file}");
     }
     assert!(start.elapsed() < Duration::from_secs(10), "{:?}", start.elapsed());
+}
+
+/// cargo asks for a file right after its index. There is room for the file in a line that is too long for the index.
+#[test]
+fn a_file_isnt_turned_away_with_its_index() {
+    let world = world("publisher-line-full");
+    // Eight indexes may wait.
+    let worker = world.worker(&[("TURN_SECONDS", "8")]);
+    worker.r2.put("let-through", "cargo from github:ours\n");
+    let put = |name: &str| {
+        world.registry.put(&format!("/index/ti/ny/{name}"), index_of(&[("1.0.0", name.as_bytes(), -1)]).replace("tiny-crate", name));
+        world.registry.put(&ask_who(name, &["1.0.0"]), published_by(&[(name.as_bytes(), "ours/x")]));
+        world.registry.put(&format!("/files/{name}/{name}-1.0.0.crate"), name.as_bytes());
+    };
+    let (others, names) = (('a'..='l').map(|last| format!("tiny-{last}")), ["tiny-w", "tiny-x", "tiny-y", "tiny-z"]);
+    for name in others {
+        put(&name);
+        assert_eq!(open_in(&worker.get(&format!("/cargo/index/ti/ny/{name}")).body), [""; 0]);
+    }
+    for name in names {
+        put(name);
+    }
+    let both = names.map(|name| {
+        let index = worker.begin("GET", &format!("/cargo/index/ti/ny/{name}"), &[]);
+        (name, index, worker.begin("GET", &ask_file("1.0.0", name.as_bytes()).replace("tiny-crate", name), &[]))
+    });
+    for (name, index, file) in both {
+        assert_eq!(index.end().status, 200, "{name}");
+        let file = file.end();
+        assert_eq!((file.status, file.body), (200, name.as_bytes().to_vec()), "{name}");
+    }
 }
 
 /// What a publisher on the list brings out next is wanted at once, also when nothing of it is new now.

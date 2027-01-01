@@ -12,9 +12,9 @@ pub(crate) const HURRY: &str = "?hurry=";
 const APART: f64 = 1_100.0;
 /// Seconds one may wait for its turn. That is enough for over 100.
 pub(crate) const LONGEST: f64 = 120.0;
-/// How many files may wait, so that the object that has the line can still answer: each that waits asks again every second,
-/// and is looked for among all. For indexes it is as many as get their turn in time.
-const MOST_FILES: usize = 1_000;
+/// How many may wait in all, so that the object that has the line can still answer: each that waits asks again every second,
+/// and is looked for among all. An index isn't let in behind more than get their turn in time.
+const MOST: usize = 1_000;
 /// After this long without a word, whoever waited is gone. They ask again after `APART` at most.
 const GONE: f64 = 5_000.0;
 /// And after this at least: the one whose turn it is may not have been here yet.
@@ -49,7 +49,7 @@ impl Line {
         // First, or a line full of those who are gone would let nobody in.
         self.waiting.retain(|one| one.name == name || now - one.seen <= GONE);
         #[expect(clippy::cast_precision_loss, reason = "never over a few thousand")]
-        let is_long = !is_first && self.waiting.len() as f64 * APART > longest || self.waiting.len() >= MOST_FILES;
+        let is_long = !is_first && self.waiting.len() as f64 * APART > longest || self.waiting.len() >= MOST;
         match self.waiting.iter_mut().find(|one| one.name == name) {
             Some(one) => (one.seen, one.is_first) = (now, one.is_first || is_first),
             None if is_long => return Turn::TooLong,
@@ -133,7 +133,7 @@ mod tests {
         for (name, _) in names("file", 10_000, true) {
             line.ask(&name, true, WAIT, 1.0);
         }
-        assert_eq!(line.waiting.len(), MOST_FILES);
+        assert_eq!(line.waiting.len(), MOST);
         assert_eq!(line.ask("file0", true, WAIT, APART), Turn::Now);
         assert_ne!(line.ask("file9999", true, WAIT, APART), Turn::TooLong);
     }
@@ -142,7 +142,7 @@ mod tests {
     fn a_line_full_of_those_who_are_gone_lets_others_in() {
         let mut line = Line::default();
         // The first has its turn at once.
-        for (name, _) in names("file", MOST_FILES + 1, true) {
+        for (name, _) in names("file", MOST + 1, true) {
             line.ask(&name, true, WAIT, 0.0);
         }
         assert_eq!(line.ask("new", true, WAIT, 1.0), Turn::TooLong);

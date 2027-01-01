@@ -251,7 +251,7 @@ impl Inner {
     /// `is_first` if a file is waited for.
     async fn find_out(self: &Rc<Self>, name: &str, wanted: &[(String, String)], is_first: bool) -> Result<(), Fail> {
         // The first time it may be a question of somebody else's that is waited for.
-        for _ in 0..3 {
+        for round in 0..3 {
             let known = self.publishers().await?;
             let missing: Vec<_> = wanted.iter().filter(|(_, sha256)| known.of(sha256).is_none()).take(MOST).cloned().collect();
             if missing.is_empty() || now() < self.rest_who.get() {
@@ -262,7 +262,13 @@ impl Inner {
                 // If that fails the question comes as late as it would have, and who waits is told.
                 let _ = self.env.ask_one(TURN, &format!("{HURRY}{name}")).await;
             }
-            asking.unwrap_or_else(|| self.ask_who(name.to_owned(), missing, is_first)).await?;
+            let is_others = asking.is_some();
+            let got = asking.unwrap_or_else(|| self.ask_who(name.to_owned(), missing, is_first)).await;
+            // An index is turned away where a file is still let in. If crates.io itself failed, it is left alone.
+            if got.is_err() && is_first && is_others && round < 2 && now() >= self.rest_who.get() {
+                continue;
+            }
+            got?;
         }
         Ok(())
     }
