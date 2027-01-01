@@ -845,6 +845,22 @@ fn a_crate_that_was_deleted_stays_gone_when_its_registry_fails() {
     assert_eq!(both(), [200, 200]);
 }
 
+/// What is looked up in R2, or deleted there, isn't waited for for long.
+#[test]
+fn a_crate_that_was_never_there_is_a_404_while_r2_hangs() {
+    for (case, ask) in [("index", "/cargo/index/ot/he/other"), ("name", "/cargo/crates/other/other-1.0.0.crate")] {
+        let world = world(&format!("never-hangs-{case}"));
+        let worker = world.worker(&[]);
+        // The tokens and the list are known by now, and not due again yet.
+        assert_eq!(worker.get(ASK_VERSION).status, 200);
+        worker.r2.hold(true);
+        let start = Instant::now();
+        assert_eq!(worker.get(ask).status, 404, "{case}");
+        assert!(start.elapsed() < Duration::from_secs(6), "{case}: {:?}", start.elapsed());
+        worker.r2.hold(false);
+    }
+}
+
 /// Though its index is too old for who asks for that.
 #[test]
 fn a_file_is_found_by_its_name_soon_while_the_registry_hangs() {

@@ -38,6 +38,8 @@ const WAIT_INDEX: u32 = 30_000;
 const WAIT_FLIGHT: u32 = 900_000;
 /// Milliseconds R2 has to say what is there. Without its answer the file is fetched.
 const WAIT_R2: u32 = 3_000;
+/// And to delete an index. Who asked is waiting, and R2 was asked once before: together that is less than `WAIT_WITH_COPY`.
+const WAIT_FORGET: u32 = 1_000;
 /// Milliseconds a fetch is waited for when there is a copy to answer with. The fetch goes on, for who asks next.
 const WAIT_WITH_COPY: u32 = 5_000;
 /// Milliseconds without asking an upstream that just failed about what is already here.
@@ -480,13 +482,18 @@ impl Inner {
     /// Deletes an index that was here, as its crate was deleted. It would be back when its registry next doesn't answer.
     async fn forget(&self, key: &str) {
         let forget = async {
-            // Whether there is a note or not: it is written after the index, and may have been lost.
-            let deleted = within(WAIT_R2, async { self.env.files().delete(key).await }).await?;
-            deleted.ok_or_else(|| Fail::Internal(format!("no answer in {} s", WAIT_R2 / 1000)))??;
-            self.state.storage().delete(NOTE).await?;
+            let files = self.env.files();
+            // The note is written after the index, and may have been lost. Most crates that aren't there never were.
+            if self.note().await?.is_some() || files.head(key).await?.is_some() {
+                files.delete(key).await?;
+                // At the end: with it, this is tried again the next time.
+                self.state.storage().delete(NOTE).await?;
+            }
             Ok::<_, Fail>(())
         };
-        if let Err(fail) = forget.await {
+        let late = || Fail::Internal(format!("no answer in {} s", WAIT_FORGET / 1000));
+        let done = within(WAIT_FORGET, forget).await.map_err(Fail::from).and_then(|got| got.ok_or_else(late)?);
+        if let Err(fail) = done {
             console::error_1(&format!("{key} is still in R2, and its crate was deleted: {fail}").into());
         }
     }
