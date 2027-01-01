@@ -1,6 +1,7 @@
 //! What is behind Cloudflare's cache: answers from R2, and has a Durable Object fetch what isn't there.
 
 use std::collections::HashSet;
+use std::pin::pin;
 
 use futures_util::future::join;
 use muztazh_tokens::sha256;
@@ -45,6 +46,9 @@ struct Current {
 /// Milliseconds until an answer has to begin. Clients give up after about 30 seconds, and the list
 /// of tokens may have taken 3 before.
 const WAIT: u32 = 26_000;
+/// Milliseconds that the check of an index is waited for if there is one in R2. A Durable Object with a copy that isn't too
+/// old answers after 5 seconds.
+const WAIT_INDEX: u32 = 6_000;
 /// Seconds that an index is good for while it isn't known who published a version in it.
 const NOT_KNOWN: f64 = 10.0;
 
@@ -92,12 +96,13 @@ async fn crate_file(env: &Env, context: &Context, head: bool, asked: &Asked, car
                 let (name, version, sha256) = (name.clone(), version.clone(), sha256.to_owned());
                 (file_key(&sha256), Asked::Cargo(cargo::Asked::File { name, version, sha256 }))
             };
-            let (hold, line) = join(Hold::now(env), line_of(env, name, version, "")).await;
-            let (hold, line) = (hold?, line?);
-            // A version can be deleted and published again with another file, so this isn't for ever. That one is held, so
-            // nobody asks for it yet, and meanwhile the old one will do while this is looked up again.
-            let meanwhile = hold.map_or(0.0, |hold| hold.meanwhile_file(name, line.pubtime.as_deref()));
-            let keep = &for_now_and_meanwhile("300", meanwhile);
+            // A version can be taken back, so this isn't for ever, and the index that names it may not be an old one.
+            let (hold, line) = join(Hold::now(env), current_line(env, name, version)).await;
+            let (line, is_current) = line?;
+            // It may be published again with another file, too. That one is held, so nobody asks for it yet, and meanwhile the old
+            // one will do while this is looked up again.
+            let meanwhile = hold?.filter(|_| is_current).map_or(0.0, |hold| hold.meanwhile_file(name, line.pubtime.as_deref()));
+            let keep = &for_now_and_meanwhile("300", meanwhile.min(Good::read(env)?.by_name()));
             let sha256 = line.cksum;
             let (key, asked) = of(&sha256);
             let got = file(env, head, &asked, &key, GZIP, keep).await;
@@ -435,19 +440,42 @@ async fn content(kept: &Kept) -> Result<Vec<u8>, Fail> {
 /// What the index has about a version. An index that is in R2 will do however old it is, but for `?now` and `?soon`. A
 /// version that isn't in it may be newer, so upstream is asked before the answer is no.
 pub(crate) async fn line_of(env: &Env, name: &str, version: &str, query: &str) -> Result<cargo::Line, Fail> {
-    let lower = name.to_ascii_lowercase();
-    let index = &Asked::Cargo(cargo::Asked::Index(lower.clone()));
-    let look = async || {
-        let Some(kept) = env.files().get(&index_key(&lower)).await? else { return Ok(None) };
-        cargo::find(&content(&kept).await?, name, version).map_err(|why| Fail::Internal(format!("the index of {lower} in R2: {why}")))
+    Ok(line_and_source(env, name, version, query).await?.0)
+}
+
+/// By an index that isn't older than one that is good for the shortest time, and true. Or, if nobody can say so now, by the
+/// one in R2 however old it is, and false.
+async fn current_line(env: &Env, name: &str, version: &str) -> Result<(cargo::Line, bool), Fail> {
+    let mut asking = pin!(line_and_source(env, name, version, "?soon"));
+    let why = match within(WAIT_INDEX, asking.as_mut()).await? {
+        Some(Ok((line, source))) => return Ok((line, source != "stale")),
+        Some(Err(fail @ (Fail::Upstream(_) | Fail::Internal(_)))) => Some(fail),
+        Some(Err(fail)) => return Err(fail),
+        None => None,
     };
+    match (line_in_r2(env, name, version).await?, why) {
+        (Some(line), _) => Ok((line, false)),
+        (None, Some(fail)) => Err(fail),
+        (None, None) => asking.await.map(|(line, source)| (line, source != "stale")),
+    }
+}
+
+async fn line_in_r2(env: &Env, name: &str, version: &str) -> Result<Option<cargo::Line>, Fail> {
+    let lower = name.to_ascii_lowercase();
+    let Some(kept) = env.files().get(&index_key(&lower)).await? else { return Ok(None) };
+    cargo::find(&content(&kept).await?, name, version).map_err(|why| Fail::Internal(format!("the index of {lower} in R2: {why}")))
+}
+
+/// The same as `line_of`, and how the index was come by.
+async fn line_and_source(env: &Env, name: &str, version: &str, query: &str) -> Result<(cargo::Line, String), Fail> {
+    let index = &Asked::Cargo(cargo::Asked::Index(name.to_ascii_lowercase()));
     let mut source = "hit".to_owned();
     for query in [query, "?now"] {
         if !query.is_empty() {
             source = see_to(env, index, query).await?.source;
         }
-        if let Some(line) = look().await? {
-            return Ok(line);
+        if let Some(line) = line_in_r2(env, name, version).await? {
+            return Ok((line, source));
         }
         if source != "hit" {
             break;

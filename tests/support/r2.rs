@@ -1,4 +1,4 @@
-//! R2, as far as the Worker uses it: `head`, `get` and `put` as Cloudflare's runtime asks for them, in memory. A `put` is
+//! R2, as far as the Worker uses it: `head`, `get`, `put` and `delete` as Cloudflare's runtime asks for them, in memory. A `put` is
 //! kept only if it is whole and fits the checksum that came with it, as R2 does it.
 
 use std::collections::HashMap;
@@ -139,6 +139,10 @@ impl R2 {
                 return stream.write_all(error(400, 10037, why).as_bytes()).ok();
             }
             state.objects.insert(key.to_owned(), (content, asked["customFields"].clone()));
+        }
+        if method == "delete" {
+            state.objects.remove(key);
+            return stream.write_all(b"HTTP/1.1 200 OK\r\nconnection: close\r\ncontent-length: 0\r\n\r\n").ok();
         }
         let Some((content, notes)) = state.objects.get(key) else {
             return stream.write_all(error(404, 10007, "The specified key does not exist.").as_bytes()).ok();

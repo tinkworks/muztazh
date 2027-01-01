@@ -115,6 +115,12 @@ impl Good {
         Good { index, held: (12.0 * index).min(hold).max(index) }
     }
 
+    /// For how many seconds more than its 5 minutes a crate's file may be given out by its name. With the time that its index may
+    /// have been here before, it is an hour until a version that was taken back is gone.
+    pub(crate) fn by_name(&self) -> f64 {
+        (3600.0 - 300.0 - self.index / 1000.0).max(0.0)
+    }
+
     /// These seconds, or those of an index if they are fewer.
     pub(crate) fn at_most(&self, seconds: &str) -> String {
         at_most(seconds, self.index / 1000.0)

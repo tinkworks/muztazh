@@ -448,9 +448,14 @@ impl Inner {
             Asked::Cargo(cargo::Asked::Index(name)) => {
                 let url = format!("{}/{}", self.env.base("CARGO_INDEX", "https://index.crates.io")?, index_path(name));
                 // A crate that isn't there is no answer worth a note: cargo asks for those that others name.
-                match self.index(&url, &index_key(name), MAX_INDEX, async |text| wrong(&url, cargo::check(text, name))).await? {
-                    Ok(source) => Ok((Is::Here, source)),
-                    Err(to) => Err(upstream::sent_on(&url, &to)),
+                match self.index(&url, &index_key(name), MAX_INDEX, async |text| wrong(&url, cargo::check(text, name))).await {
+                    Ok(Ok(source)) => Ok((Is::Here, source)),
+                    Ok(Err(to)) => Err(upstream::sent_on(&url, &to)),
+                    Err(Fail::Missing) => {
+                        self.forget(&index_key(name)).await;
+                        Err(Fail::Missing)
+                    }
+                    Err(fail) => Err(fail),
                 }
             }
             Asked::Cargo(cargo::Asked::File { sha256, .. }) => self.file(asked, &file_key(sha256), coming).await,
@@ -469,6 +474,21 @@ impl Inner {
                     Err(to) => Err(upstream::sent_on(url, &to)),
                 }
             }
+        }
+    }
+
+    /// Deletes an index that was here, as its crate was deleted. It would be back when its registry next doesn't answer.
+    async fn forget(&self, key: &str) {
+        let forget = async {
+            if self.note().await?.is_some() {
+                self.env.files().delete(key).await?;
+                // At the end: with it, this is tried again the next time.
+                self.state.storage().delete(NOTE).await?;
+            }
+            Ok::<_, Fail>(())
+        };
+        if let Err(fail) = forget.await {
+            console::error_1(&format!("{key} is still in R2, and its crate was deleted: {fail}").into());
         }
     }
 

@@ -43,7 +43,7 @@ const LIST: &str = "tokens";
 const WAIT_LIST: u32 = 3_000;
 /// Which of Cloudflare's caches is used: with another number all of it is empty, for everybody. It is raised, never put
 /// back, to take a file out that is no longer to be served, and by a version that changes what an address answers.
-const CACHE: u32 = 1;
+const CACHE: u32 = 2;
 /// What Cloudflare's cache calls an answer that it had.
 const FROM_CACHE: [&str; 4] = ["HIT", "REVALIDATED", "STALE", "UPDATING"];
 

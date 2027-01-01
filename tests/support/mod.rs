@@ -74,6 +74,10 @@ impl Registry {
         self.state.0.lock().unwrap().files.insert(path.to_owned(), (bytes.into(), headers.to_owned()));
     }
 
+    pub(crate) fn remove(&self, path: &str) {
+        self.state.0.lock().unwrap().files.remove(path);
+    }
+
     pub(crate) fn mood(&self, mood: Mood) {
         self.state.0.lock().unwrap().mood = mood;
         self.state.1.notify_all();

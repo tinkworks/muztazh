@@ -36,6 +36,8 @@ extern "C" {
     /// The object has its key only once all of it is there, and fits the checksum in `how`.
     #[wasm_bindgen(method, catch)]
     pub(crate) async fn put(this: &Bucket, key: &str, value: &JsValue, how: &Object) -> Result<JsValue, JsValue>;
+    #[wasm_bindgen(method, catch)]
+    pub(crate) async fn delete(this: &Bucket, key: &str) -> Result<JsValue, JsValue>;
 
     pub(crate) type Kept;
     #[wasm_bindgen(method, getter)]
@@ -87,6 +89,8 @@ extern "C" {
     pub(crate) async fn get(this: &Storage, key: &str) -> Result<JsValue, JsValue>;
     #[wasm_bindgen(method, catch)]
     pub(crate) async fn put(this: &Storage, key: &str, value: &str) -> Result<JsValue, JsValue>;
+    #[wasm_bindgen(method, catch)]
+    pub(crate) async fn delete(this: &Storage, key: &str) -> Result<JsValue, JsValue>;
 
     /// A stream that gives the hash of what is written to it.
     #[wasm_bindgen(js_namespace = crypto)]
