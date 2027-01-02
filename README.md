@@ -21,12 +21,14 @@ The Worker isn't in a release. It is deployed from a clone of [the repository](h
 
 ### The first deployment
 
-It takes a Cloudflare account with a domain, [wrangler](https://developers.cloudflare.com/workers/wrangler/) 4.107 or
+It takes a Cloudflare account, a domain whose DNS is at Cloudflare in that account, [wrangler](https://developers.cloudflare.com/workers/wrangler/) 4.107 or
 later, the command `muztazh`, and Rust through rustup, which gets the version and the target that the repository names.
 
-1. Sign in, and on an account that never had a Worker, open Workers in its dashboard once: `wrangler login`.
+1. Sign in with `wrangler login`. On a new account, open Workers in the dashboard once, and R2 too: it wants a
+   subscription, with a way to pay, before it makes a bucket.
 2. Make the R2 bucket for the files, the indexes and the list of tokens: `wrangler r2 bucket create muztazh`.
-3. Make a first token, and put the list of tokens into the bucket. `add` prints the token this once:
+3. Make a first token, and put the list of tokens into the bucket. `add` prints the token this once. Keep FILE, outside
+   the clone: each later change starts from it, and a new one would withdraw every client that it doesn't name.
 
    ```bash
    muztazh token add example/laptop --tokens FILE --days 90
@@ -39,14 +41,18 @@ later, the command `muztazh`, and Rust through rustup, which gets the version an
    cargo run -p muztazh-worker-build
    ```
 
-5. Deploy it, in `worker/`, to an address that is the Worker's alone:
+5. Turn "Always Use HTTPS" on for the domain, or a client with an `http://` address sends its token unencrypted. If the
+   address was in use before, wait after the next step until the old answers of its DNS are over, or clients send their
+   tokens to whoever was there: `dig ADDRESS` says now for how many seconds.
+6. Deploy it, in `worker/`, to an address that is the Worker's alone:
 
    ```bash
    wrangler deploy --domain ADDRESS
    ```
 
-6. See that it answers: `curl https://ADDRESS/healthz` prints `ok`.
-7. Set a first client up, with the token from step 3. It says that cargo uses your address now, or what is wrong:
+   `curl https://ADDRESS/healthz` then prints `ok`. It can take some minutes until the name and its certificate are there.
+7. Set a first client up, with the token from step 3. It says that cargo uses your address now, or what is wrong. From
+   then on cargo needs `MUZTAZH_TOKEN` in every terminal:
 
    ```bash
    export MUZTAZH_URL=https://ADDRESS MUZTAZH_TOKEN=...
@@ -57,11 +63,8 @@ What to know about the account and the address:
 
 - `--domain` makes a "custom domain". A route would do too, but only one set to **fail closed**. Failing open,
   Cloudflare would leave the Worker out when one of its limits is reached.
-- If the address was in use before, wait until the old answers of its DNS are over, or clients send their tokens to
-  whoever was there: `dig ADDRESS` says for how many seconds.
 - A budget alert (Manage Account, Billing, Billable Usage), if you want to hear of its cost: Cloudflare sends an email a
   day after an amount is reached, for all of the account together, and stops nothing.
-- "Always Use HTTPS" on, or a client with an `http://` address sends its token unencrypted.
 
 ### Deploying a new version
 
