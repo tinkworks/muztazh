@@ -56,10 +56,10 @@ impl Place {
         }
     }
 
-    fn edit<T>(self, change: impl FnOnce(&Path) -> Result<T, String>) -> Result<T, String> {
+    fn edit<T>(self, put: &str, change: impl FnOnce(&Path) -> Result<T, String>) -> Result<T, String> {
         match (self.tokens, self.bucket) {
             (Some(file), _) => change(&file),
-            (None, bucket) => Bucket(bucket.unwrap_or_default()).edit(change),
+            (None, bucket) => Bucket(bucket.unwrap_or_default()).edit(put, change),
         }
     }
 }
@@ -104,21 +104,24 @@ fn variable(name: &str) -> Result<String, String> {
     Ok(name.to_owned())
 }
 
-/// The change failed, maybe after the list was put.
-fn unseen(why: &str, name: &str, bucket: &str) -> String {
-    format!("{why}\nNobody has seen a token. If {name} is on the list all the same: muztazh token remove {name} --bucket {bucket}")
+/// What to do if the list was put with a new token, and then something failed.
+fn unseen(name: &str, bucket: &str) -> String {
+    format!(
+        "\nNobody has seen the new token. If the list has {name} with the day of a token just made: \
+         muztazh token remove {name} --bucket {bucket}"
+    )
 }
 
 fn token(command: Token) -> Result<(), String> {
     match command {
         Token::Add { name, list, days, variable: Some(variable), command } => {
             let bucket = list.bucket.clone().unwrap_or_default();
-            let (token, until) = list.edit(|file| auth::add(file, &name, days)).map_err(|why| unseen(&why, &name, &bucket))?;
+            let (token, until) = list.edit(&unseen(&name, &bucket), |file| auth::add(file, &name, days))?;
             let program = command.join(" ");
             let remove = format!("muztazh token remove {name} --bucket {bucket}");
             eprintln!("{name}'s token is on the list, and {program} gets it now. If you stop this: {remove}");
             if let Err(why) = bucket::hand_over(&command, &variable, &token) {
-                return Err(match Bucket(bucket).edit(|file| auth::remove(file, &name)) {
+                return Err(match Bucket(bucket).edit("", |file| auth::remove(file, &name)) {
                     Ok(()) => format!(
                         "{why}\n{name}'s token is withdrawn. {program} may have stored it all the same, in the place of an older one: \
                          then {name} has none that is good until this has succeeded"
@@ -133,15 +136,14 @@ fn token(command: Token) -> Result<(), String> {
         }
         Token::Add { name, list, days, .. } => {
             let bucket = list.bucket.clone();
-            let (token, until) = list
-                .edit(|file| auth::add(file, &name, days))
-                .map_err(|why| bucket.map_or(why.clone(), |bucket| unseen(&why, &name, &bucket)))?;
+            let put = unseen(&name, bucket.as_deref().unwrap_or_default());
+            let (token, until) = list.edit(&put, |file| auth::add(file, &name, days))?;
             // Not beside the token, so that only it goes into a pipe.
             eprintln!("{name}'s token, good until {until}. It is shown only now:");
             println!("{token}");
         }
         Token::Remove { name, list } => {
-            list.edit(|file| auth::remove(file, &name))?;
+            list.edit("", |file| auth::remove(file, &name))?;
             println!("{name}'s token is withdrawn");
         }
         Token::List { list } => {

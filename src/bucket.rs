@@ -76,7 +76,9 @@ impl Bucket {
     /// Changes the list. R2 takes whatever comes last, so it is read again just before, and after. That finds most
     /// changes of somebody else's, and not all: who reads the list before our change and puts theirs after our last look undoes ours,
     /// and nobody is told. wrangler can't put a file on a condition. So only one may change the list at a time.
-    pub(crate) fn edit<T>(&self, change: impl FnOnce(&Path) -> Result<T, String>) -> Result<T, String> {
+    ///
+    /// `put` ends an error if our list may be there all the same. Before that nothing is changed, and it isn't said.
+    pub(crate) fn edit<T>(&self, put: &str, change: impl FnOnce(&Path) -> Result<T, String>) -> Result<T, String> {
         let dir = Private::new()?;
         let [file, again] = ["tokens", "again"].map(|name| dir.0.join(name));
         let was = self.get(&file)?;
@@ -85,10 +87,10 @@ impl Bucket {
             return Err("somebody else has just changed the list: nothing is changed here, so run this again".to_owned());
         }
         let list = || format!("look at the list: muztazh token list --bucket {}", self.0);
-        self.wrangler("put", &file).map_err(|why| format!("{why}\nmaybe it is changed all the same: {}", list()))?;
+        self.wrangler("put", &file).map_err(|why| format!("{why}\nmaybe it is changed all the same: {}{put}", list()))?;
         let new = std::fs::read_to_string(&file).map_err(|error| format!("{}: {error}", file.display()))?;
-        if self.get(&again).map_err(|why| format!("it was put, but {why}\n{}", list()))? != new {
-            return Err(format!("somebody else changed the list at the same moment, and one of the changes may be lost: {}", list()));
+        if self.get(&again).map_err(|why| format!("it was put, but {why}\n{}{put}", list()))? != new {
+            return Err(format!("somebody else changed the list at the same moment, and one of the changes may be lost: {}{put}", list()));
         }
         Ok(changed)
     }

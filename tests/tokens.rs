@@ -384,7 +384,7 @@ fn what_to_do_if_it_is_stopped_is_said_before_the_program_runs() {
     let bucket = Bucket::new("tokens-program-stopped", 0, ":");
     let (done, said) = bucket.token(&[&ADD[..], &["--as", "SECRET", "--", "sh", "-c", "echo RUNS >&2; kill -9 $PPID"]].concat());
     let hint = said.find("If you stop this: muztazh token remove issuer/tea --bucket muztazh").expect(&said);
-    assert!(!done && hint < said.find("RUNS").unwrap(), "{said}");
+    assert!(!done && hint < said.rfind("RUNS").unwrap(), "{said}");
     assert!(bucket.object().contains("issuer/tea "));
 }
 
@@ -409,18 +409,32 @@ fn most_changes_of_somebody_elses_are_noticed() {
     let other = "echo 'github 8 cups/*' >> \"$object\"";
     let bucket = Bucket::new("tokens-race-before", 2, other);
     let (done, said) = bucket.token(&ADD);
-    assert!(!done && said.contains("nothing is changed here, so run this again"), "{said}");
+    assert!(!done && said.contains("nothing is changed here, so run this again") && !said.contains("token remove"), "{said}");
     assert_eq!(bucket.object(), "github 7 tea/pot\ngithub 8 cups/*\n");
     let bucket = Bucket::new("tokens-race-after", 4, other);
     let (done, said) = bucket.token(&ADD);
-    assert!(!done && said.contains("changed the list at the same moment"), "{said}");
+    assert!(!done && said.contains("changed the list at the same moment") && said.contains("muztazh token remove issuer/tea"), "{said}");
     // wrangler is down, at first and when the new list is put.
     for (call, why) in [(1, "r2 object get"), (3, "maybe it is changed all the same")] {
         let bucket = Bucket::new(&format!("tokens-down-{call}"), call, "echo down >&2; exit 1");
         let (done, said) = bucket.token(&ADD);
         assert!(!done && said.contains(why) && said.contains("down") && !said.contains("mzt_"), "{said}");
+        assert_eq!(said.contains("token remove"), call == 3, "{said}");
         assert_eq!(bucket.object(), "github 7 tea/pot\n");
     }
+}
+
+/// The name's token is in use: nothing may say to withdraw it.
+#[test]
+fn a_name_that_has_a_token_keeps_it() {
+    let bucket = Bucket::new("tokens-again", 0, ":");
+    assert!(bucket.token(&ADD).0);
+    let was = bucket.object();
+    for more in [&[][..], &["--as", "SECRET", "--", "cat"]] {
+        let (done, said) = bucket.token(&[&ADD[..], more].concat());
+        assert!(!done && said.contains("has a token already") && !said.contains("token remove"), "{said}");
+    }
+    assert_eq!(bucket.object(), was);
 }
 
 #[test]
