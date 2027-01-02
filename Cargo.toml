@@ -5,7 +5,7 @@ default-members = [".", "tokens", "worker", "worker-build"]
 
 [workspace.package]
 # One for all crates. The `=` below moves with it.
-version = "0.1.2"
+version = "0.1.3"
 edition = "2024"
 rust-version = "1.101"
 license = "FSL-1.1-ALv2"
@@ -13,7 +13,7 @@ repository = "https://github.com/tinkworks/muztazh"
 
 # The crates here that others use.
 [workspace.dependencies]
-muztazh-tokens = { path = "tokens", version = "=0.1.2" }
+muztazh-tokens = { path = "tokens", version = "=0.1.3" }
 
 [package]
 name = "muztazh"
