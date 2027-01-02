@@ -61,7 +61,8 @@ client ──> answer ──> Cloudflare's cache ──> packages ──> R2
   version of it before: a version that comes out
   meanwhile would be held for days anyway. For 12 hours more, or as long as versions are held if that is less, Cloudflare's cache
   answers with the old one while it asks for the new one (`stale-while-revalidate`), so that no build waits for the check.
-  Each of Cloudflare's places has a copy of its own, so that may be so once in each. After that, an error is an error
+  Each of Cloudflare's places has a copy of its own. One that has none yet gets the old one from R2 for the same time, good for
+  10 seconds there, while the Durable Object asks for the new one. After that, an error is an error
   (`stale-if-error=0`). An index with a held version in it, or from before its registry went down, isn't given out old.
   With a line it is 5 minutes, as our own versions are wanted at once, and so
   it is without the hold. While a version in it is held, the cache has the answer for 5 minutes only, so that a new line counts
@@ -73,16 +74,18 @@ client ──> answer ──> Cloudflare's cache ──> packages ──> R2
   lockfile has the new file's hash, or it gets one new file and one old, as each has its own day. A version that is taken
   out stays here as long.
 - **A crate's address has its hash**: cargo puts the SHA-256 from its index into it. So the address is good for ever,
-  and a version that is deleted and published again is another address. Bazel names only the version. For it the hash
-  is looked up in the index here, which is checked first if it is older than 5 minutes, and the answer is good for 5 more. After
-  them, for 50 minutes or as long as versions are held if that is less, Cloudflare's cache answers with the old file while
-  it asks again. So a version that is deleted, not only yanked, is gone by its name within an hour of when its registry's
-  index stops naming it. By its hash it isn't: who has that has a lockfile that names it, or an older copy of the index. While
-  the registry doesn't answer, or not within 6 seconds, and for 30 seconds after, the index here does however old it is. Of a crate
-  that is deleted as a whole it is deleted too, once somebody has asked and the registry has said so, and isn't back then. In that hour another file of the same version may
-  have been published, but it would be held, so nobody wants it yet. So a crate with a line on the `let-through` list, or a version
-  that is itself newer than the hold, isn't given out old. A publisher on the list isn't looked for here: if theirs is deleted and
-  published again, the old file may be given out until the hour is over, and Bazel refuses it by its hash.
+  and a version that is deleted and published again is another address. Bazel names only the version. For it the hash is
+  looked up in the index here. Nobody waits for a check of that if it isn't an hour old: one older than 5 minutes is
+  checked behind the answer, for who asks next. The answer is good for 5 minutes, and for what is left of the index's
+  hour after them Cloudflare's cache answers with the old file while it asks again. So a version that is deleted, not
+  only yanked, is gone by its name within an hour of when its registry's index stops naming it. By its hash it isn't:
+  who has that has a lockfile that names it, or an older copy of the index. While the registry doesn't answer, or not
+  within 6 seconds, and for 30 seconds after, the index here does however old it is. Of a crate that is deleted as a
+  whole it is deleted too, once somebody has asked and the registry has said so, and isn't back then. In that hour
+  another file of the same version may have been published, but it would be held, so nobody wants it yet. So a crate
+  with a line on the `let-through` list, or a version that is itself newer than the hold, isn't given out old. A
+  publisher on the list isn't looked for here: if theirs is deleted and published again, the old file may be given out
+  until the hour is over, and Bazel refuses it by its hash.
 - **Two versions run side by side during a deploy**, and a Durable Object may keep the old code for 5 minutes after it. The
   new version's requests reach objects of the old one and the other way round, so what they say to each other, and what is
   kept in R2, must be understood by the version before too. What changes that takes two deploys.

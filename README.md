@@ -257,8 +257,8 @@ From 8.2 on Bazel says that the option's name is deprecated. Versions before tha
 ### Where an answer came from
 
 Each has it in `x-cache`, and the log names it with the client: `edge` (Cloudflare's cache: an index may be 13 hours old), `hit` (R2), `miss`
-(fetched now), `checked` (it was in R2, and upstream says it is current) or `stale` (it was in R2, and upstream
-doesn't answer).
+(fetched now), `checked` (it was in R2, and upstream says it is current), `old` (it
+was in R2, and upstream is asked behind the answer) or `stale` (it was in R2, and upstream doesn't answer).
 
 ### Metrics
 

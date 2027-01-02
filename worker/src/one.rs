@@ -44,6 +44,8 @@ const WAIT_FORGET: u32 = 1_000;
 const WAIT_WITH_COPY: u32 = 5_000;
 /// Milliseconds without asking an upstream that just failed about what is already here.
 const REST: f64 = 30_000.0;
+/// Milliseconds that an old index is good for while the new one is asked for.
+const WHILE_OLD: f64 = 10_000.0;
 /// How many seconds old "no such file" and "sent on" may get while upstream is down: the file may have been published
 /// since.
 const DAY: f64 = 24.0 * 3600.0;
@@ -72,6 +74,8 @@ pub(crate) enum Source {
     Checked,
     /// It was known, and upstream doesn't answer.
     Stale,
+    /// It was known, and is due. Upstream is asked meanwhile.
+    Old,
 }
 
 impl Source {
@@ -81,6 +85,7 @@ impl Source {
             Source::Miss => "miss",
             Source::Checked => "checked",
             Source::Stale => "stale",
+            Source::Old => "old",
         }
     }
 }
@@ -104,9 +109,11 @@ impl Note {
 }
 
 /// When what changes is checked again.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 enum When {
     Due,
+    /// The same, but nobody waits for a crate's index that was here not too long ago.
+    Meanwhile,
     /// Sooner than others, if it is one that may be old for longer.
     Soon,
     Now,
@@ -115,6 +122,7 @@ enum When {
 impl When {
     fn read(query: &str) -> When {
         match query {
+            "?meanwhile" => When::Meanwhile,
             "?soon" => When::Soon,
             "?now" => When::Now,
             _ => When::Due,
@@ -159,7 +167,7 @@ impl One {
     }
 
     /// For a path that names something: sees to it that it is in R2, or says where else it is. With `?now` an index is
-    /// checked although it isn't due, and with `?soon` if it is older than one that is good for the shortest time. With `?known` upstream isn't asked: it is a 404 if nothing was noted.
+    /// checked although it isn't due, and with `?meanwhile` a crate's index that is due is checked, but nobody waits for it. With `?soon` it is checked if it is older than one that is good for the shortest time. With `?known` upstream isn't asked: it is a 404 if nothing was noted.
     /// With a `publisher::query` it is found out who published these versions of a crate. What is known of that is in each answer about its index.
     pub fn fetch(&self, request: Request) -> Promise {
         let inner = Rc::clone(&self.0);
@@ -378,7 +386,7 @@ impl Inner {
             _ => index,
         };
         let due = match when {
-            When::Due => ttl,
+            When::Due | When::Meanwhile => ttl,
             When::Soon => ttl.min(index),
             When::Now => 0.0,
         };
@@ -408,7 +416,12 @@ impl Inner {
             return Ok(old);
         }
         let path = asked.path();
+        let is_index = matches!(asked, Asked::Cargo(cargo::Asked::Index(_)));
         let Flight { done, coming } = self.fly(asked);
+        if when == When::Meanwhile && is_index && note.is_some_and(|note| note.is == Is::Here) && age < ttl + hold::meanwhile_of(&self.env)?
+        {
+            return Ok((Is::Here, Source::Old, WHILE_OLD.min(ttl)));
+        }
         let good = |got: Result<(Is, Source), Fail>| got.map(|(is, source)| (is, source, ttl));
         let Some(old) = old else { return good(done.await) };
         match within(WAIT_WITH_COPY, done.clone()).await? {
@@ -494,7 +507,7 @@ impl Inner {
         let late = || Fail::Internal(format!("no answer in {} s", WAIT_FORGET / 1000));
         let done = within(WAIT_FORGET, forget).await.map_err(Fail::from).and_then(|got| got.ok_or_else(late)?);
         if let Err(fail) = done {
-            console::error_1(&format!("{key} is still in R2, and its crate was deleted: {fail}").into());
+            console::error_1(&format!("{key} may still be in R2, though its crate isn't there: {fail}").into());
         }
     }
 

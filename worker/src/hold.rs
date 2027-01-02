@@ -115,10 +115,15 @@ impl Good {
         Good { index, held: (12.0 * index).min(hold).max(index) }
     }
 
-    /// For how many seconds more than its 5 minutes a crate's file may be given out by its name. With the time that its index may
-    /// have been here before, it is an hour until a version that was taken back is gone.
-    pub(crate) fn by_name(&self) -> f64 {
-        (3600.0 - 300.0 - self.index / 1000.0).max(0.0)
+    /// Whether a crate's index that is good for so many seconds more was checked longer ago than one is good for that has a line
+    /// on the list.
+    pub(crate) fn is_due_soon(&self, seconds: f64) -> bool {
+        self.held - seconds * 1000.0 >= self.index
+    }
+
+    /// Whether it was checked while it was asked for, or may have been.
+    pub(crate) fn is_just_checked(&self, seconds: f64) -> bool {
+        self.held - seconds * 1000.0 < 10_000.0
     }
 
     /// These seconds, or those of an index if they are fewer.
@@ -135,6 +140,16 @@ impl Good {
 
 pub(crate) fn at_most(seconds: &str, most: f64) -> String {
     format!("{:.0}", seconds.parse().unwrap_or(0.0_f64).min(most))
+}
+
+/// For how many seconds more than it is good a crate's index may be given out, if versions are held for so many milliseconds.
+fn meanwhile(hold: f64) -> f64 {
+    MEANWHILE.min(hold / 1000.0)
+}
+
+/// The same in milliseconds, by the settings.
+pub(crate) fn meanwhile_of(env: &Env) -> Result<f64, Fail> {
+    Ok(meanwhile(env.seconds("HOLD_SECONDS", HOLD)?) * 1000.0)
 }
 
 pub(crate) struct Hold {
@@ -163,7 +178,7 @@ impl Hold {
     /// For how many seconds an old index does while the new one is asked for, if nobody misses what is new in it: that would be
     /// held for longer.
     pub(crate) fn meanwhile(&self) -> f64 {
-        MEANWHILE.min(self.milliseconds / 1000.0)
+        meanwhile(self.milliseconds)
     }
 
     /// The same for the file of a crate's version that was published then: for as long as versions are held. Not if the list may
