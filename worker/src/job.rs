@@ -178,7 +178,7 @@ impl Wanted {
 }
 
 /// A new token for a job of an issuer's, which knows whose job it is as GitHub does for its own.
-pub(crate) async fn issue(issuer: &str, request: &Request, tokens: &Tokens, env: &Env) -> Result<Response, Fail> {
+pub(crate) async fn issue(issuer: &str, until: Option<u64>, request: &Request, tokens: &Tokens, env: &Env) -> Result<Response, Fail> {
     let body = within(WAIT, JsFuture::from(request.text()?)).await?;
     let Some(body) = body else { return Ok(text(503, "the body didn't come\n")?) };
     let Wanted { repository, seconds } = match Wanted::read(&body?.as_string().unwrap_or_default()) {
@@ -191,7 +191,7 @@ pub(crate) async fn issue(issuer: &str, request: &Request, tokens: &Tokens, env:
     console::log_1(&format!("a token for a job of {repository}, by {issuer}").into());
     let response = new_token(seconds, &format!("{issuer}{OF}{repository}"), env).await?;
     // For the issuer, so that it can say in time that somebody has to replace its own.
-    if let Some(day) = tokens.issuers_last_day(issuer) {
+    if let Some(day) = until {
         response.headers().set("x-issuer-until", &date::write(day))?;
     }
     Ok(response)

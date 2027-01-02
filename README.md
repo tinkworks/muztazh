@@ -178,9 +178,11 @@ muztazh token remove example/app-ci --tokens FILE
 
 `add` prints the token this once: the file has a line `name sha256 last-day` for each client. The Worker reads that
 file as the object `tokens` in the bucket. `--bucket muztazh` in the place of `--tokens FILE` changes it there at once, with
-wrangler, and keeps no file. It reads the list again before and after, and says so if somebody else changed it meanwhile.
+wrangler, and keeps no file. **Only one person may change the list at a time**: most changes of somebody else's in the same
+seconds are noticed, but one can undo the other without a word. `token list` shows what is there.
 
-A program that stores secrets can take the token, so that it is on no screen. If the program fails, the token is withdrawn:
+A program that stores secrets can take the token, so that it is on no screen. If the program fails, the token is
+withdrawn. If you stop the command, it isn't: the command says first what to run then. A program that shows its input shows the token.
 
 ```bash
 muztazh token add example/app-ci --bucket muztazh --as MUZTAZH_TOKEN -- fly secrets import --app example

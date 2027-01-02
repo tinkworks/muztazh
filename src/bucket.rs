@@ -8,7 +8,8 @@ use std::process::{Command, Stdio};
 
 use crate::auth;
 
-/// A directory that only this user can read, and that is gone at the end.
+/// A directory that only this user can read. It is gone at the end, but not if this program is killed: then a list of names and
+/// hashes is left.
 struct Private(PathBuf);
 
 impl Private {
@@ -16,7 +17,11 @@ impl Private {
         #[expect(clippy::disallowed_methods, reason = "this is no test, and one gives it a place with TMPDIR")]
         let dir = std::env::temp_dir().join(format!("muztazh-{}", auth::random()?));
         DirBuilder::new().mode(0o700).create(&dir).map_err(|error| format!("{}: {error}", dir.display()))?;
-        Ok(Private(dir))
+        let dir = Private(dir);
+        // wrangler looks for one in the folders above otherwise, where it may be somebody else's.
+        let config = dir.0.join("wrangler.toml");
+        std::fs::write(&config, "name = \"muztazh\"\n").map_err(|error| format!("{}: {error}", config.display()))?;
+        Ok(dir)
     }
 }
 
@@ -34,7 +39,6 @@ impl Bucket {
         let mut command = Command::new("wrangler");
         command.args(["r2", "object", what, &object, "--remote", "--file"]).arg(file).stdin(Stdio::null());
         command.env("WRANGLER_HIDE_BANNER", "true").env("NO_COLOR", "1");
-        // Where no wrangler.toml says anything.
         command.current_dir(file.parent().unwrap_or(Path::new("/")));
         let out = command.output().map_err(|error| format!("wrangler doesn't start: {error}"))?;
         if out.status.success() {
@@ -48,7 +52,17 @@ impl Bucket {
         self.wrangler("get", file)?;
         // wrangler makes it as any other file.
         let text = std::fs::set_permissions(file, Permissions::from_mode(0o600)).and_then(|()| std::fs::read_to_string(file));
-        text.map_err(|error| format!("{}: {error}", file.display()))
+        match text {
+            Ok(text) if text.trim().is_empty() => {
+                Err(format!("{}/tokens is empty. Every client would lose its token: put a list there by hand first", self.0))
+            }
+            text => text.map_err(|error| format!("{}: {error}", file.display())),
+        }
+    }
+
+    /// An error names the bucket, and not a file that is gone when somebody reads it.
+    fn said(&self, file: &Path, why: &str) -> String {
+        why.replace(&file.display().to_string(), &format!("{}/tokens", self.0))
     }
 
     /// What `look` says of the list as it is now.
@@ -56,16 +70,17 @@ impl Bucket {
         let dir = Private::new()?;
         let file = dir.0.join("tokens");
         self.get(&file)?;
-        look(&file)
+        look(&file).map_err(|why| self.said(&file, &why))
     }
 
-    /// Changes the list. R2 takes whatever comes last, so it is read again just before, and after: another's change in the
-    /// second between can still be lost, but not without an error here or there.
+    /// Changes the list. R2 takes whatever comes last, so it is read again just before, and after. That finds most
+    /// changes of somebody else's, and not all: who reads the list before our change and puts theirs after our last look undoes ours,
+    /// and nobody is told. wrangler can't put a file on a condition. So only one may change the list at a time.
     pub(crate) fn edit<T>(&self, change: impl FnOnce(&Path) -> Result<T, String>) -> Result<T, String> {
         let dir = Private::new()?;
         let [file, again] = ["tokens", "again"].map(|name| dir.0.join(name));
         let was = self.get(&file)?;
-        let changed = change(&file)?;
+        let changed = change(&file).map_err(|why| self.said(&file, &why))?;
         if self.get(&again)? != was {
             return Err("somebody else has just changed the list: nothing is changed here, so run this again".to_owned());
         }

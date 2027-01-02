@@ -105,11 +105,12 @@ async fn check_and_pass_on(request: &Request, env: &Env, context: &Context) -> R
     let (Some(tokens), Ok(is_ours)) = (tokens, is_ours) else {
         return cant();
     };
-    let client = tokens.who(&sha256(&sent), today());
+    let hash = sha256(&sent);
+    let client = tokens.who(&hash, today());
     let issuer = if let Who::Client(name) = client { muztazh_tokens::issuer(name) } else { None };
     if let Some(issuer) = issuer {
         if has_proof {
-            return job::issue(issuer, request, &tokens, env).await.or_else(|fail| match fail {
+            return job::issue(issuer, tokens.last_day(&hash), request, &tokens, env).await.or_else(|fail| match fail {
                 Fail::Internal(_) => {
                     console::error_1(&fail.to_string().into());
                     cant()

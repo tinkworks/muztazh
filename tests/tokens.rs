@@ -343,7 +343,7 @@ fn the_list_is_changed_in_the_bucket_and_a_program_takes_the_token() {
     let got = bucket.0.join("got");
     let take = format!("cat > '{}'", got.display());
     let (done, said) = bucket.token(&[&ADD[..], &["--as", "SECRET", "--", "sh", "-c", &take]].concat());
-    assert!(done && said.contains("has issuer/tea's token as SECRET. It is good until 20"), "{said}");
+    assert!(done && said.contains("was given issuer/tea's token as SECRET, and succeeded. It is good until 20"), "{said}");
     let got = std::fs::read_to_string(got).unwrap();
     let token = got.strip_prefix("SECRET=").unwrap().strip_suffix('\n').unwrap();
     assert!(token.starts_with("mzt_") && !said.contains(token) && !bucket.object().contains(token), "{said}");
@@ -363,13 +363,48 @@ fn a_token_that_no_program_took_is_withdrawn() {
     for (name, command) in [("fails", &["false"][..]), ("missing", &["/nowhere/fly"])] {
         let bucket = Bucket::new(&format!("tokens-program-{name}"), 0, ":");
         let (done, said) = bucket.token(&[&ADD[..], &["--as", "SECRET", "--"], command].concat());
-        assert!(!done && said.contains("issuer/tea has no token: its token is withdrawn") && !said.contains("mzt_"), "{said}");
+        assert!(!done && said.contains("issuer/tea's token is withdrawn") && !said.contains("mzt_"), "{said}");
         assert_eq!(bucket.object(), "github 7 tea/pot\n");
     }
 }
 
 #[test]
-fn a_change_of_somebody_elses_isnt_lost_unnoticed() {
+fn a_token_that_cant_be_withdrawn_is_said_to_be_good() {
+    // get, get, put, get, then the program, and the first get of the withdrawal.
+    let bucket = Bucket::new("tokens-program-stuck", 5, "echo down >&2; exit 1");
+    let (done, said) = bucket.token(&[&ADD[..], &["--as", "SECRET", "--", "false"]].concat());
+    assert!(!done && said.contains("STILL GOOD") && !said.contains("mzt_"), "{said}");
+    assert!(said.ends_with("Withdraw it: muztazh token remove issuer/tea --bucket muztazh\n"), "{said}");
+    assert!(bucket.object().contains("issuer/tea "));
+}
+
+/// Somebody stops the command while the program runs: what to do then was said before.
+#[test]
+fn what_to_do_if_it_is_stopped_is_said_before_the_program_runs() {
+    let bucket = Bucket::new("tokens-program-stopped", 0, ":");
+    let (done, said) = bucket.token(&[&ADD[..], &["--as", "SECRET", "--", "sh", "-c", "echo RUNS >&2; kill -9 $PPID"]].concat());
+    let hint = said.find("If you stop this: muztazh token remove issuer/tea --bucket muztazh").expect(&said);
+    assert!(!done && hint < said.find("RUNS").unwrap(), "{said}");
+    assert!(bucket.object().contains("issuer/tea "));
+}
+
+#[test]
+fn a_wrong_name_of_a_variable_or_an_empty_list_changes_nothing() {
+    for name in ["", "A=B", "A B", "A\nB", "1A", "Ä"] {
+        let bucket = Bucket::new("tokens-variable", 0, ":");
+        let (done, said) = bucket.token(&[&ADD[..], &["--as", name, "--", "true"]].concat());
+        assert!(!done && !bucket.0.join("calls").exists(), "{name:?}: {said}");
+    }
+    let bucket = Bucket::new("tokens-empty", 1, ": > \"$object\"");
+    let (done, said) = bucket.token(&ADD);
+    assert!(!done && said.contains("muztazh/tokens is empty") && bucket.object().is_empty(), "{said}");
+    let bucket = Bucket::new("tokens-broken", 1, "echo broken > \"$object\"");
+    let (done, said) = bucket.token(&["list", "--bucket", "muztazh"]);
+    assert!(!done && said.contains("muztazh/tokens") && !said.contains("temporary"), "{said}");
+}
+
+#[test]
+fn most_changes_of_somebody_elses_are_noticed() {
     // get, get again, put, get again.
     let other = "echo 'github 8 cups/*' >> \"$object\"";
     let bucket = Bucket::new("tokens-race-before", 2, other);

@@ -76,7 +76,7 @@ enum Token {
         #[arg(long, default_value_t = 90, value_parser = clap::value_parser!(u64).range(1..=3650))]
         days: u64,
         /// Don't print it: COMMAND gets `VARIABLE=token` as its input
-        #[arg(long = "as", value_name = "VARIABLE", requires = "command", conflicts_with = "tokens")]
+        #[arg(long = "as", value_name = "VARIABLE", value_parser = variable, requires = "command", conflicts_with = "tokens")]
         variable: Option<String>,
         /// What takes the token, as `fly secrets import`. If it fails, the token is withdrawn
         #[arg(last = true, requires = "variable")]
@@ -95,21 +95,47 @@ enum Token {
     },
 }
 
+/// The name of a variable, as every shell and host takes it.
+fn variable(name: &str) -> Result<String, String> {
+    let good = |(at, one): (usize, char)| one == '_' || one.is_ascii_alphabetic() || (at > 0 && one.is_ascii_digit());
+    if name.is_empty() || !name.chars().enumerate().all(good) {
+        return Err("only letters, digits and _, and no digit first".to_owned());
+    }
+    Ok(name.to_owned())
+}
+
+/// The change failed, maybe after the list was put.
+fn unseen(why: &str, name: &str, bucket: &str) -> String {
+    format!("{why}\nNobody has seen a token. If {name} is on the list all the same: muztazh token remove {name} --bucket {bucket}")
+}
+
 fn token(command: Token) -> Result<(), String> {
     match command {
         Token::Add { name, list, days, variable: Some(variable), command } => {
             let bucket = list.bucket.clone().unwrap_or_default();
-            let (token, until) = list.edit(|file| auth::add(file, &name, days))?;
+            let (token, until) = list.edit(|file| auth::add(file, &name, days)).map_err(|why| unseen(&why, &name, &bucket))?;
+            let program = command.join(" ");
+            let remove = format!("muztazh token remove {name} --bucket {bucket}");
+            eprintln!("{name}'s token is on the list, and {program} gets it now. If you stop this: {remove}");
             if let Err(why) = bucket::hand_over(&command, &variable, &token) {
-                let back = Bucket(bucket).edit(|file| auth::remove(file, &name));
-                let and =
-                    back.map_or_else(|why| format!("and its token is still on the list: {why}"), |()| "its token is withdrawn".to_owned());
-                return Err(format!("{why}\n{name} has no token: {and}"));
+                return Err(match Bucket(bucket).edit(|file| auth::remove(file, &name)) {
+                    Ok(()) => format!(
+                        "{why}\n{name}'s token is withdrawn. {program} may have stored it all the same, in the place of an older one: \
+                         then {name} has none that is good until this has succeeded"
+                    ),
+                    Err(still) => format!(
+                        "{why}\n{name}'s token is maybe STILL GOOD, until {until}, and {program} may have it. It couldn't be withdrawn: \
+                         {still}\nWithdraw it: {remove}"
+                    ),
+                });
             }
-            println!("{} has {name}'s token as {variable}. It is good until {until}", command.join(" "));
+            println!("{program} was given {name}'s token as {variable}, and succeeded. It is good until {until}");
         }
         Token::Add { name, list, days, .. } => {
-            let (token, until) = list.edit(|file| auth::add(file, &name, days))?;
+            let bucket = list.bucket.clone();
+            let (token, until) = list
+                .edit(|file| auth::add(file, &name, days))
+                .map_err(|why| bucket.map_or(why.clone(), |bucket| unseen(&why, &name, &bucket)))?;
             // Not beside the token, so that only it goes into a pipe.
             eprintln!("{name}'s token, good until {until}. It is shown only now:");
             println!("{token}");
