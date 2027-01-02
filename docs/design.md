@@ -287,7 +287,87 @@ What it holds too long:
 Gradle doesn't show the text of a refusal, only the address and
 `403`; for a Maven repository muztazh itself answers 403 for nothing else.
 
-To be built with the other formats: npm, PyPI and Go's proxy have a time for each version.
+To be built with the other formats: PyPI and Go's proxy have a time for each version. npm: below.
+
+### npm, as it will be
+
+Not built, and put off: it brings no speed (the end of this section). Its use is the hold of 3 days, and builds while
+npm is down. Settled before the code (2027-01-02), and looked at with npm 11.21, bun 1.5 and ten packages' documents.
+
+**What a client asks for.** With a lockfile, `npm ci` and `bun install --frozen-lockfile` ask only for files,
+`/npm/NAME/-/FILE.tgz`. Without one they ask for a package's document first, `/npm/NAME`: bun in its short form
+(`application/vnd.npm.install-v1+json`), npm in either. muztazh answers with the short form, which has no `time`. So
+npm's own setting for a hold, `min-release-age`, does nothing through muztazh, and npm doesn't say so: a version
+without a time passes. `muztazh setup npm` warns where it is set.
+
+**Addresses.** `dist.tarball` keeps the address of registry.npmjs.org. So lockfiles don't change, and with a lockfile
+both clients ask the configured registry. Without one npm does too, but bun fetches the files from npm itself. There
+it has the hold, by the document, but not the rest. So with bun it is `bun install --lockfile-only` first and then
+`--frozen-lockfile`. Were the address muztazh's, both would write it into their lockfiles.
+
+**Held versions.**
+
+- A version is held for 3 days from its entry in `time`, which npm writes and an author can't. Only the long document
+  has it, which is up to 16 times as large as the short one (vite: 39 MB and 2.4). The short one has `modified`, which
+  was never before the newest version's time. So the long one is asked for only if that is within the 3 days, and only
+  `time` is kept of it while it arrives. A version without an entry there is held: nobody knows how new it is. If
+  `modified` is older, all are let through.
+- **A held version isn't in `versions`.** It is in `policyRestrictions.versions`, and the `message` there, one for all
+  of them, names each with its day. npm prints that to who asks for the version, and bun says that there is none.
+- **Its file is refused**, with a 403 whose body is `{"error": "muztazh-held: …"}`. npm prints that text. bun prints
+  only the 403.
+- **An optional dependency that is held is left out by npm without a word**, and programs for one system often come as
+  such. If a lockfile names it, the build fails later, or not at all. If the lockfile is being written, it isn't in
+  there, also not after the hold. bun warns, and goes on. `muztazh setup npm` has to say so, and the log has the
+  refusal.
+- The `let-through` list gets `npm NAME VERSION` and `npm from @SCOPE`. The second trusts all who may publish in the
+  scope.
+
+**Tags.** `latest` and the others never name a version that is held, or gone. Where one does, it names the highest
+version below it that is let through: a release if it was one, or else of the same kind (`beta`), and one that isn't
+deprecated if there is one. That may be one that the tag never named. Noting what it named before would be no better:
+the note may be a year old. If there is none, the tag is left out. If that leaves no version at all, the document is a
+403 like a file's.
+
+**Deleted versions.** npm takes them out of `versions`, and a number is never given out twice. The times are those of
+crates: a document is good for an hour, 5 minutes with a line on the `let-through` list, and may be given out old for
+12 hours more while the new one is asked for, but not if it names a held version. So a deleted version is gone from
+the document after 13 hours at most, and its file, which goes by its name, within the hour, as a crate's for Bazel. A
+file is given out only while the document names it, and a package that npm doesn't know any more is deleted here too.
+A lockfile that names a deleted version fails then, here as at npm.
+
+**Checksums.** `dist.integrity` of the document is what a file is checked against, SHA-512 mostly, before R2 has it.
+An old version without one has a SHA-1 in `dist.shasum` (1 of aws-sdk's 1,966). One without either is refused. A file
+that doesn't fit is a 502, and nothing else is asked instead. The client compares the file with its lockfile besides:
+muztazh never changes one, nor a hash in a document.
+
+**Scopes and private packages.**
+
+- muztazh asks npm without any token, so it can't get a private package, and can't give one to somebody else. It is a
+  404 here. A client sends muztazh only muztazh's token: both keep tokens by address.
+- A public package with a scope (`@types/node`) comes through like any other. Left to npm itself, much of a lockfile
+  would be without the hold.
+- **A scope with private packages on another host** keeps its own line, `@SCOPE:registry=…`, which goes before the
+  general one. `muztazh setup npm` never changes or removes such a line, and doesn't make one. It says which scopes
+  don't go through muztazh.
+- **With npm, private packages on npm's own registry don't work beside muztazh.** npm asks the general registry for
+  every file whose address is at registry.npmjs.org, whatever the scope's line says. So muztazh would learn the name,
+  and the build would fail with a 404. bun asks the scope's. `muztazh setup npm` reads `~/.npmrc` and the project's
+  `.npmrc`, and refuses where a scope's line or a token names registry.npmjs.org, and says why; also to who has the
+  token only for publishing. What is set later, in CI for one, it can't see.
+- A private name without a scope, or without its line, is asked for at npm, where a stranger may have registered it.
+  That is so without muztazh too. The list of private names that are refused (below) has to be there before npm is.
+- Nothing is published through muztazh. `npm audit`, which sends what a project uses, isn't passed on and fails. The
+  one within `npm install` fails without a word. Whoever wants it asks npm itself.
+
+**Limits.** A short document over 32 MB is refused, in words: a Durable Object has 128 MB in all. Of the ten,
+renovate's has 39.
+
+**What it is for.** Not speed: pgmem's 15 packages install in 0.5 to 0.7 seconds from npm itself with nothing cached,
+and rust-build's lockfile of 585 in 2.2 to 2.4 with bun (five and three runs on a Mac, 2027-01-02). It is for the
+hold, which npm needs more than the others, as its packages run code when they are installed; and for builds while npm
+is down. It must not make those times worse: measured before and after, cold and warm, with pgmem first, then
+rust-build.
 
 ### Private and public names
 
@@ -379,4 +459,5 @@ in it would be shared.
 3. What the first deploy needs: the hold on new versions, `muztazh setup` for cargo and Gradle, metrics (all done), and
    the cost alarm (a setting of the account).
 4. Plain downloads from a list of hosts, for Bazel's archives and toolchains. Done.
-5. Python, npm, Go.
+5. Python, Go.
+6. npm, put off: it brings no speed.
