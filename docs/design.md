@@ -76,16 +76,17 @@ client ──> answer ──> Cloudflare's cache ──> packages ──> R2
 - **A crate's address has its hash**: cargo puts the SHA-256 from its index into it. So the address is good for ever,
   and a version that is deleted and published again is another address. Bazel names only the version. For it the hash is
   looked up in the index here. Nobody waits for a check of that if it isn't an hour old: one older than 5 minutes is
-  checked behind the answer, for who asks next. The answer is good for 5 minutes, and for what is left of the index's
-  hour after them Cloudflare's cache answers with the old file while it asks again. So a version that is deleted, not
-  only yanked, is gone by its name within an hour of when its registry's index stops naming it. By its hash it isn't:
-  who has that has a lockfile that names it, or an older copy of the index. While the registry doesn't answer, or not
-  within 6 seconds, and for 30 seconds after, the index here does however old it is. Of a crate that is deleted as a
-  whole it is deleted too, once somebody has asked and the registry has said so, and isn't back then. In that hour
-  another file of the same version may have been published, but it would be held, so nobody wants it yet. So a crate
-  with a line on the `let-through` list, or a version that is itself newer than the hold, isn't given out old. A
-  publisher on the list isn't looked for here: if theirs is deleted and published again, the old file may be given out
-  until the hour is over, and Bazel refuses it by its hash.
+  checked behind the answer, for who asks next. Only with a line on the `let-through` list it is checked before. The
+  answer is good for 5 minutes, and for what is left of the index's hour after them Cloudflare's cache answers with the
+  old file while it asks again. So a version that is deleted, not only yanked, is gone by its name within an hour of
+  when its registry's index stops naming it. By its hash it isn't: who has that has a lockfile that names it, or an
+  older copy of the index. While the registry doesn't answer, or not within 6 seconds, and for 30 seconds after, the
+  index here does however old it is. Of a crate that is deleted as a whole it is deleted too, once somebody has asked
+  and the registry has said so, and isn't back then. In that hour another file of the same version may have been
+  published, but it would be held, so nobody wants it yet. So a crate with a line on the `let-through` list, or a
+  version that is itself newer than the hold, isn't given out old. A publisher on the list isn't looked for here: if
+  theirs is deleted and published again, the old file may be given out until the hour is over, and Bazel refuses it by
+  its hash.
 - **Two versions run side by side during a deploy**, and a Durable Object may keep the old code for 5 minutes after it. The
   new version's requests reach objects of the old one and the other way round, so what they say to each other, and what is
   kept in R2, must be understood by the version before too. What changes that takes two deploys.

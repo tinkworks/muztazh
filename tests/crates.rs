@@ -857,6 +857,34 @@ fn an_index_is_waited_for_where_what_is_new_is_wanted() {
     }
 }
 
+/// It isn't kept for as long as a new one, and after a while the new one is waited for.
+#[test]
+fn an_old_index_is_good_for_a_moment_and_not_for_ever() {
+    // Good for 12 seconds and for 12 hours more, and for 1 second and 1 more.
+    for (case, hold, seconds, after) in [("moment", "259200", 12_500, ("old", "10")), ("ever", "1", 2_500, ("checked", "1"))] {
+        let world = world(&format!("old-{case}"));
+        world.registry.put(INDEX, index_of(&[("1.0.0", &world.file, -9)]));
+        let worker = world.worker(&[("INDEX_SECONDS", "1"), ("HOLD_SECONDS", hold)]);
+        assert_eq!(worker.get(ASK_INDEX).header("x-cache"), "miss", "{case}");
+        #[expect(clippy::disallowed_methods, reason = "only time makes an index old")]
+        std::thread::sleep(Duration::from_millis(seconds));
+        let got = worker.get(ASK_INDEX);
+        let keep = got.header("x-keep").strip_prefix("200 public, max-age=").unwrap();
+        assert_eq!((got.header("x-cache"), keep.split(',').next().unwrap()), after, "{case}");
+    }
+}
+
+/// Without its note nobody knows whether a version in it is held.
+#[test]
+fn an_old_index_without_its_note_is_waited_for() {
+    let world = world("old-no-note");
+    world.registry.put(INDEX, index_of(&[("1.0.0", &world.file, -9)]));
+    let worker = world.worker(&[("INDEX_SECONDS", "0")]);
+    assert_eq!(worker.get(ASK_INDEX).header("x-cache"), "miss");
+    worker.r2.forget("cargo/index/ti/ny/tiny-crate", "newest");
+    assert_eq!(worker.get(ASK_INDEX).header("x-cache"), "miss");
+}
+
 /// It is checked behind the answer once it is older than 5 minutes, and before it only after an hour: here 1 second and 12.
 #[test]
 fn a_file_by_its_name_doesnt_wait_for_the_check_of_the_index() {
