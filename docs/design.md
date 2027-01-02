@@ -291,8 +291,8 @@ To be built with the other formats: PyPI and Go's proxy have a time for each ver
 
 ### npm, as it will be
 
-Not built yet. Settled before the code (2027-01-02), and looked at with npm 11.21, bun 1.5 and ten packages'
-documents.
+Not built, and put off: it brings no speed (the end of this section). Its use is the hold of 3 days and builds while npm is
+down. Settled before the code (2027-01-02), and looked at with npm 11.21, bun 1.5 and ten packages' documents.
 
 **What a client asks for.** With a lockfile, `npm ci` and `bun install --frozen-lockfile` ask only for files,
 `/npm/NAME/-/FILE.tgz`. Without one they ask for a package's document first, `/npm/NAME`, in its short form
