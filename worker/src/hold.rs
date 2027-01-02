@@ -121,9 +121,10 @@ impl Good {
         self.held - seconds * 1000.0 >= self.index
     }
 
-    /// Whether it was checked while it was asked for, or may have been.
+    /// Whether it was checked while it was asked for, or may have been: the time counts from the start of a check, which may
+    /// take nearly a minute.
     pub(crate) fn is_just_checked(&self, seconds: f64) -> bool {
-        self.held - seconds * 1000.0 < 10_000.0
+        self.held - seconds * 1000.0 <= 60_000.0
     }
 
     /// These seconds, or those of an index if they are fewer.
@@ -329,6 +330,14 @@ mod tests {
             assert!(!list.has("cargo", name, version), "{name}");
         }
         assert!(!list.has("maven", "serde", "1.0.2"));
+    }
+
+    #[test]
+    fn how_long_ago_an_index_was_checked() {
+        let good = Good::of(300_000.0, 259_200_000.0);
+        let of = |seconds| (good.is_just_checked(seconds), good.is_due_soon(seconds));
+        assert_eq!([of(3600.0), of(3540.0), of(3539.0)], [(true, false), (true, false), (false, false)]);
+        assert_eq!([of(3301.0), of(3300.0), of(0.0)], [(false, false), (false, true), (false, true)]);
     }
 
     #[test]

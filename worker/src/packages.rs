@@ -352,11 +352,10 @@ async fn current_crate(env: &Env, head: bool, asked: &Asked, name: &str) -> Resu
     let (hold, mut found, good) = (hold?, found?, Good::read(env)?);
     let is_ours = |hold: &Hold| matches!(&found, Found::Here(new) if new.by.all().any(|by| hold.is_from(by)));
     let is_named = hold.as_ref().is_some_and(|hold| hold.names_crate(name) || is_ours(hold));
-    let is_wanted_now = is_named || hold.is_none();
     if let Found::Here(old) = &found
         && old.source == "old"
         // Who waits for a version that is held may get it at once, too.
-        && (is_wanted_now || old.kept.note(NEWEST).is_none_or(|newest| hold.as_ref().is_some_and(|hold| hold.is_new(&newest))))
+        && (is_named || old.kept.note(NEWEST).is_none_or(|newest| hold.as_ref().is_none_or(|hold| hold.is_new(&newest))))
     {
         found = current(env, head, asked, key).await?;
     }
