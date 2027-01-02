@@ -85,6 +85,11 @@ impl Tokens {
         self.clients.values().any(|client| issuer(&client.name) == Some(name) && today <= client.until)
     }
 
+    /// The last day of an issuer's own token.
+    pub fn issuers_last_day(&self, name: &str) -> Option<u64> {
+        self.clients.values().find(|client| issuer(&client.name) == Some(name)).map(|client| client.until)
+    }
+
     /// Whether jobs of this repository on GitHub get a token. `owner`: if GitHub just said whose it is.
     pub fn has_repository(&self, name: &str, owner: Option<u64>) -> bool {
         self.repositories.iter().any(|known| owner.is_none_or(|owner| owner == known.owner) && known.covers(name))

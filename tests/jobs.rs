@@ -328,6 +328,9 @@ fn an_issuer_gets_tokens_for_its_jobs_and_nothing_else() {
     let (worker, issuer) = with_issuer(&world, &[]);
     let answer = issue(&worker, &issuer, TEA);
     assert_eq!((answer.status, answer.header("cache-control")), (200, "no-store"), "{}", text(&answer));
+    let list = std::fs::read_to_string(world.dir.join("tokens")).unwrap();
+    let own = list.lines().find(|line| line.starts_with("issuer/mek ")).unwrap();
+    assert!(own.ends_with(&format!(" {}", answer.header("x-issuer-until"))), "{own}: {}", answer.header("x-issuer-until"));
     let token = text(&answer).to_owned();
     let (until, rest) = token.strip_prefix("mzj_").unwrap().split_once('_').unwrap();
     assert!((115..=120).contains(&(until.parse::<u64>().unwrap() - seconds())) && rest.starts_with("mek+tea/pot_"), "{token}");

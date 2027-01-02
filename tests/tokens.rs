@@ -296,3 +296,109 @@ fn a_long_name_is_counted_too() {
     let points: serde_json::Value = serde_json::from_str(&points).unwrap();
     assert_eq!((&points[0]["indexes"][0], &points[0]["blobs"][0]), (&name[..96].into(), &name.into()));
 }
+
+/// Bucket and wrangler in one: a script that keeps the object as a file, and does what `trick` says before its `call`th call.
+struct Bucket(std::path::PathBuf);
+
+impl Bucket {
+    fn new(name: &str, call: usize, trick: &str) -> Bucket {
+        let dir = scratch(name);
+        std::fs::write(dir.join("object"), "github 7 tea/pot\n").unwrap();
+        let (object, calls) = (dir.join("object"), dir.join("calls"));
+        let script = format!(
+            "#!/bin/sh\nobject='{}' calls='{}'\necho \"$*\" >> \"$calls\"\n\
+             [ \"$1 $2 $4 $5 $6\" = 'r2 object muztazh/tokens --remote --file' ] || exit 9\n\
+             if [ \"$(wc -l < \"$calls\")\" -eq {call} ]; then {trick}; fi\n\
+             case $3 in get) cat \"$object\" > \"$7\" ;; put) cat \"$7\" > \"$object\" ;; *) exit 9 ;; esac\n",
+            object.display(),
+            calls.display()
+        );
+        let wrangler = dir.join("wrangler");
+        std::fs::write(&wrangler, script).unwrap();
+        std::fs::set_permissions(&wrangler, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+        Bucket(dir)
+    }
+
+    /// Whether it succeeded, and all that it said.
+    fn token(&self, args: &[&str]) -> (bool, String) {
+        let path = format!("{}:{}", self.0.display(), std::env::var("PATH").unwrap());
+        let mut command = std::process::Command::new(env!("CARGO_BIN_EXE_muztazh"));
+        let temporary = self.0.join("temporary");
+        std::fs::create_dir_all(&temporary).unwrap();
+        let out = command.arg("token").args(args).env("PATH", path).env("TMPDIR", &temporary).output().unwrap();
+        assert_eq!(std::fs::read_dir(temporary).unwrap().count(), 0, "a list is left behind");
+        (out.status.success(), String::from_utf8([out.stdout, out.stderr].concat()).unwrap())
+    }
+
+    fn object(&self) -> String {
+        std::fs::read_to_string(self.0.join("object")).unwrap()
+    }
+}
+
+const ADD: [&str; 4] = ["add", "issuer/tea", "--bucket", "muztazh"];
+
+#[test]
+fn the_list_is_changed_in_the_bucket_and_a_program_takes_the_token() {
+    let bucket = Bucket::new("tokens-bucket", 0, ":");
+    let got = bucket.0.join("got");
+    let take = format!("cat > '{}'", got.display());
+    let (done, said) = bucket.token(&[&ADD[..], &["--as", "SECRET", "--", "sh", "-c", &take]].concat());
+    assert!(done && said.contains("has issuer/tea's token as SECRET. It is good until 20"), "{said}");
+    let got = std::fs::read_to_string(got).unwrap();
+    let token = got.strip_prefix("SECRET=").unwrap().strip_suffix('\n').unwrap();
+    assert!(token.starts_with("mzt_") && !said.contains(token) && !bucket.object().contains(token), "{said}");
+    assert!(bucket.object().starts_with(&format!("github 7 tea/pot\nissuer/tea {} 20", sha256(token.as_bytes()))), "{}", bucket.object());
+    assert!(bucket.token(&["list", "--bucket", "muztazh"]).1.starts_with("issuer/tea 20"));
+    // Without a program it is printed, as with a file.
+    let (done, said) = bucket.token(&["add", "ci", "--bucket", "muztazh"]);
+    assert!(done && said.starts_with("mzt_"), "{said}");
+    for name in ["ci", "issuer/tea"] {
+        assert!(bucket.token(&["remove", name, "--bucket", "muztazh"]).0);
+    }
+    assert_eq!(bucket.object(), "github 7 tea/pot\n");
+}
+
+#[test]
+fn a_token_that_no_program_took_is_withdrawn() {
+    for (name, command) in [("fails", &["false"][..]), ("missing", &["/nowhere/fly"])] {
+        let bucket = Bucket::new(&format!("tokens-program-{name}"), 0, ":");
+        let (done, said) = bucket.token(&[&ADD[..], &["--as", "SECRET", "--"], command].concat());
+        assert!(!done && said.contains("issuer/tea has no token: its token is withdrawn") && !said.contains("mzt_"), "{said}");
+        assert_eq!(bucket.object(), "github 7 tea/pot\n");
+    }
+}
+
+#[test]
+fn a_change_of_somebody_elses_isnt_lost_unnoticed() {
+    // get, get again, put, get again.
+    let other = "echo 'github 8 cups/*' >> \"$object\"";
+    let bucket = Bucket::new("tokens-race-before", 2, other);
+    let (done, said) = bucket.token(&ADD);
+    assert!(!done && said.contains("nothing is changed here, so run this again"), "{said}");
+    assert_eq!(bucket.object(), "github 7 tea/pot\ngithub 8 cups/*\n");
+    let bucket = Bucket::new("tokens-race-after", 4, other);
+    let (done, said) = bucket.token(&ADD);
+    assert!(!done && said.contains("changed the list at the same moment"), "{said}");
+    // wrangler is down, at first and when the new list is put.
+    for (call, why) in [(1, "r2 object get"), (3, "maybe it is changed all the same")] {
+        let bucket = Bucket::new(&format!("tokens-down-{call}"), call, "echo down >&2; exit 1");
+        let (done, said) = bucket.token(&ADD);
+        assert!(!done && said.contains(why) && said.contains("down") && !said.contains("mzt_"), "{said}");
+        assert_eq!(bucket.object(), "github 7 tea/pot\n");
+    }
+}
+
+#[test]
+fn a_list_is_in_one_place() {
+    let bucket = Bucket::new("tokens-one-place", 0, ":");
+    for args in [
+        &["list"][..],
+        &["list", "--bucket", "muztazh", "--tokens", "x"],
+        &["add", "x", "--bucket", "muztazh", "--as", "SECRET"],
+        &["add", "x", "--bucket", "muztazh", "--", "cat"],
+        &["add", "x", "--tokens", "x", "--as", "SECRET", "--", "cat"],
+    ] {
+        assert!(!bucket.token(args).0, "{args:?}");
+    }
+    assert!(!bucket.0.join("calls").exists());
+}

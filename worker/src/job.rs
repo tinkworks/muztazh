@@ -189,7 +189,12 @@ pub(crate) async fn issue(issuer: &str, request: &Request, tokens: &Tokens, env:
         return Err(Fail::Refused(format!("{REFUSED} the list of tokens has no line for {repository}")));
     }
     console::log_1(&format!("a token for a job of {repository}, by {issuer}").into());
-    new_token(seconds, &format!("{issuer}{OF}{repository}"), env).await
+    let response = new_token(seconds, &format!("{issuer}{OF}{repository}"), env).await?;
+    // For the issuer, so that it can say in time that somebody has to replace its own.
+    if let Some(day) = tokens.issuers_last_day(issuer) {
+        response.headers().set("x-issuer-until", &date::write(day))?;
+    }
+    Ok(response)
 }
 
 /// A token as `exchange` gives it out, if its signature is the Worker's.
