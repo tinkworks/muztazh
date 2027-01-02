@@ -16,6 +16,14 @@ fn read(path: &Path) -> Result<String, String> {
     std::fs::read_to_string(path).map_err(|error| format!("{}: {error}", path.display()))
 }
 
+/// 32 bytes that nobody can guess.
+pub(crate) fn random() -> Result<String, String> {
+    let mut random = [0; 32];
+    let filled = std::fs::File::open("/dev/urandom").and_then(|mut system| system.read_exact(&mut random));
+    filled.map_err(|error| format!("the system gives no random numbers: {error}"))?;
+    Ok(hex(&random))
+}
+
 /// Makes a token for `name`, good for `days` after today, and notes its hash in the file. Returns it, and its last day.
 pub(crate) fn add(path: &Path, name: &str, days: u64) -> Result<(String, String), String> {
     if !is_name(name) {
@@ -24,11 +32,8 @@ pub(crate) fn add(path: &Path, name: &str, days: u64) -> Result<(String, String)
     if is_nearly_issuer(name) {
         return Err(format!("{name:?} would be a client that gets files: one that asks for its jobs' tokens is `issuer/NAME`"));
     }
-    let mut random = [0; 32];
-    let filled = std::fs::File::open("/dev/urandom").and_then(|mut system| system.read_exact(&mut random));
-    filled.map_err(|error| format!("the system gives no random numbers: {error}"))?;
     // The first part is for programs that look for secrets in text.
-    let (token, until) = (format!("mzt_{}", hex(&random)), date::write(today().saturating_add(days.min(36_500))));
+    let (token, until) = (format!("mzt_{}", random()?), date::write(today().saturating_add(days.min(36_500))));
     edit(path, |text| {
         if text.lines().any(|line| is_line_of(line, name)) {
             return Err(format!("{name} has a token already: remove it, or give this one another name"));

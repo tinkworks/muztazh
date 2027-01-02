@@ -1,6 +1,7 @@
 //! What a person does beside the Worker in `worker/`: gives out tokens, and sets up clients.
 
 mod auth;
+mod bucket;
 mod file;
 mod health;
 mod job;
@@ -11,6 +12,7 @@ use std::process::ExitCode;
 
 use clap::{Parser, Subcommand};
 
+use bucket::Bucket;
 use health::Health;
 use setup::Client;
 
@@ -34,46 +36,118 @@ enum Command {
     Get,
 }
 
+/// Where the list of tokens is.
+#[derive(clap::Args)]
+#[group(required = true, multiple = false)]
+struct Place {
+    /// The file with the list
+    #[arg(long, value_name = "FILE")]
+    tokens: Option<PathBuf>,
+    /// The Worker's bucket, where the list is changed at once. wrangler has to be signed in
+    #[arg(long)]
+    bucket: Option<String>,
+}
+
+impl Place {
+    fn look<T>(self, look: impl FnOnce(&Path) -> Result<T, String>) -> Result<T, String> {
+        match (self.tokens, self.bucket) {
+            (Some(file), _) => look(&file),
+            (None, bucket) => Bucket(bucket.unwrap_or_default()).look(look),
+        }
+    }
+
+    fn edit<T>(self, put: &str, change: impl FnOnce(&Path) -> Result<T, String>) -> Result<T, String> {
+        match (self.tokens, self.bucket) {
+            (Some(file), _) => change(&file),
+            (None, bucket) => Bucket(bucket.unwrap_or_default()).edit(put, change),
+        }
+    }
+}
+
 #[derive(Subcommand)]
 enum Token {
-    /// Make a token and print it, this once: the file has only its SHA-256
+    /// Make a token and print it, this once: the list has only its SHA-256
     Add {
         /// Whose it is: one repository's CI, one builder or one machine
         name: String,
-        /// The file, made if there is none
-        #[arg(long)]
-        tokens: PathBuf,
+        #[command(flatten)]
+        list: Place,
         /// How many days after today it is good
         #[arg(long, default_value_t = 90, value_parser = clap::value_parser!(u64).range(1..=3650))]
         days: u64,
+        /// Don't print it: COMMAND gets `VARIABLE=token` as its input
+        #[arg(long = "as", value_name = "VARIABLE", value_parser = variable, requires = "command", conflicts_with = "tokens")]
+        variable: Option<String>,
+        /// What takes the token, as `fly secrets import`. If it fails, the token is withdrawn
+        #[arg(last = true, requires = "variable")]
+        command: Vec<String>,
     },
     /// Withdraw a client's token
     Remove {
         name: String,
-        #[arg(long)]
-        tokens: PathBuf,
+        #[command(flatten)]
+        list: Place,
     },
     /// Show each client and its token's last day
     List {
-        #[arg(long)]
-        tokens: PathBuf,
+        #[command(flatten)]
+        list: Place,
     },
+}
+
+/// The name of a variable, as every shell and host takes it.
+fn variable(name: &str) -> Result<String, String> {
+    let good = |(at, one): (usize, char)| one == '_' || one.is_ascii_alphabetic() || (at > 0 && one.is_ascii_digit());
+    if name.is_empty() || !name.chars().enumerate().all(good) {
+        return Err("only letters, digits and _, and no digit first".to_owned());
+    }
+    Ok(name.to_owned())
+}
+
+/// What to do if the list was put with a new token, and then something failed.
+fn unseen(name: &str, bucket: &str) -> String {
+    format!(
+        "\nNobody has seen the new token. If the list has {name} with the day of a token just made: \
+         muztazh token remove {name} --bucket {bucket}"
+    )
 }
 
 fn token(command: Token) -> Result<(), String> {
     match command {
-        Token::Add { name, tokens, days } => {
-            let (token, until) = auth::add(&tokens, &name, days)?;
+        Token::Add { name, list, days, variable: Some(variable), command } => {
+            let bucket = list.bucket.clone().unwrap_or_default();
+            let (token, until) = list.edit(&unseen(&name, &bucket), |file| auth::add(file, &name, days))?;
+            let program = command.join(" ");
+            let remove = format!("muztazh token remove {name} --bucket {bucket}");
+            eprintln!("{name}'s token is on the list, and {program} gets it now. If you stop this: {remove}");
+            if let Err(why) = bucket::hand_over(&command, &variable, &token) {
+                return Err(match Bucket(bucket).edit("", |file| auth::remove(file, &name)) {
+                    Ok(()) => format!(
+                        "{why}\n{name}'s token is withdrawn. {program} may have stored it all the same, in the place of an older one: \
+                         then {name} has none that is good until this has succeeded"
+                    ),
+                    Err(still) => format!(
+                        "{why}\n{name}'s token is maybe STILL GOOD, until {until}, and {program} may have it. It couldn't be withdrawn: \
+                         {still}\nWithdraw it: {remove}"
+                    ),
+                });
+            }
+            println!("{program} was given {name}'s token as {variable}, and succeeded. It is good until {until}");
+        }
+        Token::Add { name, list, days, .. } => {
+            let bucket = list.bucket.clone();
+            let put = unseen(&name, bucket.as_deref().unwrap_or_default());
+            let (token, until) = list.edit(&put, |file| auth::add(file, &name, days))?;
             // Not beside the token, so that only it goes into a pipe.
             eprintln!("{name}'s token, good until {until}. It is shown only now:");
             println!("{token}");
         }
-        Token::Remove { name, tokens } => {
-            auth::remove(&tokens, &name)?;
+        Token::Remove { name, list } => {
+            list.edit("", |file| auth::remove(file, &name))?;
             println!("{name}'s token is withdrawn");
         }
-        Token::List { tokens } => {
-            for line in auth::list(&tokens)? {
+        Token::List { list } => {
+            for line in list.look(auth::list)? {
                 println!("{line}");
             }
         }
