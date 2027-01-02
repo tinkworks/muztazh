@@ -16,7 +16,7 @@ use crate::cloudflare::{Context, Env, Kept, hash_of, within};
 use crate::download;
 use crate::fail::Fail;
 use crate::file::{Opened, open, pass_on};
-use crate::hold::{self, Good, Hold};
+use crate::hold::{self, Good, HELD, Hold};
 use crate::maven::{self, Kind, Repo, Sum};
 use crate::one::{MAX_INDEX, NEWEST, file_key, index_key};
 use crate::publisher::{self, BY, KEPT, Publishers};
@@ -561,6 +561,6 @@ pub(crate) async fn listed(env: &Env, file: &maven::Asked) -> Result<Listed, Fai
         return Err(Fail::Upstream(format!("{name} {version} isn't in the list of versions kept here")));
     }
     Err(Fail::Refused(format!(
-        "{name} {version} isn't in its list of versions yet, so nobody knows how new it is. muztazh holds new versions"
+        "{HELD} {name} {version} isn't in its list of versions yet, so nobody knows how new it is. muztazh holds new versions"
     )))
 }

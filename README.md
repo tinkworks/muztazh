@@ -117,6 +117,57 @@ The number is GitHub's for the owner, because a name can be somebody else's late
 needs `id-token: write` and `MUZTAZH_URL`, and `muztazh setup` does the rest ("Setting a client up"). Its token is good
 for 6 hours.
 
+**A build service** that runs jobs on machines of its own asks for a token for each. Give it a token whose name begins with
+`issuer/`, which gets no file, and keep that on its server:
+
+```bash
+muztazh token add issuer/example --tokens FILE --days 90
+```
+
+Before a job's fetch the service sends this, for a repository that has a line in the file. `seconds` is 60 to 3600, and
+900 if it is left out:
+
+```bash
+curl --fail-with-body https://muztazh.example.com/token --header @FILE-WITH-AUTHORIZATION \
+  --json '{"repository":"owner/name","seconds":900}'
+```
+
+| Answer | |
+|---|---|
+| 200 | The token, in one line. It is for crates only, and for the fetch alone: don't leave it to the repository's own code |
+| 400 | The body is wrong, and the text says how |
+| 401 | The service's token isn't good, or not any more |
+| 403 | The text begins with `muztazh-refused:`. The repository has no line |
+| 5xx | muztazh can't now |
+
+cargo takes it without a file, and Cargo.lock stays as it is:
+
+```bash
+cd AN-EMPTY-FOLDER
+CARGO_REGISTRIES_MUZTAZH_TOKEN=… cargo fetch --locked --manifest-path REPOSITORY/Cargo.toml \
+  --config 'source.crates-io.replace-with="muztazh"' \
+  --config 'registries.muztazh.index="sparse+https://muztazh.example.com/cargo/index/"' \
+  --config 'registries.muztazh.credential-provider="cargo:token"'
+```
+
+Later commands need the first two settings, and no token. The repository may be hostile, so for the fetch:
+
+- **The folder is empty, and outside the repository.** In the repository cargo reads `.cargo/config.toml`, which can name a
+  compiler or a proxy, and rustup `rust-toolchain.toml`: each could get at the token.
+- **No earlier job could write to `CARGO_HOME`**, where cargo reads a `config.toml` too, nor to cargo itself.
+- **None of the repository's code has run**, or still runs.
+- **Take the token out of what cargo prints**, before anybody sees it or it is kept: everything from `mzj_` to the end of
+  the line, as cargo cuts long lines, and a token without its last letters is soon guessed. A `Cargo.toml` that is a link to the
+  process's environment makes cargo print it in its error. A git dependency can bring such a link, so looking for links in
+  the repository isn't enough.
+
+In cargo's error, `muztazh-held:` says that a version is too new, and until when. Don't fetch that one from elsewhere, or the
+hold is for nothing. cargo's index can also leave such a version out, and then the error only says that there is none: a fetch from
+elsewhere after any other error can get a version that muztazh holds.
+
+To replace the service's token, add a second one (`issuer/example-2`), give it to the service, and remove the first
+when the last token it asked for has ended: those end with it.
+
 **Everything else** has one with a last day: every builder and every machine its own.
 
 ```bash

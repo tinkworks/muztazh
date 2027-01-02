@@ -8,7 +8,8 @@ use js_sys::{Array, Uint8Array};
 use muztazh_tokens::{Tokens, base64, date, hex, is_name, is_sha256};
 use serde::Deserialize;
 use wasm_bindgen::prelude::*;
-use web_sys::{Response, console};
+use wasm_bindgen_futures::JsFuture;
+use web_sys::{Request, Response, console};
 
 use crate::answer::text;
 use crate::cloudflare::{CryptoKey, Env, import_key, now, object, random, sign, verify, within};
@@ -33,6 +34,12 @@ const AFTER_FAILURE: f64 = 2_000.0;
 /// Milliseconds they and the Worker's own key may take, and bytes.
 const WAIT: u32 = 3_000;
 const MAX_KEYS: u32 = 1 << 20;
+/// Seconds the token is good that an issuer asks for: at least, if it doesn't say, and at most.
+const ASKED: [u64; 3] = [60, 900, 3600];
+/// The first word of a refusal that isn't about a version. Programs look for it, as mek does: it stays as it is.
+pub(crate) const REFUSED: &str = "muztazh-refused:";
+/// Between an issuer's name and its job's repository in a token. No name has one.
+const OF: char = '+';
 /// The first part is for programs that look for secrets in text.
 const PREFIX: &str = "mzj_";
 
@@ -129,11 +136,60 @@ pub(crate) async fn exchange(proof: &str, tokens: &Tokens, origin: &str, env: &E
         let why = format!("the list of tokens has no line `github {owner} {repository}`\n");
         return Err(Fail::Refused(why.trim_end().to_owned()));
     }
-    let until = seconds() + LIFE;
-    let signed = format!("{until}_{repository}");
-    let mac = sign("HMAC", &ours(date::of(until), env).await?, &bytes(signed.as_bytes())).await?;
     console::log_1(&format!("a token for a job of {repository}").into());
-    Ok(Ok(text(200, &format!("{PREFIX}{signed}_{}\n", hex(&Uint8Array::new(&mac).to_vec())))?))
+    Ok(Ok(new_token(LIFE, &repository, env).await?))
+}
+
+async fn new_token(life: u64, whose: &str, env: &Env) -> Result<Response, Fail> {
+    let until = seconds() + life;
+    let signed = format!("{until}_{whose}");
+    let mac = sign("HMAC", &ours(date::of(until), env).await?, &bytes(signed.as_bytes())).await?;
+    Ok(text(200, &format!("{PREFIX}{signed}_{}\n", hex(&Uint8Array::new(&mac).to_vec())))?)
+}
+
+/// What an issuer asks for: a token for one job, for its repository's crates.
+#[derive(Debug, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+struct Wanted {
+    repository: String,
+    #[serde(default = "usual")]
+    seconds: u64,
+}
+
+fn usual() -> u64 {
+    ASKED[1]
+}
+
+impl Wanted {
+    fn read(text: &str) -> Result<Wanted, String> {
+        let form = r#"the body isn't like {"repository":"owner/name","seconds":900}"#;
+        // Without what is wrong in it: that isn't for a log.
+        let wanted: Wanted = serde_json::from_str(text).map_err(|_| form.to_owned())?;
+        if !is_name(&wanted.repository)
+            || !wanted.repository.split_once('/').is_some_and(|(owner, of)| !owner.is_empty() && is_name(of) && !of.contains('/'))
+        {
+            return Err(form.to_owned());
+        }
+        if !(ASKED[0]..=ASKED[2]).contains(&wanted.seconds) {
+            return Err(format!("a token is good for {} to {} seconds", ASKED[0], ASKED[2]));
+        }
+        Ok(wanted)
+    }
+}
+
+/// A new token for a job of an issuer's, which knows whose job it is as GitHub does for its own.
+pub(crate) async fn issue(issuer: &str, request: &Request, tokens: &Tokens, env: &Env) -> Result<Response, Fail> {
+    let body = within(WAIT, JsFuture::from(request.text()?)).await?;
+    let Some(body) = body else { return Ok(text(503, "the body didn't come\n")?) };
+    let Wanted { repository, seconds } = match Wanted::read(&body?.as_string().unwrap_or_default()) {
+        Ok(wanted) => wanted,
+        Err(why) => return Ok(text(400, &format!("{why}\n"))?),
+    };
+    if !tokens.has_repository(&repository, None) {
+        return Err(Fail::Refused(format!("{REFUSED} the list of tokens has no line for {repository}")));
+    }
+    console::log_1(&format!("a token for a job of {repository}, by {issuer}").into());
+    new_token(seconds, &format!("{issuer}{OF}{repository}"), env).await
 }
 
 /// A token as `exchange` gives it out, if its signature is the Worker's.
@@ -142,15 +198,24 @@ pub(crate) struct Job<'a> {
     signed: &'a str,
     mac: Vec<u8>,
     until: u64,
+    /// Who asked for it, if that wasn't the job itself with GitHub's proof.
+    issuer: Option<&'a str>,
     repository: &'a str,
 }
 
 impl Job<'_> {
     pub(crate) fn read(token: &str) -> Option<Job<'_>> {
         let (signed, mac) = token.strip_prefix(PREFIX)?.rsplit_once('_')?;
-        let (until, repository) = signed.split_once('_')?;
+        let (until, whose) = signed.split_once('_')?;
+        let (issuer, repository) = whose.split_once(OF).map_or((None, whose), |(issuer, of)| (Some(issuer), of));
         let mac = is_sha256(mac).then(|| from_hex(mac))?;
-        is_name(repository).then_some(Job { signed, mac, until: until.parse().ok()?, repository })
+        let is_read = is_name(repository) && issuer.is_none_or(is_name);
+        is_read.then_some(Job { signed, mac, until: until.parse().ok()?, issuer, repository })
+    }
+
+    /// Whether it is for this path. A job whose token an issuer asked for fetches crates, and nothing else.
+    pub(crate) fn may(&self, path: &str) -> bool {
+        self.issuer.is_none() || path.starts_with("/cargo/")
     }
 
     /// Whether it can be a good one now. Only then its key is asked for, so there are at most 2 of them.
@@ -167,10 +232,14 @@ impl Job<'_> {
         Ok(verify("HMAC", &key, &bytes(&self.mac), &bytes(self.signed.as_bytes())).await?.is_truthy())
     }
 
-    /// Whose it is, if it is `ours`, or what to tell who sent it. A repository that is taken off the list is refused.
+    /// Whose it is, if it is `ours`, or what to tell who sent it. A repository that is taken off the list is refused, and so
+    /// is what an issuer asked for that is taken off it.
     pub(crate) fn who(&self, is_ours: bool, tokens: &Tokens) -> Result<String, String> {
-        if is_ours && tokens.has_repository(self.repository, None) {
-            Ok(self.repository.to_owned())
+        let has_issuer = self.issuer.is_none_or(|issuer| tokens.has_issuer(issuer, crate::today()));
+        if is_ours && has_issuer && tokens.has_repository(self.repository, None) {
+            Ok(self.issuer.map_or_else(|| self.repository.to_owned(), |issuer| format!("{issuer}/{}", self.repository)))
+        } else if self.until <= seconds() && self.issuer.is_some() {
+            Err("this job's token has ended\n".to_owned())
         } else if self.until <= seconds() {
             Err(format!("a job's token is good for {} hours, and this one's are over\n", LIFE / 3600))
         } else {
@@ -256,7 +325,7 @@ async fn ours(day: u64, env: &Env) -> Result<CryptoKey, Fail> {
     }
     let asked = within(WAIT, async {
         let response = env.ask_one(KEYS, &format!("?{day}")).await?;
-        let key = wasm_bindgen_futures::JsFuture::from(response.text()?).await?.as_string().unwrap_or_default();
+        let key = JsFuture::from(response.text()?).await?.as_string().unwrap_or_default();
         Ok::<_, JsValue>((response.status(), key))
     });
     let late = || Fail::Internal(format!("no key for the tokens of jobs in {} s", WAIT / 1000));
@@ -346,6 +415,27 @@ mod tests {
     }
 
     #[test]
+    fn what_an_issuer_may_ask_for() {
+        let read = |text: &str| Wanted::read(text).map(|wanted| (wanted.repository, wanted.seconds)).ok();
+        assert_eq!(read(r#"{"repository":"tea/pot"}"#), Some(("tea/pot".to_owned(), 900)));
+        for (seconds, is_good) in [(59, false), (60, true), (3600, true), (3601, false)] {
+            let text = format!(r#"{{"repository":"tea/pot","seconds":{seconds}}}"#);
+            assert_eq!(read(&text).is_some(), is_good, "{seconds}");
+        }
+        for name in ["", "tea", "/pot", "tea/", "tea/pot/x", "tea//pot", "tea/*", "tea/a b", "a+tea/pot", "tea/pot_1\\n"] {
+            assert_eq!(read(&format!(r#"{{"repository":"{name}"}}"#)), None, "{name}");
+        }
+        // As long as a token can name one.
+        for (length, is_good) in [(96, true), (97, false)] {
+            let text = format!(r#"{{"repository":"tea/{}"}}"#, "x".repeat(length));
+            assert_eq!(read(&text).is_some(), is_good, "{length}");
+        }
+        for text in ["", "{}", "[]", r#"{"repository":"tea/pot","seconds":-1}"#, r#"{"repository":"tea/pot","owner":1}"#] {
+            assert_eq!(read(text), None, "{text}");
+        }
+    }
+
+    #[test]
     fn a_jobs_token_says_whose_it_is_and_until_when() {
         let mac = sha256("x");
         let token = format!("mzj_90000_tea_x/pot_{mac}");
@@ -354,6 +444,14 @@ mod tests {
         let good = [90_000 - LIFE - SKEW, 89_999].map(|now| job.is_now(now));
         let bad = [90_000 - LIFE - SKEW - 1, 90_000].map(|now| job.is_now(now));
         assert_eq!((good, bad), ([true; 2], [false; 2]));
+        let token = format!("mzj_90000_my_mek+tea_x/pot_{mac}");
+        let job = Job::read(&token).unwrap();
+        assert_eq!((job.signed, job.until), ("90000_my_mek+tea_x/pot", 90_000));
+        assert_eq!((job.issuer, job.repository), (Some("my_mek"), "tea_x/pot"));
+        assert_eq!(["/cargo/index/config.json", "/cargo", "/maven/central/x", "/"].map(|path| job.may(path)), [true, false, false, false]);
+        for bad in [format!("mzj_1_+a/b_{mac}"), format!("mzj_1_a+_{mac}"), format!("mzj_1_a+b+c_{mac}")] {
+            assert_eq!(Job::read(&bad), None, "{bad}");
+        }
         for bad in ["mzj_", "mzj_1_a", &token[1..], &token[..token.len() - 1], &format!("mzj_x_a_{mac}"), &format!("mzj_1_a b_{mac}")] {
             assert_eq!(Job::read(bad), None, "{bad}");
         }

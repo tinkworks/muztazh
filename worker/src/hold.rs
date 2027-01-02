@@ -24,6 +24,8 @@ pub(crate) const INDEX: f64 = 300.0;
 /// Seconds that a crate's index may still be given out after that, while the new one is asked for: a night, so that the first
 /// build of a morning doesn't wait for hundreds of them.
 const MEANWHILE: f64 = 12.0 * 3600.0;
+/// The first word about a version that is held. Programs look for it, as mek does: it stays as it is.
+pub(crate) const HELD: &str = "muztazh-held:";
 /// Seconds a version is held.
 const HOLD: f64 = 3.0 * 24.0 * 3600.0;
 
@@ -236,7 +238,7 @@ impl Hold {
     pub(crate) fn refusal(&self, name: &str, version: &str, published: &str) -> Fail {
         let until = time(Date::parse(published) + self.milliseconds);
         Fail::Refused(format!(
-            "{name} {version} was published at {published}. muztazh holds new versions, and lets this one through at {until}"
+            "{HELD} {name} {version} was published at {published}. muztazh holds new versions, and lets this one through at {until}"
         ))
     }
 }

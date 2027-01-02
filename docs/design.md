@@ -160,6 +160,12 @@ after another, so without it one that is down would stop them all.
   of it. The key is a new one for each day. A Durable Object makes it and keeps it, not R2, and no path leads to it.
   A repository that is taken off the list is refused with the tokens it has. The owner's number is only checked when a
   token is given out: after a change of it, tokens of the owner before are good until they end.
+- **A build service gives its own jobs their tokens.** Its machines have no proof that muztazh could check, but the service
+  knows whose job each is. It is a client whose name begins with `issuer/`. Its own token gets no file, only tokens: it sends
+  `/token` a repository that is on the list, and for how long (an hour at most). Such a token is for crates only, and can't
+  ask for another. It has the issuer's name in it, signed, so taking the issuer or the repository off the list ends it
+  within 10 seconds. The service's token stays on its server, and never reaches a machine. A version of the Worker from
+  before this takes an issuer for a client like any other, and tells it that it has no proof (401) when it asks for a token.
 - **Everything else that uses muztazh has a token with a last day**: every builder and every machine its own. A
   token has a name and a last day, is shown once, and is withdrawn alone (`muztazh token`). The log names the client of
   every request.
@@ -170,7 +176,6 @@ after another, so without it one that is down would stop them all.
 - If R2 doesn't give the list, an instance goes on with the one it has until that is an hour old, so that what is in the
   cache is still served. After that, or without a list, the answer is 503, never 401 or 404.
 - Clients send tokens in three ways (cargo: the bare header; npm: `Bearer`; the rest: `Basic`). All three work.
-- **mek's jobs hold no secret.** `mek job` adds the token from outside the command, as it does for grotz's key.
 - **Pull requests from forks get no token**, because GitHub gives them no proof, and no secrets. They use the public registries.
 
 ### What Cloudflare does

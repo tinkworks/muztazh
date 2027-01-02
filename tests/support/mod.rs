@@ -178,6 +178,13 @@ impl Muztazh {
         self.begin(method, path, headers).end()
     }
 
+    pub(crate) fn post(&self, path: &str, headers: &[(&str, &str)], body: &str) -> Answer {
+        let length = body.len().to_string();
+        let mut begun = self.begin("POST", path, &[headers, &[("content-length", &length)]].concat());
+        begun.stream.write_all(body.as_bytes()).expect("send");
+        begun.end()
+    }
+
     /// Asks, and leaves the answer to be read.
     pub(crate) fn begin(&self, method: &str, path: &str, headers: &[(&str, &str)]) -> Begun {
         let mut stream = TcpStream::connect(self.address).expect("connect");

@@ -307,6 +307,134 @@ fn a_job_of_a_repository_that_isnt_listed_is_an_error() {
     assert_eq!((said.as_str(), job.next_steps().as_str()), ("", "BEFORE=1\n"));
 }
 
+/// A Worker with an issuer, `issuer/mek`, and its token.
+fn with_issuer(world: &World, settings: &[(&str, &str)]) -> (Worker, String) {
+    let worker = world.worker(&[settings, &[("SHOW_METRICS", "yes")]].concat());
+    let file = world.dir.join("tokens");
+    let issuer = support::worker::add(&file, "issuer/mek");
+    worker.r2.put("tokens", format!("{}{LINE}", std::fs::read_to_string(file).unwrap()));
+    (worker, issuer)
+}
+
+fn issue(worker: &Worker, issuer: &str, body: &str) -> Answer {
+    worker.muztazh.post("/token", &[("authorization", &format!("Bearer {issuer}"))], body)
+}
+
+const TEA: &str = r#"{"repository":"tea/pot","seconds":120}"#;
+
+#[test]
+fn an_issuer_gets_tokens_for_its_jobs_and_nothing_else() {
+    let world = world("issuer");
+    let (worker, issuer) = with_issuer(&world, &[]);
+    let answer = issue(&worker, &issuer, TEA);
+    assert_eq!((answer.status, answer.header("cache-control")), (200, "no-store"), "{}", text(&answer));
+    let token = text(&answer).to_owned();
+    let (until, rest) = token.strip_prefix("mzj_").unwrap().split_once('_').unwrap();
+    assert!((115..=120).contains(&(until.parse::<u64>().unwrap() - seconds())) && rest.starts_with("mek+tea/pot_"), "{token}");
+    let got = worker.muztazh.get(&world.ask_file(), &[("authorization", &token)]);
+    assert_eq!((got.status, &got.body), (200, &world.file));
+    let points: Value = serde_json::from_str(got.header("x-metrics")).unwrap();
+    assert_eq!(points[0]["blobs"][0], "mek/tea/pot");
+    // Crates only, and no other token.
+    let plugin = worker.muztazh.get("/maven/central/a/b/1/b-1.jar", &[("authorization", &token)]);
+    assert_eq!((plugin.status, text(&plugin)), (403, "muztazh-refused: this job's token is for crates"));
+    assert_eq!(issue(&worker, &token, TEA).status, 401);
+    // The issuer's own token gets no file, wherever it is sent.
+    let own = worker.muztazh.get(CONFIG, &[("authorization", &issuer)]);
+    assert_eq!((own.status, text(&own)), (403, "muztazh-refused: mek's own token only asks for the tokens of its jobs"));
+    // Another client's asks for none.
+    assert_eq!(issue(&worker, &worker.token, TEA).status, 401);
+    let stranger = issue(&worker, &issuer, r#"{"repository":"cups/pot"}"#);
+    assert_eq!((stranger.status, text(&stranger)), (403, "muztazh-refused: the list of tokens has no line for cups/pot"));
+    for (body, why) in
+        [("", "the body isn't like"), (r#"{"repository":"tea/pot","seconds":3601}"#, "a token is good for 60 to 3600 seconds")]
+    {
+        let answer = issue(&worker, &issuer, body);
+        assert!(answer.status == 400 && text(&answer).starts_with(why), "{}", text(&answer));
+    }
+    // What somebody makes of one is nothing: another issuer, another repository, GitHub's, or for longer.
+    let mac = &token[token.len() - 64..];
+    for wrong in ["mek2+tea/pot", "mek+tea/cup", "tea/pot", "mek/tea/pot"].map(|whose| format!("mzj_{until}_{whose}_{mac}")) {
+        assert_eq!(status(&worker, &wrong), 401, "{wrong}");
+    }
+    let ended = worker.muztazh.get(CONFIG, &[("authorization", &format!("mzj_1000_mek+tea/pot_{mac}"))]);
+    assert_eq!((ended.status, text(&ended)), (401, "this job's token has ended"));
+}
+
+/// That a job's token isn't good any more, soon after the list is changed so.
+fn ends(case: &str, change: impl Fn(&str) -> String) -> (Worker, String) {
+    let world = world(case);
+    let (worker, issuer) = with_issuer(&world, &[]);
+    let token = text(&issue(&worker, &issuer, TEA)).to_owned();
+    assert_eq!(status(&worker, &token), 200);
+    let list = std::fs::read_to_string(world.dir.join("tokens")).unwrap();
+    worker.r2.put("tokens", change(&format!("{list}{LINE}")));
+    let start = Instant::now();
+    while status(&worker, &token) != 401 {
+        assert!(start.elapsed() < Duration::from_secs(11));
+        std::thread::park_timeout(Duration::from_millis(50));
+    }
+    (worker, issuer)
+}
+
+#[test]
+fn a_jobs_token_ends_with_its_issuer() {
+    ends("issuer-gone", |list| list.replace("issuer/mek ", "issuer/cup "));
+}
+
+#[test]
+fn a_jobs_token_ends_with_its_repository() {
+    ends("issuer-repository-gone", |list| list.replace("tea/pot", "tea/cup"));
+}
+
+#[test]
+fn a_jobs_token_ends_after_its_issuers_last_day() {
+    let (worker, issuer) = ends("issuer-ended", |list| {
+        let day = list.lines().find(|line| line.starts_with("issuer/mek ")).and_then(|line| line.rsplit(' ').next()).unwrap();
+        list.replace(day, "2026-01-01")
+    });
+    let answer = issue(&worker, &issuer, TEA);
+    assert_eq!((answer.status, text(&answer)), (401, "the token of issuer/mek was good until 2026-01-01"));
+}
+
+#[test]
+fn nobody_is_told_that_a_token_is_wrong_while_the_list_cant_be_read() {
+    let world = world("issuer-no-list");
+    let (worker, issuer) = with_issuer(&world, &[]);
+    worker.r2.down(true);
+    assert_eq!(issue(&worker, &issuer, TEA).status, 503);
+}
+
+/// As mek runs it: nothing in a file, and the token in the environment of this one command.
+#[test]
+fn cargo_fetches_with_settings_from_its_command_line() {
+    let world = world("issuer-cargo");
+    let (worker, issuer) = with_issuer(&world, &[]);
+    let (home, app) = world.project("app", &worker.muztazh);
+    std::fs::remove_file(home.join("config.toml")).unwrap();
+    let token = text(&issue(&worker, &issuer, TEA)).to_owned();
+    let index = format!("registries.muztazh.index=\"sparse+{}/cargo/index/\"", worker_url(&worker));
+    // By itself cargo has none for a registry that needs a token.
+    let provider = "registries.muztazh.credential-provider=\"cargo:token\"";
+    let settings = ["--config", "source.crates-io.replace-with=\"muztazh\"", "--config", &index, "--config", provider];
+    // The repository's own settings could name a program that is run with the token, or a proxy. In another folder cargo
+    // doesn't read them.
+    std::fs::create_dir_all(app.join(".cargo")).unwrap();
+    std::fs::write(app.join(".cargo/config.toml"), "[build]\nrustc = \"/nowhere/rustc\"\n[http]\nproxy = \"127.0.0.1:1\"\n").unwrap();
+    let fetch = |dir: &Path| {
+        let mut command = cargo(&home, dir);
+        command.env("CARGO_REGISTRIES_MUZTAZH_TOKEN", &token).args(settings).arg("fetch").arg("--manifest-path");
+        command.arg(app.join("Cargo.toml")).output().unwrap()
+    };
+    assert!(!fetch(&app).status.success());
+    passed(&fetch(&home));
+    std::fs::remove_dir_all(app.join(".cargo")).unwrap();
+    let lock = std::fs::read_to_string(app.join("Cargo.lock")).unwrap();
+    assert!(lock.contains("registry+https://github.com/rust-lang/crates.io-index") && !lock.contains("127.0.0.1"), "{lock}");
+    // What it fetched does for the next commands, which have no token. They need the same settings.
+    passed(&cargo(&home, &app).args(settings).args(["run", "--quiet", "--locked", "--offline"]).output().unwrap());
+}
+
 #[test]
 fn the_command_line_keeps_and_shows_the_repositories() {
     let file = support::scratch("jobs-list").join("tokens");

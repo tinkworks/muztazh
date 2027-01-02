@@ -185,7 +185,7 @@ fn cargo_doesnt_pick_a_version_of_yesterday_and_is_told_why_it_cant_have_its_fil
     let said = String::from_utf8_lossy(&out.stderr);
     assert!(
         !out.status.success()
-            && said.contains("tiny-crate 1.0.1 was published at")
+            && said.contains("muztazh-held: tiny-crate 1.0.1 was published at")
             && said.contains(&format!("lets this one through at {}T00:00:00Z", day_of(1))),
         "{said}"
     );
@@ -834,7 +834,11 @@ fn nobody_waits_for_the_check_of_an_index() {
     assert!(start.elapsed() < Duration::from_secs(4), "{:?}", start.elapsed());
     // Not for long, as the new one is on its way.
     assert_eq!((old.header("x-cache"), old.header("x-keep")), ("old", "200 public, max-age=0, must-revalidate"));
-    assert_eq!(world.registry.asked(INDEX), 2);
+    // Behind the answer, so maybe a moment after it.
+    while world.registry.asked(INDEX) < 2 {
+        assert!(start.elapsed() < Duration::from_secs(10), "the index isn't checked");
+        std::thread::yield_now();
+    }
     world.registry.hold(false);
     let before = Instant::now();
     while worker.get(ASK_INDEX).body != newer.as_bytes() {
