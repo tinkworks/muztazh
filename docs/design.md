@@ -296,9 +296,9 @@ npm is down. Settled before the code (2027-01-02), and looked at with npm 11.21,
 
 **What a client asks for.** With a lockfile, `npm ci` and `bun install --frozen-lockfile` ask only for files,
 `/npm/NAME/-/FILE.tgz`. Without one they ask for a package's document first, `/npm/NAME`: bun in its short form
-(`application/vnd.npm.install-v1+json`), npm in either. muztazh answers with the short form, and adds `time` for the
-versions that it knows a time of, or npm's own setting for a hold, `min-release-age`, lets everything through without
-a word.
+(`application/vnd.npm.install-v1+json`), npm in either. muztazh answers with the short form, which has no `time`. So
+npm's own setting for a hold, `min-release-age`, does nothing through muztazh, and npm doesn't say so: a version
+without a time passes. `muztazh setup npm` warns where it is set.
 
 **Addresses.** `dist.tarball` keeps the address of registry.npmjs.org. So lockfiles don't change, and with a lockfile
 both clients ask the configured registry. Without one npm does too, but bun fetches the files from npm itself. There
@@ -312,27 +312,29 @@ it has the hold, by the document, but not the rest. So with bun it is `bun insta
   was never before the newest version's time. So the long one is asked for only if that is within the 3 days, and only
   `time` is kept of it while it arrives. A version without an entry there is held: nobody knows how new it is. If
   `modified` is older, all are let through.
-- **A held version isn't in `versions`.** It is named in `policyRestrictions`, with the text of the refusal. npm
-  prints that to who asks for the version, and bun says that there is none.
+- **A held version isn't in `versions`.** It is in `policyRestrictions.versions`, and the `message` there, one for all
+  of them, names each with its day. npm prints that to who asks for the version, and bun says that there is none.
 - **Its file is refused**, with a 403 whose body is `{"error": "muztazh-held: …"}`. npm prints that text. bun prints
   only the 403.
-- **An optional dependency that is refused is left out by npm without a word**, and programs for one system often come
-  as such. A lockfile that names a held one gives a build that fails later, or not at all. `muztazh setup npm` has to
-  say so, and the log has the refusal.
+- **An optional dependency that is held is left out by npm without a word**, and programs for one system often come as
+  such. If a lockfile names it, the build fails later, or not at all. If the lockfile is being written, it isn't in
+  there, also not after the hold. bun warns, and goes on. `muztazh setup npm` has to say so, and the log has the
+  refusal.
 - The `let-through` list gets `npm NAME VERSION` and `npm from @SCOPE`. The second trusts all who may publish in the
   scope.
 
-**Tags.** `latest` and the others never name a version that is held, or gone. Where one does, it names the newest that
-is let through of those it has named before, which are noted here as npm names them. At first nothing is noted, and
-where none of them will do, it is the highest version below it that is let through: a release if it was one, or else
-of the same kind (`beta`), and one that isn't deprecated if there is one. If there is none, the tag is left out. If
-that leaves no version at all, the document is a 403 like a file's.
+**Tags.** `latest` and the others never name a version that is held, or gone. Where one does, it names the highest
+version below it that is let through: a release if it was one, or else of the same kind (`beta`), and one that isn't
+deprecated if there is one. That may be one that the tag never named. Noting what it named before would be no better:
+the note may be a year old. If there is none, the tag is left out. If that leaves no version at all, the document is a
+403 like a file's.
 
 **Deleted versions.** npm takes them out of `versions`, and a number is never given out twice. The times are those of
 crates: a document is good for an hour, 5 minutes with a line on the `let-through` list, and may be given out old for
-12 hours more while the new one is asked for, but not if it names a held version. So a deleted version is gone after
-13 hours at most. A file is given out by its name only while the document here names it, and a package that npm
-doesn't know any more is deleted here too. A lockfile that names a deleted version fails then, here as at npm.
+12 hours more while the new one is asked for, but not if it names a held version. So a deleted version is gone from
+the document after 13 hours at most, and its file, which goes by its name, within the hour, as a crate's for Bazel. A
+file is given out only while the document names it, and a package that npm doesn't know any more is deleted here too.
+A lockfile that names a deleted version fails then, here as at npm.
 
 **Checksums.** `dist.integrity` of the document is what a file is checked against, SHA-512 mostly, before R2 has it.
 An old version without one has a SHA-1 in `dist.shasum` (1 of aws-sdk's 1,966). One without either is refused. A file
@@ -348,9 +350,11 @@ muztazh never changes one, nor a hash in a document.
 - **A scope with private packages on another host** keeps its own line, `@SCOPE:registry=…`, which goes before the
   general one. `muztazh setup npm` never changes or removes such a line, and doesn't make one. It says which scopes
   don't go through muztazh.
-- **Private packages on npm itself don't work beside muztazh.** npm asks the general registry for every file whose
-  address is at registry.npmjs.org, whatever the scope's line says. So muztazh would learn the name, and the build
-  would fail. `muztazh setup npm` refuses where a scope's line or a token names registry.npmjs.org, and says why.
+- **With npm, private packages on npm's own registry don't work beside muztazh.** npm asks the general registry for
+  every file whose address is at registry.npmjs.org, whatever the scope's line says. So muztazh would learn the name,
+  and the build would fail with a 404. bun asks the scope's. `muztazh setup npm` reads `~/.npmrc` and the project's
+  `.npmrc`, and refuses where a scope's line or a token names registry.npmjs.org, and says why; also to who has the
+  token only for publishing. What is set later, in CI for one, it can't see.
 - A private name without a scope, or without its line, is asked for at npm, where a stranger may have registered it.
   That is so without muztazh too. The list of private names that are refused (below) has to be there before npm is.
 - Nothing is published through muztazh. `npm audit`, which sends what a project uses, isn't passed on and fails. The
