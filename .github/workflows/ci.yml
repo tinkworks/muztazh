@@ -1,209 +1,45 @@
-name: CI
-
-# Pushes to main share one group that never cancels: while a run goes, the newest push waits and
-# replaces any older waiting one, so one run covers every merge since the last. A replaced run is
-# cancelled and its commit never gets a verdict of its own: on a busy main, one run finishes per CI
-# duration (RELEASING.md, "Sizing the limits"). A PR cancels its own superseded runs. The Release workflow picks the commit it tags by this workflow's push runs on
-# main. To find which commit broke one test, run it alone at a commit:
-#   gh workflow run ci.yml -f job=rust -f ref=<sha> -f test='test(=name)'
-on:
-  push:
-    branches: [main]
-  pull_request:
-  workflow_dispatch:
-    inputs:
-      job:
-        description: Job to run
-        type: choice
-        options: [all, rust, policy]
-        default: all
-      ref:
-        description: Full commit SHA
-        type: string
-      test:
-        description: "rust job only: run just the tests matching this nextest filter"
-        type: string
-
-concurrency:
-  group: ci-${{ github.workflow }}-${{ github.event_name == 'workflow_dispatch' && github.run_id || github.ref }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
-
-permissions:
-  contents: read
-
-env:
-  CARGO_TERM_COLOR: always
-  CARGO_INCREMENTAL: 0
-
+name: trial
+on: {push: {branches: [trial/nearest-set]}}
+permissions: {}
 jobs:
-  # The Release workflow's bump pull request (branch release-bump) only moves versions after a release, and
-  # holds the release lock until it merges: when its diff is only that (`release-plan scope`), the build
-  # is skipped, so a red main can't hold the lock. Anything else in it is a full run.
-  scope:
-    if: github.event_name == 'pull_request' && github.head_ref == 'release-bump' && github.event.pull_request.head.repo.full_name == github.repository
-    runs-on: ubuntu-latest
-    timeout-minutes: 5
-    outputs:
-      only: ${{ steps.scope.outputs.only }}
+  near:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 50
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {n: erk-add-clippy, a: "tinkworks/erk 54320c8~1 54320c8 . clippy --workspace --all-targets"}
+          - {n: erk-add-test, a: "tinkworks/erk 54320c8~1 54320c8 . test --workspace --no-run"}
+          - {n: erk-bump-test, a: "tinkworks/erk e7e6d2c~1 e7e6d2c . test --workspace --no-run"}
+          - {n: erk-git-test, a: "tinkworks/erk d76800a~1 d76800a . test --workspace --no-run"}
+          - {n: spectra-bump-clippy, a: "tinkworks/spectra a5196fa7~1 a5196fa7 . clippy --workspace --all-targets --all-features --profile ci"}
+          - {n: spectra-bump-test, a: "tinkworks/spectra a5196fa7~1 a5196fa7 . test --workspace --no-run --profile ci"}
+          - {n: desktop-bump-test, a: "tinkworks/spectra 4f827f07~1 4f827f07 desktop test --workspace --no-run --profile ci"}
+          - {n: desktop-bump-clippy, a: "tinkworks/spectra 4f827f07~1 4f827f07 desktop clippy --workspace --all-targets --profile ci"}
+    name: ${{ matrix.n }}
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-          fetch-depth: 2 # the pull request merged into main, and that main
-          fetch-tags: true # the released tag's binary.json
-      # main's pinned release-plan (its ci/tools.txt, ci/tools.sha256 and scripts/pinned-binary.sh), never the
-      # pull request's: the diff it judges can't change the judge. A main without one that has `scope` yet is a
-      # full run. A tool with an action (binary.json and a pin subcommand, built from src/pin.rs, or
-      # scripts/pin-binary.sh on main) may change binary.json only to the released tag's copy, the highest
-      # vX.Y.Z; any other tool not at all.
-      - id: scope
-        run: |
-          set -euo pipefail
-          full() { echo "$*: a full run"; echo "only=false" >>"$GITHUB_OUTPUT"; exit 0; }
-          main="$RUNNER_TEMP/main"
-          mkdir -p "$main/ci" "$main/scripts"
-          for f in ci/tools.txt ci/tools.sha256 scripts/pinned-binary.sh; do
-            git show "HEAD^1:$f" >"$main/$f" 2>/dev/null || full "main has no $f yet"
-          done
-          grep -q '^release-plan ' "$main/ci/tools.txt" || full "main pins no release-plan yet"
-          plan=$(PINNED_DIR="$RUNNER_TEMP/tools" bash "$main/scripts/pinned-binary.sh" tinkworks/release-plan)
-          "$plan" scope --help >/dev/null 2>&1 || full "main's release-plan has no scope yet (0.4.0 has)"
-          args=(scope --base HEAD^1 --head HEAD)
-          if git cat-file -e HEAD^1:binary.json 2>/dev/null && { git cat-file -e HEAD^1:scripts/pin-binary.sh 2>/dev/null || git cat-file -e HEAD^1:src/pin.rs 2>/dev/null; }; then
-            released=$(git tag --list 'v*' | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' | sort -V | tail -1 || true)
-            if [[ -n "$released" ]]; then args+=(--binary-json "$released:binary.json"); fi
-          fi
-          "$plan" "${args[@]}" | tee -a "$GITHUB_OUTPUT"
-
-  rust:
-    needs: scope
-    if: ${{ !cancelled() && inputs.job != 'policy' && needs.scope.outputs.only != 'true' }}
-    runs-on: ubuntu-latest
-    timeout-minutes: 10
-    permissions:
-      contents: read
-      # For a token of muztazh.com. GitHub doesn't give it to pull requests from forks.
-      id-token: write
+      - uses: actions/checkout@v4
+        with: {persist-credentials: false}
+      - run: sudo apt-get update -qq; sudo apt-get install -yqq libxkbcommon-dev >/dev/null
+      - run: nproc; python3 trial/near.py $A
+        env: {A: "${{ matrix.a }}"}
+  wrong:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
     steps:
-      # The code, the pinned toolchain and the dependencies, at the same time. If only a cache fails, it
-      # warns and the job goes on. The last steps save what it didn't find.
-      - uses: tinkworks/ci-setup@47f33f4cd833715c1a190d3557bb2b83438dd289 # v0.5.0
-        id: setup
-        with:
-          sha: ${{ inputs.ref }}
-      - uses: taiki-e/install-action@fa9a24974447b01f323a039fb99616ba813a2037 # v2.91.10
-        with:
-          tool: cargo-nextest@0.9.152
-      # Cloudflare's runtime, for the tests of the Worker.
-      - name: Install workerd
-        run: |
-          curl -fsSL --retry 3 -o "$RUNNER_TEMP/workerd.gz" \
-            https://github.com/cloudflare/workerd/releases/download/v1.20261225.1/workerd-linux-64.gz
-          echo "2cec0b021d1fb9735e804b10c3e84a88d027c58c1670ca3864f5c63aee223b93  $RUNNER_TEMP/workerd.gz" | sha256sum --check --quiet
-          gunzip -c "$RUNNER_TEMP/workerd.gz" >"$HOME/.cargo/bin/workerd"
-          chmod +x "$HOME/.cargo/bin/workerd"
-      - if: ${{ !inputs.test }}
-        run: cargo fmt --check
-      - if: ${{ !inputs.test }}
-        run: cargo clippy --locked --all-targets --profile ci -- -D warnings
-      # A filter that matches no test fails the run.
-      - run: cargo nextest run --locked --cargo-profile ci --profile ci -E "${TEST:-all()}"
-        env:
-          TEST: ${{ inputs.test }}
-      # Main saves for everyone, after the tests passed.
-      - if: github.event_name == 'push' && steps.setup.outputs.toolchain != 'hit'
-        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: ${{ steps.setup.outputs.toolchain-path }}
-          key: ${{ steps.setup.outputs.toolchain-key }}
-      # What tests left behind: ci-setup refuses an entry with a symlink that leads out of `target`.
-      - if: github.event_name == 'push' && steps.setup.outputs.deps != 'hit'
-        run: rm -rf target/tmp
-      - if: github.event_name == 'push' && steps.setup.outputs.deps != 'hit'
-        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: ${{ steps.setup.outputs.deps-path }}
-          key: ${{ steps.setup.outputs.deps-key }}
-      # The muztazh that is deployed serves the crates of this one, into an empty cargo home. A fault of it is a warning, or
-      # it would hold up its own repair. Pull requests from forks get no token. A run by hand at another commit may have no
-      # `setup`.
-      - if: ${{ !inputs.test && !inputs.ref }}
-        env:
-          MUZTAZH_URL: https://muztazh.com
-        run: |
-          echo "CARGO_HOME=$RUNNER_TEMP/through-muztazh" >>"$GITHUB_ENV"
-          CARGO_HOME="$RUNNER_TEMP/through-muztazh" target/ci/muztazh setup cargo ||
-            echo "::warning title=muztazh::it couldn't be set up. The log says more"
-      # `setup` left the token here, if there is one.
-      - if: ${{ env.MUZTAZH_TOKEN != '' }}
-        run: |
-          timeout 120 cargo fetch --locked ||
-            echo "::warning title=muztazh::not every crate came: a version may be held for its first 3 days. The log says more"
-          shopt -s nullglob
-          crates=("$CARGO_HOME"/registry/cache/muztazh.com-*/*.crate)
-          echo "${#crates[@]} crates came through muztazh"
-
-  # No compiling: dependencies, written rules, Cargo.lock, unused dependencies, workflows, shell, spelling.
-  policy:
-    needs: scope
-    if: ${{ !cancelled() && inputs.job != 'rust' && needs.scope.outputs.only != 'true' }}
-    runs-on: ubuntu-latest
-    timeout-minutes: 5
-    env:
-      # Nothing here compiles, so the runner's own Rust does: the pinned one takes 8 s to install.
-      RUSTUP_TOOLCHAIN: stable
+      - uses: actions/checkout@v4
+        with: {persist-credentials: false}
+      - run: rustup toolchain install 1.101.0 --profile minimal && RUSTUP_TOOLCHAIN=1.101.0 bash trial/wrong.sh
+  all:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 50
+    strategy:
+      fail-fast: false
+      matrix:
+        r: ["tinkworks/erk tinkworks/reseetz tinkworks/tot tinkworks/spectra", "tinkworks/mek tinkworks/muztazh tinkworks/grotz tinkworks/tlala", "tinkworks/rust-build tinkworks/waaagh tinkworks/nagz"]
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-          ref: ${{ inputs.ref }}
-          fetch-depth: 2 # a pull request's merge commit, and the main it was merged into
-      - uses: taiki-e/install-action@fa9a24974447b01f323a039fb99616ba813a2037 # v2.91.10
-        with:
-          tool: cargo-deny@0.22.2,cargo-shear@1.14.1,shellcheck@0.11.0,typos@1.53.0,zizmor@1.33.1
-      - name: Install actionlint
-        run: |
-          curl -fsSL --retry 3 -o "$RUNNER_TEMP/actionlint.tar.gz" \
-            https://github.com/rhysd/actionlint/releases/download/v1.7.12/actionlint_1.7.12_linux_amd64.tar.gz
-          echo "8aca8db96f1b94770f1b0d72b6dddcb1ebb8123cb3712530b08cc387b349a3d8  $RUNNER_TEMP/actionlint.tar.gz" | sha256sum --check --quiet
-          tar -xzf "$RUNNER_TEMP/actionlint.tar.gz" -C "$HOME/.cargo/bin" actionlint
-      - run: cargo deny --workspace --locked check
-      # Released binaries, at the versions and SHA-256s in ci/tools.txt and ci/tools.sha256.
-      # Rules about this repository's own files: repo-rules.toml.
-      - name: repo-rules
-        run: |
-          bin=$(scripts/pinned-binary.sh tinkworks/repo-rules)
-          "$bin" check
-      # cargo-deny judges duplicates and sources. This shows what the change did to Cargo.lock, and fails on
-      # a checksum that changed under one version. A first commit has nothing to compare with.
-      - name: lock-rules
-        if: github.event_name == 'pull_request'
-        run: |
-          bin=$(scripts/pinned-binary.sh tinkworks/lock-rules)
-          "$bin" --base HEAD^1 --warn duplicate --warn source
-      - run: cargo shear
-      - run: actionlint
-      - run: zizmor --offline --quiet --min-severity medium .github/workflows
-      - run: shellcheck scripts/*.sh
-      - run: typos
-
-  # The one check to require. On main it also lists the merges this run covers.
-  ci:
-    if: always()
-    needs: [scope, rust, policy]
-    runs-on: ubuntu-latest
-    timeout-minutes: 5
-    permissions:
-      contents: read
-      actions: read
-    steps:
-      - uses: tinkworks/ci-verdict@4bb40437b427968cd2a293a695e306f2c0616395 # 0.4.3
-      - run: ci-verdict gate
-        env:
-          NEEDS: ${{ toJSON(needs) }}
-          EVENT: ${{ github.event_name }}
-          WORKFLOW: ci.yml
-          REPO: ${{ github.repository }}
-          SHA: ${{ inputs.ref || github.sha }}
-          RUN_ID: ${{ github.run_id }}
-          GH_TOKEN: ${{ github.token }}
+      - uses: actions/checkout@v4
+        with: {persist-credentials: false}
+      - run: sudo apt-get update -qq; sudo apt-get install -yqq libxkbcommon-dev >/dev/null; rustup toolchain install 1.101.0 --profile minimal --component clippy; python3 trial/all.py $R
+        env: {R: "${{ matrix.r }}"}
