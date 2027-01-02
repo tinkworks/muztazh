@@ -644,7 +644,10 @@ fn gradle_doesnt_pick_a_version_of_yesterday_and_is_told_why_it_cant_have_it() {
         let answer = get(&worker, "central", &format!("org/example/tiny/1.1/tiny-1.1.{file}"));
         assert_eq!((answer.status, answer.header("cache-control")), (403, "no-store"));
         let text = String::from_utf8(answer.body).unwrap();
-        assert!(text.starts_with("org.example:tiny 1.1 was published at") && text.contains("lets this one through at"), "{text}");
+        assert!(
+            text.starts_with("muztazh-held: org.example:tiny 1.1 was published at") && text.contains("lets this one through at"),
+            "{text}"
+        );
     }
     assert!(worker.r2.keys("maven/").iter().all(|key| !key.contains("/1.1/")), "{:?}", worker.r2.keys("maven/"));
 

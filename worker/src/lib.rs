@@ -105,6 +105,20 @@ async fn check_and_pass_on(request: &Request, env: &Env, context: &Context) -> R
     let (Some(tokens), Ok(is_ours)) = (tokens, is_ours) else {
         return cant();
     };
+    let client = tokens.who(&sha256(&sent), today());
+    let issuer = if let Who::Client(name) = client { muztazh_tokens::issuer(name) } else { None };
+    if let Some(issuer) = issuer {
+        if has_proof {
+            return job::issue(issuer, request, &tokens, env).await.or_else(|fail| match fail {
+                Fail::Internal(_) => {
+                    console::error_1(&fail.to_string().into());
+                    cant()
+                }
+                fail => Err(fail),
+            });
+        }
+        return Err(Fail::Refused(format!("{} {issuer}'s own token only asks for the tokens of its jobs", job::REFUSED)));
+    }
     if has_proof {
         return match job::exchange(&sent, &tokens, &url.origin(), env).await {
             Ok(said) => said.or_else(|why| refuse(&why)),
@@ -115,9 +129,10 @@ async fn check_and_pass_on(request: &Request, env: &Env, context: &Context) -> R
             Err(fail) => Err(fail),
         };
     }
+    let may = job.as_ref().is_none_or(|job| job.may(&path));
     let who = match job {
         Some(job) => job.who(is_ours, &tokens),
-        None => match tokens.who(&sha256(&sent), today()) {
+        None => match client {
             Who::Client(name) => Ok(name.to_owned()),
             who => Err(who.refusal().unwrap_or_default()),
         },
@@ -126,6 +141,9 @@ async fn check_and_pass_on(request: &Request, env: &Env, context: &Context) -> R
         Ok(name) => name,
         Err(why) => return refuse(&why),
     };
+    if !may {
+        return Err(Fail::Refused(format!("{} this job's token is for crates", job::REFUSED)));
+    }
     let asked = Asked::read(&path);
     let registry = asked.as_ref().map_or("-", Asked::registry);
     let response = if path == "/cargo/index/config.json" {

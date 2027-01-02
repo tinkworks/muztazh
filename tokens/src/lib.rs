@@ -11,6 +11,9 @@ use sha2::{Digest as _, Sha256};
 /// How a refusal asks for a token, in the way each client understands: cargo reads its own scheme, the rest `Basic`.
 pub const ASK_FOR_TOKEN: [&str; 2] = ["Cargo", "Basic realm=\"muztazh\""];
 
+/// The names of clients that only ask for the tokens of their own jobs begin with this: `issuer/mek`.
+const ISSUER: &str = "issuer/";
+
 struct Client {
     name: String,
     /// The last day its token is good, since 1970.
@@ -77,6 +80,11 @@ impl Tokens {
         }
     }
 
+    /// Whether this one, as `issuer` names it, may give its jobs tokens today.
+    pub fn has_issuer(&self, name: &str, today: u64) -> bool {
+        self.clients.values().any(|client| issuer(&client.name) == Some(name) && today <= client.until)
+    }
+
     /// Whether jobs of this repository on GitHub get a token. `owner`: if GitHub just said whose it is.
     pub fn has_repository(&self, name: &str, owner: Option<u64>) -> bool {
         self.repositories.iter().any(|known| owner.is_none_or(|owner| owner == known.owner) && known.covers(name))
@@ -112,6 +120,11 @@ impl Who<'_> {
             Who::Unknown => Some("a token is needed\n".to_owned()),
         }
     }
+}
+
+/// Who gives its own jobs tokens, if a client's name is of one that does: `mek` for `issuer/mek`.
+pub fn issuer(client: &str) -> Option<&str> {
+    client.strip_prefix(ISSUER).filter(|name| !name.is_empty())
 }
 
 pub fn sha256(token: &str) -> String {
@@ -191,6 +204,15 @@ pub fn hex(bytes: &[u8]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_issuer_is_a_client_with_such_a_name_until_its_last_day() {
+        let list = format!("issuer/mek {} 1970-01-11\nmek {} 1970-01-31\nissuer/ {} 1970-01-31", sha256("a"), sha256("b"), sha256("c"));
+        let tokens = Tokens::parse(&list).unwrap();
+        assert_eq!([10, 11].map(|today| tokens.has_issuer("mek", today)), [true, false]);
+        assert!(!tokens.has_issuer("", 1) && !tokens.has_issuer("issuer/mek", 1) && !tokens.has_issuer("cup", 1));
+        assert_eq!(["issuer/mek", "mek", "issuer/", "an-issuer/mek"].map(issuer), [Some("mek"), None, None, None]);
+    }
 
     #[test]
     fn a_token_in_each_clients_way() {

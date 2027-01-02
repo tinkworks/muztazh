@@ -305,9 +305,10 @@ fn a_release_of_today_is_held() {
     let new = "last-modified: Fri, 01 Jan 2100 00:00:00 GMT\r\n";
     world.releases.put_with("/kept/1?sig=x", "the tool", &format!("{}{new}", microsoft("the tool")));
     world.releases.put_with("/kept/2", "gradle", new);
-    for (path, name) in
-        [(ask("github.com", RELEASE), "o/r v1 "), (ask("services.gradle.org", GRADLE), "gradle/gradle-distributions v1.0.0 ")]
-    {
+    for (path, name) in [
+        (ask("github.com", RELEASE), "muztazh-held: o/r v1 "),
+        (ask("services.gradle.org", GRADLE), "muztazh-held: gradle/gradle-distributions v1.0.0 "),
+    ] {
         let answer = worker.get(&path);
         let why = String::from_utf8(answer.body).unwrap();
         assert!(answer.status == 403 && why.starts_with(name), "{}: {why}", answer.status);

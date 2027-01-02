@@ -185,7 +185,7 @@ fn cargo_doesnt_pick_a_version_of_yesterday_and_is_told_why_it_cant_have_its_fil
     let said = String::from_utf8_lossy(&out.stderr);
     assert!(
         !out.status.success()
-            && said.contains("tiny-crate 1.0.1 was published at")
+            && said.contains("muztazh-held: tiny-crate 1.0.1 was published at")
             && said.contains(&format!("lets this one through at {}T00:00:00Z", day_of(1))),
         "{said}"
     );
