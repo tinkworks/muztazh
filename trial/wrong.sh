@@ -23,11 +23,11 @@ git add -A; git commit -qm one; A=$(git rev-parse HEAD); sed -i 's/"one/"two/' s
 cd $R/app; echo 'fn main(){println!("{} {}",dep::f(), { let mut b=itoa::Buffer::new(); b.format(1).to_string() })}' > src/main.rs
 toml() { printf '[package]\nname="app"\nversion="0.1.0"\nedition="2021"\n[dependencies]\nitoa="=1.0.11"\ndep={git="file://%s/dep",rev="%s"%s}\n%s\n[workspace]\n' $R "$1" "$2" "$3" > Cargo.toml; }
 case_() { # name, then the change as a function
-  rm -rf $R/target; toml $A "" ""; cargo generate-lockfile -q; env ${BASEENV:-X=1} cargo build -q --offline
+  rm -rf $R/target; toml $A "" ""; cargo generate-lockfile -q; env ${BASEENV:-X=1} cargo build -q
   rm -rf $R/target/debug/{app,app.d,incremental,build/app,build/app-*,.fingerprint/app-*,deps/app-*}
-  "$2"; cargo generate-lockfile -q; env ${ENV:-X=1} cargo build --offline ${ARGS:-} 2>&1 | grep Compiling | sed 's/^ */  near: /;s/(.*//' || true
+  "$2"; cargo generate-lockfile -q; env ${ENV:-X=1} cargo build ${ARGS:-} 2>&1 | grep Compiling | sed 's/^ */  near: /;s/(.*//' || true
   n=$($(find $R/target -maxdepth 3 -type f -name app -perm -u+x | head -1)); rm -rf $R/target
-  env ${ENV:-X=1} cargo build -q --offline ${ARGS:-}; c=$($(find $R/target -maxdepth 3 -type f -name app -perm -u+x | head -1))
+  env ${ENV:-X=1} cargo build -q ${ARGS:-}; c=$($(find $R/target -maxdepth 3 -type f -name app -perm -u+x | head -1))
   if [ "$n" = "$c" ]; then echo "SAME  $1: $n"; else echo "WRONG $1: nearest '$n', nothing '$c'"; fi; unset ENV BASEENV ARGS; }
 nothing() { :; }
 c1() { toml $A "" ""; }; case_ "no change" c1
