@@ -150,13 +150,22 @@ CARGO_REGISTRIES_MUZTAZH_TOKEN=… cargo fetch --locked --manifest-path REPOSITO
   --config 'registries.muztazh.credential-provider="cargo:token"'
 ```
 
-The empty folder matters. In the repository's own, cargo reads its `.cargo/config.toml`, which can name a compiler or a proxy,
-and rustup its `rust-toolchain.toml`: each could get at the token. Later commands need the first two settings, and no token.
+Later commands need the first two settings, and no token. The repository may be hostile, so for the fetch:
+
+- **The folder is empty, and outside the repository.** In the repository cargo reads `.cargo/config.toml`, which can name a
+  compiler or a proxy, and rustup `rust-toolchain.toml`: each could get at the token.
+- **No earlier job could write to `CARGO_HOME`**, where cargo reads a `config.toml` too, nor to cargo itself.
+- **None of the repository's code has run**, or still runs.
+- **Take the token out of what cargo prints**, before anybody sees it or it is kept. A `Cargo.toml` that is a link to the
+  process's environment makes cargo print it in its error. A git dependency can bring such a link, so looking for links in
+  the repository isn't enough.
 
 In cargo's error, `muztazh-held:` says that a version is too new, and until when. Don't fetch that one from elsewhere, or the
-hold is for nothing.
+hold is for nothing. cargo's index can also leave such a version out, and then the error only says that there is none: a fetch from
+elsewhere after any other error can get a version that muztazh holds.
 
-To replace the service's token, add a second one (`issuer/example-2`), give it to the service, and remove the first.
+To replace the service's token, add a second one (`issuer/example-2`), give it to the service, and remove the first
+when the last token it asked for has ended: those end with it.
 
 **Everything else** has one with a last day: every builder and every machine its own.
 

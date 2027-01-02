@@ -122,9 +122,10 @@ impl Who<'_> {
     }
 }
 
-/// Who gives its own jobs tokens, if a client's name is of one that does: `mek` for `issuer/mek`.
+/// Who gives its own jobs tokens, if a client's name is of one that does: `mek` for `issuer/mek`. It can be empty:
+/// that client gets no files either.
 pub fn issuer(client: &str) -> Option<&str> {
-    client.strip_prefix(ISSUER).filter(|name| !name.is_empty())
+    client.strip_prefix(ISSUER)
 }
 
 pub fn sha256(token: &str) -> String {
@@ -146,6 +147,12 @@ pub fn token(header: &str) -> Option<String> {
 
 pub fn words(line: &str) -> Vec<&str> {
     line.split('#').next().unwrap_or("").split_whitespace().collect()
+}
+
+/// Whether a name looks like an issuer's and isn't one, so that its client would get files: `Issuer/mek`. Or it has no name.
+pub fn is_nearly_issuer(name: &str) -> bool {
+    let first = name.split('/').next().unwrap_or_default();
+    first.eq_ignore_ascii_case("issuer") && issuer(name).is_none_or(str::is_empty)
 }
 
 /// `tinkworks/muztazh`, `jasons-laptop`: nothing that a line of the file or of the log could be broken with.
@@ -211,7 +218,9 @@ mod tests {
         let tokens = Tokens::parse(&list).unwrap();
         assert_eq!([10, 11].map(|today| tokens.has_issuer("mek", today)), [true, false]);
         assert!(!tokens.has_issuer("", 1) && !tokens.has_issuer("issuer/mek", 1) && !tokens.has_issuer("cup", 1));
-        assert_eq!(["issuer/mek", "mek", "issuer/", "an-issuer/mek"].map(issuer), [Some("mek"), None, None, None]);
+        assert_eq!(["issuer/mek", "mek", "issuer/", "an-issuer/mek"].map(issuer), [Some("mek"), None, Some(""), None]);
+        let nearly = ["issuer/", "issuer", "Issuer/mek", "issuer/mek", "issuers/mek", "mek/issuer"].map(is_nearly_issuer);
+        assert_eq!(nearly, [true, true, true, false, false, false]);
     }
 
     #[test]

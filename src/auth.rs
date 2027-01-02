@@ -4,7 +4,7 @@ use std::io::Read as _;
 use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use muztazh_tokens::{Tokens, date, hex, is_line_of, is_name, sha256};
+use muztazh_tokens::{Tokens, date, hex, is_line_of, is_name, is_nearly_issuer, sha256};
 
 use crate::file::{self, For};
 
@@ -20,6 +20,9 @@ fn read(path: &Path) -> Result<String, String> {
 pub(crate) fn add(path: &Path, name: &str, days: u64) -> Result<(String, String), String> {
     if !is_name(name) {
         return Err(format!("{name:?} is no name: up to 100 letters, digits, `-`, `_`, `.` and `/`"));
+    }
+    if is_nearly_issuer(name) {
+        return Err(format!("{name:?} would be a client that gets files: one that asks for its jobs' tokens is `issuer/NAME`"));
     }
     let mut random = [0; 32];
     let filled = std::fs::File::open("/dev/urandom").and_then(|mut system| system.read_exact(&mut random));

@@ -165,7 +165,7 @@ impl Wanted {
         let form = r#"the body isn't like {"repository":"owner/name","seconds":900}"#;
         // Without what is wrong in it: that isn't for a log.
         let wanted: Wanted = serde_json::from_str(text).map_err(|_| form.to_owned())?;
-        if !is_name(&wanted.repository) || wanted.repository.split('/').filter(|part| !part.is_empty()).count() != 2 {
+        if !wanted.repository.split_once('/').is_some_and(|(owner, of)| is_name(owner) && is_name(of) && !of.contains('/')) {
             return Err(form.to_owned());
         }
         if !(ASKED[0]..=ASKED[2]).contains(&wanted.seconds) {
@@ -178,7 +178,7 @@ impl Wanted {
 /// A new token for a job of an issuer's, which knows whose job it is as GitHub does for its own.
 pub(crate) async fn issue(issuer: &str, request: &Request, tokens: &Tokens, env: &Env) -> Result<Response, Fail> {
     let body = within(WAIT, JsFuture::from(request.text()?)).await?;
-    let Some(body) = body else { return Ok(text(400, "the body didn't come\n")?) };
+    let Some(body) = body else { return Ok(text(503, "the body didn't come\n")?) };
     let Wanted { repository, seconds } = match Wanted::read(&body?.as_string().unwrap_or_default()) {
         Ok(wanted) => wanted,
         Err(why) => return Ok(text(400, &format!("{why}\n"))?),
@@ -420,7 +420,7 @@ mod tests {
             let text = format!(r#"{{"repository":"tea/pot","seconds":{seconds}}}"#);
             assert_eq!(read(&text).is_some(), is_good, "{seconds}");
         }
-        for name in ["", "tea", "/pot", "tea/", "tea/pot/x", "tea/*", "tea/a b", "a+tea/pot", "tea/pot_1\\n"] {
+        for name in ["", "tea", "/pot", "tea/", "tea/pot/x", "tea//pot", "tea/*", "tea/a b", "a+tea/pot", "tea/pot_1\\n"] {
             assert_eq!(read(&format!(r#"{{"repository":"{name}"}}"#)), None, "{name}");
         }
         for text in ["", "{}", "[]", r#"{"repository":"tea/pot","seconds":-1}"#, r#"{"repository":"tea/pot","owner":1}"#] {

@@ -361,22 +361,44 @@ fn an_issuer_gets_tokens_for_its_jobs_and_nothing_else() {
     assert_eq!((ended.status, text(&ended)), (401, "this job's token has ended"));
 }
 
-#[test]
-fn a_jobs_token_ends_with_its_issuer_or_its_repository() {
-    for (case, line) in [("issuer", "issuer/mek "), ("repository", LINE)] {
-        let world = world(&format!("issuer-gone-{case}"));
-        let (worker, issuer) = with_issuer(&world, &[]);
-        let token = text(&issue(&worker, &issuer, TEA)).to_owned();
-        assert_eq!(status(&worker, &token), 200);
-        let list = format!("{}{LINE}", std::fs::read_to_string(world.dir.join("tokens")).unwrap());
-        worker.r2.put("tokens", list.replace(line, &line.replace("mek", "cup").replace("pot", "cup")));
-        let start = Instant::now();
-        while status(&worker, &token) != 401 {
-            assert!(start.elapsed() < Duration::from_secs(11), "{case}");
-            std::thread::park_timeout(Duration::from_millis(50));
-        }
+/// That a job's token isn't good any more, soon after the list is changed so.
+fn ends(case: &str, change: impl Fn(&str) -> String) -> (Worker, String) {
+    let world = world(case);
+    let (worker, issuer) = with_issuer(&world, &[]);
+    let token = text(&issue(&worker, &issuer, TEA)).to_owned();
+    assert_eq!(status(&worker, &token), 200);
+    let list = std::fs::read_to_string(world.dir.join("tokens")).unwrap();
+    worker.r2.put("tokens", change(&format!("{list}{LINE}")));
+    let start = Instant::now();
+    while status(&worker, &token) != 401 {
+        assert!(start.elapsed() < Duration::from_secs(11));
+        std::thread::park_timeout(Duration::from_millis(50));
     }
-    // While nobody can read the list, nobody is told that a token is wrong.
+    (worker, issuer)
+}
+
+#[test]
+fn a_jobs_token_ends_with_its_issuer() {
+    ends("issuer-gone", |list| list.replace("issuer/mek ", "issuer/cup "));
+}
+
+#[test]
+fn a_jobs_token_ends_with_its_repository() {
+    ends("issuer-repository-gone", |list| list.replace("tea/pot", "tea/cup"));
+}
+
+#[test]
+fn a_jobs_token_ends_after_its_issuers_last_day() {
+    let (worker, issuer) = ends("issuer-ended", |list| {
+        let day = list.lines().find(|line| line.starts_with("issuer/mek ")).and_then(|line| line.rsplit(' ').next()).unwrap();
+        list.replace(day, "2026-01-01")
+    });
+    let answer = issue(&worker, &issuer, TEA);
+    assert_eq!((answer.status, text(&answer)), (401, "the token of issuer/mek was good until 2026-01-01"));
+}
+
+#[test]
+fn nobody_is_told_that_a_token_is_wrong_while_the_list_cant_be_read() {
     let world = world("issuer-no-list");
     let (worker, issuer) = with_issuer(&world, &[]);
     worker.r2.down(true);

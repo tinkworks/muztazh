@@ -119,7 +119,8 @@ async fn check_and_pass_on(request: &Request, env: &Env, context: &Context) -> R
         }
         return Err(Fail::Refused(format!("{} {issuer}'s own token only asks for the tokens of its jobs", job::REFUSED)));
     }
-    if has_proof {
+    // One whose last day is over hears that, and not that it has no proof from GitHub.
+    if has_proof && !matches!(client, Who::Ended(..)) {
         return match job::exchange(&sent, &tokens, &url.origin(), env).await {
             Ok(said) => said.or_else(|why| refuse(&why)),
             Err(fail @ Fail::Internal(_)) => {

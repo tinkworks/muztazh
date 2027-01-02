@@ -154,6 +154,7 @@ fn one_name_has_one_token() {
     for (args, why) in [
         (vec!["add", "ci"], "has a token already"),
         (vec!["add", "two words"], "is no name"),
+        (vec!["add", "Issuer/mek"], "is `issuer/NAME`"),
         (vec!["add", "x", "--days", "0"], "0"),
         (vec!["remove", "c"], "has no token"),
     ] {

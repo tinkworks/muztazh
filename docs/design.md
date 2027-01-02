@@ -165,7 +165,7 @@ after another, so without it one that is down would stop them all.
   `/token` a repository that is on the list, and for how long (an hour at most). Such a token is for crates only, and can't
   ask for another. It has the issuer's name in it, signed, so taking the issuer or the repository off the list ends it
   within 10 seconds. The service's token stays on its server, and never reaches a machine. A version of the Worker from
-  before this takes an issuer for a client like any other.
+  before this takes an issuer for a client like any other, and tells it that it has no proof (401) when it asks for a token.
 - **Everything else that uses muztazh has a token with a last day**: every builder and every machine its own. A
   token has a name and a last day, is shown once, and is withdrawn alone (`muztazh token`). The log names the client of
   every request.
