@@ -137,7 +137,8 @@ fn a_fetch_goes_on_when_the_one_who_started_it_leaves() {
 #[test]
 fn an_index_is_checked_when_due_and_outlives_its_registry() {
     let world = world("stale");
-    let worker = world.worker(&[("INDEX_SECONDS", "0")]);
+    // Without the hold what is new is wanted, so the check is waited for.
+    let worker = world.worker(&[("INDEX_SECONDS", "0"), ("HOLD_SECONDS", "0")]);
     assert_eq!(worker.get(ASK_INDEX).header("x-cache"), "miss");
     assert_eq!(worker.get(ASK_INDEX).header("x-cache"), "checked");
     world.registry.mood(Mood::Down);
@@ -579,11 +580,10 @@ fn a_file_by_its_name_is_given_out_old_only_while_another_would_be_held() {
     };
     let now = (200, "200 public, max-age=300, must-revalidate".to_owned());
     let old = |seconds: u32| (200, format!("200 public, max-age=300, stale-while-revalidate={seconds}, stale-if-error=0"));
-    assert_eq!(keep(&[], "cargo other *\n", ASK_VERSION), old(3000));
-    // An hour in all, with the time that the index may have been here; and never for longer than a version is held.
-    assert_eq!(keep(&[("INDEX_SECONDS", "1000")], "cargo other *\n", ASK_VERSION), old(2300));
-    assert_eq!(keep(&[("INDEX_SECONDS", "3600")], "cargo other *\n", ASK_VERSION), now);
-    assert_eq!(keep(&[("HOLD_SECONDS", "600")], "cargo other *\n", ASK_VERSION), old(600));
+    assert_eq!(keep(&[], "cargo other *\n", ASK_VERSION), old(3300));
+    // As long in all as its index is good, which is never longer than a version is held.
+    assert_eq!(keep(&[("INDEX_SECONDS", "100")], "cargo other *\n", ASK_VERSION), old(900));
+    assert_eq!(keep(&[("HOLD_SECONDS", "600")], "cargo other *\n", ASK_VERSION), old(300));
     assert_eq!(keep(&[("HOLD_SECONDS", "0")], "cargo other *\n", ASK_VERSION), now);
     // A line on any version of it: the next may be let through at once. So may one that was let through itself.
     assert_eq!(keep(&[], "cargo tiny-crate 2.0.0\n", ASK_VERSION), now);
@@ -701,7 +701,7 @@ fn a_file_is_held_too_for_who_never_asked_for_the_index() {
 #[test]
 fn an_index_past_its_last_day_is_no_answer() {
     let world = world("too-old");
-    let worker = world.worker(&[("INDEX_SECONDS", "0"), ("STALE_SECONDS", "0")]);
+    let worker = world.worker(&[("INDEX_SECONDS", "0"), ("STALE_SECONDS", "0"), ("HOLD_SECONDS", "0")]);
     assert_eq!((worker.get(ASK_INDEX).status, worker.get(&world.ask_file()).status), (200, 200));
     world.registry.mood(Mood::Down);
     let old = worker.get(ASK_INDEX);
@@ -787,14 +787,14 @@ fn a_version_newer_than_the_kept_index_is_found() {
 fn a_version_published_again_is_another_file() {
     let world = world("again");
     let worker = world.worker(&[("INDEX_SECONDS", "0")]);
-    assert_eq!(worker.get(ASK_VERSION).header("cache-control"), "private, max-age=300, must-revalidate");
+    assert_eq!(worker.get(ASK_VERSION).header("cache-control"), "private, max-age=0, must-revalidate");
     world.registry.put(INDEX, index(&[("1.0.0", b"again")]));
     world.registry.put(FILE, "again");
     // Who has the old index gets the old file, and who has the new one the new file.
     assert_eq!(worker.get(&world.ask_file()).body, world.file);
     assert_eq!(worker.get(&ask_file("1.0.0", b"again")).body, b"again");
     // For that file the new index was fetched.
-    assert_eq!(worker.get(ASK_INDEX).header("x-cache"), "checked");
+    assert_eq!(worker.get(ASK_INDEX).body, index(&[("1.0.0", b"again")]).as_bytes());
     assert_eq!(worker.get(ASK_VERSION).body, b"again");
 }
 
@@ -803,8 +803,9 @@ fn a_version_published_again_is_another_file() {
 fn a_version_that_was_taken_back_is_gone_though_its_file_is_here() {
     for (case, rest) in [("version", Some(index_of(&[("0.9.0", b"another", -9)]))), ("crate", None)] {
         let world = world(&format!("gone-{case}"));
+        // An index is good for 2 seconds then, in place of the hour.
         world.registry.put(INDEX, index_of(&[("1.0.0", &world.file, -9)]));
-        let worker = world.worker(&[("INDEX_SECONDS", "2")]);
+        let worker = world.worker(&[("INDEX_SECONDS", "2"), ("HOLD_SECONDS", "2")]);
         assert_eq!(worker.get(ASK_VERSION).body, world.file);
         match rest {
             Some(rest) => world.registry.put(INDEX, rest),
@@ -815,6 +816,74 @@ fn a_version_that_was_taken_back_is_gone_though_its_file_is_here() {
         let gone = worker.get(ASK_VERSION);
         assert_eq!((gone.status, gone.header("x-keep")), (404, "404 no-store"), "{case}");
         assert_eq!(worker.get(&world.ask_file()).body, world.file);
+    }
+}
+
+/// An index that is due is checked for who asks next, where what is new in it would be held.
+#[test]
+fn nobody_waits_for_the_check_of_an_index() {
+    let world = world("no-wait");
+    world.registry.put(INDEX, index_of(&[("1.0.0", &world.file, -9)]));
+    let worker = world.worker(&[("INDEX_SECONDS", "0")]);
+    assert_eq!(worker.get(ASK_INDEX).header("x-cache"), "miss");
+    let newer = index_of(&[("1.0.0", &world.file, -9), ("1.0.1", b"newer", -8)]);
+    world.registry.put(INDEX, newer.clone());
+    world.registry.hold(true);
+    let start = Instant::now();
+    let old = worker.get(ASK_INDEX);
+    assert!(start.elapsed() < Duration::from_secs(4), "{:?}", start.elapsed());
+    // Not for long, as the new one is on its way.
+    assert_eq!((old.header("x-cache"), old.header("x-keep")), ("old", "200 public, max-age=0, must-revalidate"));
+    assert_eq!(world.registry.asked(INDEX), 2);
+    world.registry.hold(false);
+    let before = Instant::now();
+    while worker.get(ASK_INDEX).body != newer.as_bytes() {
+        assert!(before.elapsed() < Duration::from_secs(10), "the new index never came");
+    }
+}
+
+/// Unless its crate has a line on the list, or a version in it is held, or none is.
+#[test]
+fn an_index_is_waited_for_where_what_is_new_is_wanted() {
+    for (case, list, days, hold) in
+        [("named", "cargo tiny-crate 9.9.9\n", -9, "259200"), ("held", "", -1, "259200"), ("no-hold", "", -9, "0")]
+    {
+        let world = world(&format!("wait-{case}"));
+        world.registry.put(INDEX, index_of(&[("1.0.0", &world.file, days)]));
+        let worker = world.worker(&[("INDEX_SECONDS", "0"), ("HOLD_SECONDS", hold)]);
+        worker.r2.put("let-through", list);
+        assert_eq!(worker.get(ASK_INDEX).header("x-cache"), "miss", "{case}");
+        assert_eq!(worker.get(ASK_INDEX).header("x-cache"), "checked", "{case}");
+    }
+}
+
+/// It is checked behind the answer once it is older than 5 minutes, and before it only after an hour: here 1 second and 12.
+#[test]
+fn a_file_by_its_name_doesnt_wait_for_the_check_of_the_index() {
+    for (case, list) in [("any", "cargo other *\n"), ("named", "cargo tiny-crate 9.9.9\n")] {
+        let world = world(&format!("name-no-wait-{case}"));
+        world.registry.put(INDEX, index_of(&[("1.0.0", &world.file, -9)]));
+        let worker = world.worker(&[("INDEX_SECONDS", "1")]);
+        worker.r2.put("let-through", list);
+        assert_eq!(worker.get(ASK_VERSION).body, world.file);
+        #[expect(clippy::disallowed_methods, reason = "only time makes an index old")]
+        std::thread::sleep(Duration::from_millis(1500));
+        world.registry.hold(true);
+        let start = Instant::now();
+        let got = worker.get(ASK_VERSION);
+        assert_eq!(got.body, world.file, "{case}");
+        assert_eq!(start.elapsed() < Duration::from_secs(4), case == "any", "{case}: {:?}", start.elapsed());
+        if case == "any" {
+            // With the seconds that the index was here, no more than 12.
+            let keep = got.header("x-keep");
+            let seconds = keep.strip_prefix("200 public, max-age=").and_then(|keep| keep.strip_suffix(", must-revalidate"));
+            assert!(seconds.and_then(|seconds| seconds.parse::<u32>().ok()).is_some_and(|seconds| seconds <= 11), "{keep}");
+        }
+        while world.registry.asked(INDEX) < 2 {
+            assert!(start.elapsed() < Duration::from_secs(20), "{case}: the index isn't checked");
+            std::thread::yield_now();
+        }
+        world.registry.hold(false);
     }
 }
 
@@ -882,7 +951,7 @@ fn a_file_is_found_by_its_name_while_the_registry_is_down() {
     for stale in ["604800", "0"] {
         world.registry.mood(Mood::Well);
         let worker = world.worker(&[("INDEX_SECONDS", "0"), ("STALE_SECONDS", stale)]);
-        assert!(worker.get(ASK_VERSION).header("x-keep").ends_with("stale-while-revalidate=3300, stale-if-error=0"));
+        assert_eq!(worker.get(ASK_VERSION).status, 200);
         world.registry.mood(Mood::Down);
         let kept = worker.get(ASK_VERSION);
         assert_eq!((&kept.body, kept.header("x-keep")), (&world.file, "200 public, max-age=300, must-revalidate"), "{stale}");
@@ -986,7 +1055,7 @@ fn a_registry_that_sends_on_isnt_followed() {
 #[test]
 fn a_registry_that_hangs_is_not_waited_for_when_there_is_a_copy() {
     let world = world("hangs");
-    let worker = world.worker(&[("INDEX_SECONDS", "0")]);
+    let worker = world.worker(&[("INDEX_SECONDS", "0"), ("HOLD_SECONDS", "0")]);
     assert_eq!(worker.get(ASK_INDEX).status, 200);
     world.registry.hold(true);
     let start = Instant::now();
