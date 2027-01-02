@@ -156,7 +156,8 @@ Later commands need the first two settings, and no token. The repository may be 
   compiler or a proxy, and rustup `rust-toolchain.toml`: each could get at the token.
 - **No earlier job could write to `CARGO_HOME`**, where cargo reads a `config.toml` too, nor to cargo itself.
 - **None of the repository's code has run**, or still runs.
-- **Take the token out of what cargo prints**, before anybody sees it or it is kept. A `Cargo.toml` that is a link to the
+- **Take the token out of what cargo prints**, before anybody sees it or it is kept: everything from `mzj_` to the end of
+  the line, as cargo cuts long lines, and a token without its last letters is soon guessed. A `Cargo.toml` that is a link to the
   process's environment makes cargo print it in its error. A git dependency can bring such a link, so looking for links in
   the repository isn't enough.
 

@@ -165,7 +165,9 @@ impl Wanted {
         let form = r#"the body isn't like {"repository":"owner/name","seconds":900}"#;
         // Without what is wrong in it: that isn't for a log.
         let wanted: Wanted = serde_json::from_str(text).map_err(|_| form.to_owned())?;
-        if !wanted.repository.split_once('/').is_some_and(|(owner, of)| is_name(owner) && is_name(of) && !of.contains('/')) {
+        if !is_name(&wanted.repository)
+            || !wanted.repository.split_once('/').is_some_and(|(owner, of)| !owner.is_empty() && is_name(of) && !of.contains('/'))
+        {
             return Err(form.to_owned());
         }
         if !(ASKED[0]..=ASKED[2]).contains(&wanted.seconds) {
@@ -422,6 +424,11 @@ mod tests {
         }
         for name in ["", "tea", "/pot", "tea/", "tea/pot/x", "tea//pot", "tea/*", "tea/a b", "a+tea/pot", "tea/pot_1\\n"] {
             assert_eq!(read(&format!(r#"{{"repository":"{name}"}}"#)), None, "{name}");
+        }
+        // As long as a token can name one.
+        for (length, is_good) in [(96, true), (97, false)] {
+            let text = format!(r#"{{"repository":"tea/{}"}}"#, "x".repeat(length));
+            assert_eq!(read(&text).is_some(), is_good, "{length}");
         }
         for text in ["", "{}", "[]", r#"{"repository":"tea/pot","seconds":-1}"#, r#"{"repository":"tea/pot","owner":1}"#] {
             assert_eq!(read(text), None, "{text}");
