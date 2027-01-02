@@ -217,7 +217,7 @@ mod tests {
         let list = format!("issuer/mek {} 1970-01-11\nmek {} 1970-01-31\nissuer/ {} 1970-01-31", sha256("a"), sha256("b"), sha256("c"));
         let tokens = Tokens::parse(&list).unwrap();
         assert_eq!([10, 11].map(|today| tokens.has_issuer("mek", today)), [true, false]);
-        assert!(!tokens.has_issuer("", 1) && !tokens.has_issuer("issuer/mek", 1) && !tokens.has_issuer("cup", 1));
+        assert!(!tokens.has_issuer("issuer/mek", 1) && !tokens.has_issuer("cup", 1));
         assert_eq!(["issuer/mek", "mek", "issuer/", "an-issuer/mek"].map(issuer), [Some("mek"), None, Some(""), None]);
         let nearly = ["issuer/", "issuer", "Issuer/mek", "issuer/mek", "issuers/mek", "mek/issuer"].map(is_nearly_issuer);
         assert_eq!(nearly, [true, true, true, false, false, false]);

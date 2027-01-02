@@ -800,7 +800,7 @@ fn a_hold_of_more_than_30_days_holds_files_too() {
     assert_eq!(versions_in(&get(&worker, "central", LIST)), ["1.0"]);
     assert_eq!(get(&worker, "central", &jar_of("1.1")).status, 403);
     // One that its list doesn't name yet is held too, and a program can tell.
-    world.publish("1.2", -40);
+    world.publish("1.2", -1);
     let answer = get(&worker, "central", &jar_of("1.2"));
     let said = String::from_utf8_lossy(&answer.body);
     assert!(answer.status == 403 && said.starts_with("muztazh-held: ") && said.contains("isn't in its list of versions yet"), "{said}");
